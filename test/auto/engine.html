@@ -163,8 +163,12 @@ await test("Needle's impostors",async()=>{const r=await createRenderer(dev,{form
  // the same object in every layout, so the pictures are nearly the same
  const one=await look(await octahedral());for(const [n,o] of Object.entries({full:{mapping:"full",frames:6},compact:{compact:true},"without steps":{steps:0}})){const p=db(one,await look(await octahedral(o)));if(!(p>20))bad.push(n+": "+p+" dB")}
  await look(await octahedral({sdf:true}));await look(await octahedral({mapping:"single"}));await look(await octahedral({glow:true}));await look(await octahedral({compact:true,glow:true}));
- // those that show their plain mesh
- await look(await voxels(),0);await look(await voxels({shell:false,display:{mode:"raycast"}}),1);await look(await sides(),1);need(!bad.length,bad.join("; "));r.dispose()});
+ // boxes and voxels of the same object. Voxels without a wish of the file stay a mesh
+ for(const [n,o,least] of [["box",{},24],["box, planes",{depthMode:"projection"},12],["box, smooth",{interpolation:"smooth"},24],["box, dithered",{transparency:"dithered"},24],["box, blended",{alphaMode:"blend"},14]]){const p=db(one,await look(await sides(o)));if(!(p>least))bad.push(n+": "+p+" dB")}
+ for(const mode of [undefined,"geometry","vertex-snap","raycast","screen-pixels"])for(const sparse of [true,false]){const p=db(one,await look(await voxels({sparse,display:mode&&{mode,pixelSize:2}})));if(!(p>14))bad.push(mode+": "+p+" dB")}
+ await look(await voxels({shell:false,display:{mode:"raycast"}}));
+ // a mode that isn't known
+ await look(await sides({raySteps:7}),1);need(!bad.length,bad.join("; "));r.dispose()});
 // ---- NEEDLE_progressive
 const pictures=async(...s)=>Promise.all(s.map(async size=>({size,bytes:await file(size,size,PNG,1)}))),near=(z=3)=>({view:new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,-z,1]),eye:[0,0,z]});
 /** draws until no better level is on its way */

@@ -208,13 +208,15 @@ priv fn Shape.write(s: Shape, mut l: Lists, mut b: Vec<u8>, buffer: u64, materia
 }
 
 /// The extensions that this package looks at
-pub const NAMES: [str; 5] = [HULL, IMPOSTOR, "NEEDLE_pixel_impostor", "NEEDLE_box_impostor", "NEEDLE_deformation_rig"]
+pub const NAMES: [str; 5] = [HULL, IMPOSTOR, VOXELS, BOX, "NEEDLE_deformation_rig"]
 /// Does what they say, all at once. After that, the file doesn't name them any more, so a second time does nothing
 pub fn File.open(mut f: File) {
     let (used, mine) = (Vec.new<std.json.Value>(), false)
     for x in all(f.doc, "extensionsUsed") { let own = false; for n in NAMES { if x.as_str() == .Some(n.clone()) { own = true } }; if own { mine = true } else { used.push(x.clone()) } }
     if !mine { return }
     f.impostors()
+    f.boxes()
+    f.voxels()
     f.hulls()
     f.others()
     f.doc = changed(f.doc, [("extensionsUsed", list(move used))])

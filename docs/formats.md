@@ -8,7 +8,7 @@
 | Textures | `KHR_texture_basisu`, `EXT_texture_webp`, `KHR_texture_transform` |
 | Materials | `KHR_materials_anisotropy`, `KHR_materials_clearcoat`, `KHR_materials_diffuse_transmission`, `KHR_materials_dispersion`, `KHR_materials_emissive_strength`, `KHR_materials_ior`, `KHR_materials_iridescence`, `KHR_materials_pbrSpecularGlossiness`, `KHR_materials_retroreflection`, `KHR_materials_sheen`, `KHR_materials_specular`, `KHR_materials_transmission`, `KHR_materials_unlit`, `KHR_materials_variants`, `KHR_materials_volume`, `KHR_materials_volume_scatter` |
 | Scenes | `KHR_animation_pointer`, `KHR_lights_punctual`, `KHR_node_visibility`, `EXT_lights_image_based` |
-| Effects | `NEEDLE_hull_effect`, `NEEDLE_mesh_impostor`. `NEEDLE_pixel_impostor`, `NEEDLE_box_impostor` and `NEEDLE_deformation_rig` load, but without what they add |
+| Effects | `NEEDLE_hull_effect`, `NEEDLE_mesh_impostor`, `NEEDLE_box_impostor`, `NEEDLE_pixel_impostor`. `NEEDLE_deformation_rig` loads, but only its clips play |
 | Loading | `NEEDLE_progressive` |
 | Accepted, without an effect | `KHR_node_hoverability`, `KHR_node_selectability`, `KHR_xmp_json_ld` |
 
@@ -26,7 +26,7 @@ Code for special files is only downloaded when a file needs it.
 | `ktx2.wasm` | 327 KB | 105 KB | KTX2 |
 | `image-light.wasm` | 19 KB | 7 KB | Light that comes with a file |
 | `splats.wasm` | 18 KB | 8 KB | Gaussian splats |
-| `effects.wasm` | 366 KB | 148 KB | Effects and impostors |
+| `effects.wasm` | 458 KB | 186 KB | Effects and impostors |
 
 ## Compressed files
 

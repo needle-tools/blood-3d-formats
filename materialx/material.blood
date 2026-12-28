@@ -16,6 +16,8 @@ pub struct Graph { pub pixel: str, pub ray: str, pub helpers: str, pub sets: Vec
 pub fn Graph.like(a: Graph, b: Graph) -> bool { a.pixel == b.pixel && a.vertex == b.vertex && a.reads == b.reads && a.sets == b.sets }
 pub const NORMAL_WORD: u32 = 300
 pub const COAT_NORMAL_WORD: u32 = 301
+/// Where in the world a pixel is, for surfaces that a shader finds inside of the triangles. It also gives the pixel its depth
+pub const PLACE_WORD: u32 = 302
 pub const USES_NORMAL: u32 = 1
 pub const USES_TANGENT: u32 = 2
 pub const USES_REST: u32 = 4

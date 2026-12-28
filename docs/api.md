@@ -211,7 +211,7 @@ Light, reflections, glass and shadows stay those of the material. `vertex` moves
 
 Effects such as flames move when you draw with a time: `renderer.render(model, { view, projection, eye, time: seconds })`. `model.moves` says whether a model needs that. `force-field` and `ivy` have other random patterns than in three-mesh-effects.
 
-The code for effects and impostors is a file of 365 KB (148 KB with gzip), and only models that name one of these extensions download it.
+The code for effects and impostors is a file of 458 KB (186 KB with gzip), and only models that name one of these extensions download it.
 
 ## Bundlers
 

@@ -74,7 +74,7 @@ Each folder also has a `cabi` package, which exports the same functions for C an
 - **Materials:** metal and roughness, specular and glossiness, clear coat, sheen, transmission, volume, dispersion, iridescence, anisotropy, diffuse transmission, volume scattering, retroreflection and unlit.
 - **Textures:** JPEG, PNG, WebP and KTX2, compressed on the GPU with WebGPU. Lighting comes from `.hdr` and `.exr` files.
 - **Animations:** nodes, skins and morph targets, and with `KHR_animation_pointer` also materials, lights, cameras and visibility.
-- **Effects:** flames, ice, outlines and nine more with `NEEDLE_hull_effect`, and octahedral impostors with `NEEDLE_mesh_impostor`.
+- **Effects:** flames, ice, outlines and nine more with `NEEDLE_hull_effect`, and impostors: octahedral (`NEEDLE_mesh_impostor`), boxes (`NEEDLE_box_impostor`) and voxels (`NEEDLE_pixel_impostor`).
 - **Scenes:** several models in one picture, clones, up to 16 lights with shadows, cameras, variants and scenes of a file.
 
 [docs/formats.md](docs/formats.md) lists the extensions and what differs from three.js.
@@ -107,7 +107,7 @@ First visits end with the first picture, later loads with the full textures. [do
 - Joints beyond the eighth of a vertex are ignored.
 - With WebGL 2, textures aren't compressed and take about four times the memory.
 - `KHR_materials_volume_scatter` doesn't work together with `KHR_materials_transmission`.
-- `NEEDLE_pixel_impostor` and `NEEDLE_box_impostor` show the mesh of the file. With `NEEDLE_deformation_rig`, only clips play.
+- Voxels that move with bones show the mesh of the file. With `NEEDLE_deformation_rig`, only clips play.
 - Impostors don't cast shadows, and shadows don't follow vertices that a shader moves.
 - Splats don't cast shadows, and always lie over glass.
 

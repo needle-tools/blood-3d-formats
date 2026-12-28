@@ -173,15 +173,10 @@ fn File.impostors(mut f: File) {
 /// Where the card is
 priv fn Lists.accessors_view(l: Lists, at: u64) -> u64 { whole(l.accessors[at], "bufferView") ?? 0 }
 
-/// Those that aren't drawn here: the file has a plain mesh for each of them
+/// What isn't drawn here
 fn File.others(mut f: File) {
-    for (name, what) in [("NEEDLE_pixel_impostor", "its plain mesh is shown"), ("NEEDLE_box_impostor", "its plain mesh is shown"), ("NEEDLE_deformation_rig", "only animations of the file move it")] {
-        let there = false
-        for list_ in ["meshes", "nodes", "scenes", "skins"] { for x in all(f.doc, list_) {
-            if extension(x, name) is .Some(_) { there = true }
-            for y in all(x, "primitives") { if extension(y, name) is .Some(e) { if name != "NEEDLE_pixel_impostor" || e.get_view("display") is .Some(_) { there = true } } }
-        } }
-        if f.doc.get_view("extensions") is .Some(e) { if e.get_view(name) is .Some(_) { there = true } }
-        if there { f.notes.push("$name isn't drawn: $what") }
-    }
+    let name = "NEEDLE_deformation_rig"
+    let there = f.doc.get_view("extensions") is .Some(e) && e.get_view(name) is .Some(_)
+    for list_ in ["meshes", "nodes", "scenes", "skins"] { for x in all(f.doc, list_) { if extension(x, name) is .Some(_) { there = true }; for y in all(x, "primitives") { if extension(y, name) is .Some(_) { there = true } } } }
+    if there { f.notes.push("$name isn't drawn: only animations of the file move it") }
 }

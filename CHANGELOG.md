@@ -5,7 +5,7 @@
 ### Added
 
 - Files with `NEEDLE_progressive` start small and get better meshes and textures while they are on screen, as far as their size in the picture needs it. `model.onchange` tells you when to draw again, and `model.loading` how many files are on their way.
-- Needle's hull effects (`NEEDLE_hull_effect`) and octahedral impostors (`NEEDLE_mesh_impostor`).
+- Needle's hull effects (`NEEDLE_hull_effect`) and octahedral, box and pixel impostors (`NEEDLE_mesh_impostor`, `NEEDLE_box_impostor`, `NEEDLE_pixel_impostor`).
 - Extensions of your own can bring a shader for pixels and vertices, and see the time.
 - `registerExtension()` adds an extension of glTF to all renderers, or replaces one. Files may require it from then on.
 - `supportedExtensions()` lists every extension that a file may require.

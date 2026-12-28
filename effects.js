@@ -1,4 +1,4 @@
-// Needle's effects: NEEDLE_hull_effect. effects.wasm changes the file, so that what comes after this sees ordinary meshes, and materials with shaders of their own.
+// Needle's effects and impostors. effects.wasm changes the file, so that what comes after this sees ordinary meshes, and materials with shaders of their own.
 // Only loaded for files that name them, see extensions.js.
 let module_;const compiled=folder=>module_??=fetch(folder?new URL("effects.wasm",folder):new URL("./effects.wasm",import.meta.url)).then(async r=>{if(!r.ok)throw Error("effects.wasm: HTTP "+r.status);return WebAssembly.compile(await r.arrayBuffer())}).catch(x=>{module_=null;throw x});
 const list=x=>Array.isArray(x)?x:[],done=new WeakSet();
@@ -8,6 +8,8 @@ export async function effects(file){if(done.has(file))return;done.add(file);
  const {json,buffer,folder}=file,{accessors,bufferViews,buffers}=json,read=new Set(),before=list(json.materials).length;
  // only those with geometry
  if(list(json.scenes).some(s=>s?.extensions?.NEEDLE_hull_effect))for(const p of list(json.meshes).flatMap(m=>list(m?.primitives)))for(const a of [p?.indices,...Object.values(p?.attributes??{})])if(accessors[a])read.add(bufferViews[accessors[a].bufferView]?.buffer);
+ // squares for voxels need to know where those are
+ for(const p of list(json.meshes).flatMap(m=>list(m?.primitives))){const e=p?.extensions?.NEEDLE_pixel_impostor;if(e?.display?.mode==="vertex-snap")for(const a of [e.surfacePoints,p.attributes?._VOXEL_CENTER,p.attributes?.TEXCOORD_0])if(accessors?.[a])read.add(bufferViews[accessors[a].bufferView]?.buffer)}
  const [m,...parts]=await Promise.all([compiled(folder),...buffers.map((_,i)=>read.has(i)?buffer(i):null)]),e=new WebAssembly.Instance(m,{}).exports;e.__wasm_call_ctors?.();
  const text=new TextEncoder().encode(JSON.stringify({...json,buffers:buffers.map(b=>({byteLength:b?.byteLength}))})),sizes=parts.map(p=>p?.length??0),total=sizes.reduce((a,b)=>a+b,0);
  const take=n=>{const p=e.blood_alloc(Math.max(16,n),16)>>>0;if(!p)throw Error("out of memory");return p},a=take(text.length),b=take(total),c=take(sizes.length*4);
