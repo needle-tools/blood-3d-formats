@@ -1,0 +1,27 @@
+namespace brb_decoders
+
+// For programs in Blood, which can't call what is exported for WebAssembly. Same arguments and results.
+
+/// See `brb_jpeg`.
+pub fn jpeg_entries(mut src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], mut tab: [u32], mut en: [u32], mut bs: [u32]) -> u32 {
+    let a = [0u8; 1]
+    let b = [0u8; 1]
+    whole(mut src, used_bytes, mut coef, mut mask, mut tab, mut en, mut bs, mut a, mut b)
+}
+
+/// See `brb_inflate`.
+pub fn inflate_all(src: [u8], used_bytes: u64, mut out: [u8], size: u64) -> bool {
+    if used_bytes < 6 || src.len() < used_bytes + 16 || out.len() < size + 64 || (src[0] & 15u8) != 8u8 || (src[1] & 32u8) != 0u8 { return false }
+    let a = at_bit(src, 16)
+    let ended = false
+    let lit = [0u32; 6400]
+    let dist = [0u32; 2048]
+    let inside: u32 = 0
+    decode(src, used_bytes, mut a, NONE, mut out, 0, size, false, mut ended, mut lit, mut dist, false, 0, mut inside) == size && ended
+}
+
+/// See `brb_unfilter`.
+pub fn unfilter_all(src: [u8], w: u64, h: u64, n: u64, mut out: [u8]) -> bool {
+    if w == 0 || n == 0 || n > 4 || src.len() < (w * n + 1) * h + 4 || out.len() < w * n * h + 4 { return false }
+    unfilter_rows(src, 0, w, h, n, mut out, 0, true)
+}

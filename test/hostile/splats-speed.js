@@ -1,0 +1,15 @@
+// A .glb with a large cloud of Gaussian splats, for measurements: a ball, a floor and thin things around them, as in a photographed scene. Its floats are as in most files
+export function scene(n,degree){let seed=5;const rnd=()=>{seed=Math.imul(seed^seed>>>15,seed|1);seed^=seed+Math.imul(seed^seed>>>7,seed|61);return((seed^seed>>>14)>>>0)/2**32},names=["POSITION","KHR_gaussian_splatting:ROTATION","KHR_gaussian_splatting:SCALE","KHR_gaussian_splatting:OPACITY"],wide=[3,4,3,1];
+ for(let l=0;l<=degree;l++)for(let k=0;k<2*l+1;k++){names.push(`KHR_gaussian_splatting:SH_DEGREE_${l}_COEF_${k}`);wide.push(3)}
+ let size=0;const bufferViews=wide.map(w=>{const v={buffer:0,byteOffset:size,byteLength:n*w*4};size+=v.byteLength;return v}),accessors=wide.map((w,i)=>({bufferView:i,componentType:5126,count:n,type:["","SCALAR","","VEC3","VEC4"][w],...(!i&&{min:[-3,-1,-3],max:[3,2,3]})})),attributes=Object.fromEntries(names.map((x,i)=>[x,i]));
+ const doc=JSON.stringify({asset:{version:"2.0"},scene:0,scenes:[{nodes:[0]}],nodes:[{mesh:0}],meshes:[{primitives:[{mode:0,attributes,extensions:{KHR_gaussian_splatting:{kernel:"ellipse",colorSpace:"srgb_rec709_display"}}}]}],accessors,bufferViews,buffers:[{byteLength:size}],extensionsUsed:["KHR_gaussian_splatting"]});
+ const text=new TextEncoder().encode(doc),long=text.length+3&~3,out=new Uint8Array(28+long+size),v=new DataView(out.buffer);[0x46546c67,2,out.length,long,0x4e4f534a].forEach((x,i)=>v.setUint32(i*4,x,true));out.fill(32,20,20+long);out.set(text,20);v.setUint32(20+long,size,true);v.setUint32(24+long,0x004e4942,true);
+ const body=new Float32Array(size/4),A=bufferViews.map(b=>b.byteOffset/4),fine=(1e6/n)**.5;
+ for(let i=0;i<n;i++){const kind=rnd();let p,s;if(kind<.45){const z=rnd()*2-1,a=rnd()*2*Math.PI,r=Math.sqrt(1-z*z);p=[r*Math.cos(a),z*.9+.1,r*Math.sin(a)];s=.004}else if(kind<.85){p=[rnd()*6-3,-.8+.03*Math.sin(i),rnd()*6-3];s=.007}else{const k=Math.floor(rnd()*40),h=rnd();p=[Math.cos(k*2.4)*(1.3+k/30)+.02*rnd(),h*2.4-.8,Math.sin(k*2.4)*(1.3+k/30)+.02*rnd()];s=.005}
+  body.set(p,A[0]+i*3);const q=[rnd()-.5,rnd()-.5,rnd()-.5,rnd()-.5],m=Math.hypot(...q);body.set(q.map(x=>x/m),A[1]+i*4);for(let k=0;k<3;k++)body[A[2]+i*3+k]=s*fine*Math.exp((rnd()-.5)*2.5);body[A[3]+i]=rnd()**.5;
+  for(let k=0;k<3;k++)body[A[4]+i*3+k]=1.5*Math.sin(p[0]*3+k)*Math.cos(p[2]*2+k)+rnd()*.5;for(let c=5;c<A.length;c++)for(let k=0;k<3;k++)body[A[c]+i*3+k]=(rnd()-.5)*.3}
+ // where floats start in the file is only a multiple of 4
+ out.set(new Uint8Array(body.buffer),28+long);return out}
+/** a camera on its way around it. t: 0 to 1 */
+export function around(t,W,H){const a=t*2*Math.PI,eye=[Math.sin(a)*3.4,1.1,Math.cos(a)*3.4],n=Math.hypot(...eye),z=eye.map(x=>x/n),l=Math.hypot(z[2],z[0]),x=[z[2]/l,0,-z[0]/l],y=[z[1]*x[2]-z[2]*x[1],z[2]*x[0]-z[0]*x[2],z[0]*x[1]-z[1]*x[0]],d=v=>-(v[0]*eye[0]+v[1]*eye[1]+v[2]*eye[2]),f=50,e=.05;
+ return{eye,view:[x[0],y[0],z[0],0,x[1],y[1],z[1],0,x[2],y[2],z[2],0,d(x),d(y),d(z),1],projection:[1.7*H/W,0,0,0,0,1.7,0,0,0,0,f/(e-f),-1,0,0,e*f/(e-f),0]}}

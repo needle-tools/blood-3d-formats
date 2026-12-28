@@ -1,0 +1,2 @@
+/// blood-gltf and the decoders of its textures.
+Workspace { members: [".", "cabi", "decoders", "decoders/cabi", "decoders/ktx2", "draco", "draco/cabi", "effects", "effects/cabi", "image-light", "image-light/cabi", "materialx", "meshopt", "meshopt/cabi", "splats", "splats/cabi"] }

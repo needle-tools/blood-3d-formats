@@ -1,0 +1,6 @@
+/// `materialx`: reads MaterialX documents and turns their materials into numbers and WGSL for the shader of `blood-gltf`.
+Package {
+    name: "materialx"
+    version: "0.1.0"
+    src: "."
+}

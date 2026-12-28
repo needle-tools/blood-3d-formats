@@ -1,0 +1,25 @@
+// Correctness tests in a real browser: node test/auto/run.mjs [--three <folder of a three package>] [--only <text>] [--part 1/3] [--engine [--webgl]] [--splats [speed] [--webgl]] [--hostile <folder>] [--conform <folder>] [--suite <folder> [--pictures <folder>]] [--headed]
+// Starts a web server and Chrome with an empty profile, runs robust.html, or engine.html for blood-gltf (--webgl: without WebGPU), or hostile.html or ../hostile/conform.html with the files in a folder, and exits with 1 if anything failed. No dependencies. CHROME: path of another browser, also Firefox.
+import {spawn} from "node:child_process";import {createServer} from "node:http";import {readFile,mkdir,mkdtemp,rm,writeFile} from "node:fs/promises";import {existsSync} from "node:fs";
+import {tmpdir} from "node:os";import {join,extname,resolve,sep} from "node:path";import {fileURLToPath} from "node:url";
+const arg=n=>{const i=process.argv.indexOf("--"+n);return i<0?undefined:process.argv[i+1]},root=resolve(fileURLToPath(new URL("../..",import.meta.url)));
+const three=[arg("three"),join(root,"node_modules/three"),join(root,".local/native/node_modules/three")].filter(Boolean).map(p=>resolve(p)).find(p=>existsSync(join(p,"package.json")));
+const own=["engine","splats","hostile","conform","suite"].some(n=>process.argv.includes("--"+n)); // these pages have no three.js in them
+if(!three&&!own){console.error("three is missing: npm install --no-save three, or --three <folder>");process.exit(2)}
+const chrome=process.env.CHROME??["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome","C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe","/usr/bin/google-chrome","/usr/bin/chromium"].find(existsSync);
+const conform=arg("conform"),suite=arg("suite"),hostile=(conform??suite??arg("hostile"))&&resolve(conform??suite??arg("hostile"));
+const type={".html":"text/html",".js":"text/javascript",".mjs":"text/javascript",".wasm":"application/wasm",".json":"application/json"};
+let finish;const done=new Promise(r=>{finish=r});
+const serve=async(q,s)=>{const u=new URL(q.url,"http://x"),p=decodeURIComponent(u.pathname);
+ if(q.method==="POST"){let b="";for await(const c of q)b+=c;s.end();const m=JSON.parse(b);if(p==="/done")finish(m);else if(p==="/picture"){const to=resolve(arg("pictures"));await mkdir(to,{recursive:true});await writeFile(join(to,m.name.replace(/[^\w.-]/g,"_")+".png"),Buffer.from(m.png,"base64"))}else console.log((m.ok?"  ok    ":"  FAIL  ")+m.name+(m.ok?m.note?"  ("+m.note+")":"":"\n        "+m.error));return}
+ const base=p.startsWith("/three/")?three:hostile&&p.startsWith("/hostile/")?hostile:root,f=resolve(base,"."+(base===three?p.slice(6):base===hostile?p.slice(8):p));
+ try{if(!f.startsWith(base+sep))throw 0;const b=await readFile(f);const h={"content-type":type[extname(f)]??"application/octet-stream","cache-control":"no-store","access-control-allow-origin":"*"};
+  if(u.searchParams.has("csp"))h["content-security-policy"]=u.searchParams.get("csp");s.writeHead(200,h);s.end(b)}catch{s.writeHead(404,{"access-control-allow-origin":"*"});s.end()}};
+const listen=()=>new Promise(r=>{const s=createServer(serve).listen(0,"127.0.0.1",()=>r(s))}),[a,b]=[await listen(),await listen()];
+const dir=await mkdtemp(join(tmpdir(),"brb-test-")),url=`http://127.0.0.1:${a.address().port}/test/${process.argv.includes("--splats")?"hostile/splats"+(arg("splats")==="speed"?"-speed":""):conform?"hostile/conform":suite?"hostile/suite":hostile?"auto/hostile":process.argv.includes("--engine")?"auto/engine":"auto/robust"}.html?other=${b.address().port}${arg("only")?"&only="+encodeURIComponent(arg("only")):""}${arg("part")?"&part="+arg("part"):""}${process.argv.includes("--webgl")?"&webgl":""}${arg("pictures")?"&pictures":""}`;
+if(three)console.log("three",JSON.parse(await readFile(join(three,"package.json"))).version);
+const fox=/firefox/i.test(chrome);if(fox)await writeFile(join(dir,"user.js"),`user_pref("dom.webgpu.enabled",true);user_pref("gfx.webgpu.ignore-blocklist",true);user_pref("datareporting.policy.dataSubmissionEnabled",false);user_pref("browser.shell.checkDefaultBrowser",false);`);
+const p=spawn(chrome,fox?["--headless","--no-remote","--profile",dir,url]:[...(process.argv.includes("--headed")?[]:["--headless=new"]),"--user-data-dir="+dir,"--no-first-run","--enable-unsafe-webgpu",...(process.argv.includes("--webgl")?["--disable-features=WebGPU"]:[]),...(process.env.CHROME_ARGS?.split(" ")??[]),url],{stdio:"ignore"});
+const late=setTimeout(()=>finish({ran:0,failed:["no answer after 150 seconds"]}),150000),r=await done;clearTimeout(late);
+const gone=new Promise(r=>p.on("exit",r));p.kill();const hard=setTimeout(()=>p.kill("SIGKILL"),5000);await gone;clearTimeout(hard);await rm(dir,{recursive:true,force:true,maxRetries:9,retryDelay:200}).catch(()=>{});a.close();b.close();
+console.log(`${r.ran-r.failed.length} of ${r.ran} passed`+(r.gpu?" on "+r.gpu:""));if(r.failed.length)console.log("failed: "+r.failed.join(", "));process.exit(r.failed.length||!r.ran?1:0);

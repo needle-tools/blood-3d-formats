@@ -1,0 +1,25 @@
+<!doctype html><meta charset="utf-8"><title>splats</title>
+<script>if(/[?&]webgl\b/.test(location.search))Object.defineProperty(Navigator.prototype,"gpu",{value:undefined})</script>
+<script type="module">
+// node test/auto/run.mjs --splats [--webgl]: clouds of Gaussian splats, compared with the formulas of the specification. See splats.js
+import {createRenderer,requiredFeatures,requiredLimits} from "../../gltf.js";
+import {createDevice} from "../../webgl.js";
+import {cases,truth,compare,W,H} from "./splats.js";
+const q=new URLSearchParams(location.search),webgl=q.has("webgl"),format="rgba8unorm",failed=[],wrong=[],send=(p,m)=>fetch(p,{method:"POST",body:JSON.stringify(m)}),adapter=await navigator.gpu?.requestAdapter();
+const context=()=>{const g=new OffscreenCanvas(16,16).getContext("webgl2",{antialias:false,alpha:false});g.getExtension("EXT_color_buffer_float")??g.getExtension("EXT_color_buffer_half_float");return g};
+const dev=webgl?createDevice(context()):await adapter.requestDevice({requiredFeatures:requiredFeatures(adapter),requiredLimits:requiredLimits(adapter)});if(!webgl)dev.addEventListener("uncapturederror",x=>wrong.push(x.error.message));
+async function pixels(r,m,o){const t=dev.createTexture({size:[W,H],format,usage:17});r.render(m,{...o,background:Array(3).fill(.216),target:t});
+ if(dev.gl){const g=dev.gl,x=new Uint8Array(W*H*4);g.bindFramebuffer(g.FRAMEBUFFER,dev.internals.frame([t.createView()],null).gl);g.readPixels(0,0,W,H,g.RGBA,g.UNSIGNED_BYTE,x);t.destroy();return x}
+ const row=W*4+255&~255,b=dev.createBuffer({size:row*H,usage:9}),e=dev.createCommandEncoder();e.copyTextureToBuffer({texture:t},{buffer:b,bytesPerRow:row},[W,H]);dev.queue.submit([e.finish()]);await b.mapAsync(1);const s=new Uint8Array(b.getMappedRange()),x=new Uint8Array(W*H*4);for(let y=0;y<H;y++)x.set(s.subarray(y*row,y*row+W*4),y*W*4);b.destroy();t.destroy();return x}
+const r=await createRenderer(dev,{format}),list=cases();let ran=0,behind;const judge=async(name,x,c)=>{ran++;const d=compare(x,truth(c,behind),c),ok=d.db>=45&&d.most<=6&&!wrong.length;if(!ok)failed.push(name);
+ await send("/case",{name:`${name}: ${d.db.toFixed(1)} dB, at most ${d.most.toFixed(1)}`,ok,error:wrong.length?"GPU errors: "+wrong[0].slice(0,300):"largest at "+d.at});wrong.length=0};
+try{for(const c of list){const m=await r.load(c.bytes),x=await pixels(r,m,c.from);behind??=[...x.subarray(0,3)];await judge(c.name,x,c);
+  // the box has everything that can be seen
+  m.dispose()}
+ // two models in one picture are sorted together, also after one of them was moved
+ const two=list.filter(c=>["degree 3 from side 0","linear colours"].includes(c.name)),[a,b]=await Promise.all(two.map(c=>r.load(c.bytes))),from=two[0].from;await judge("two models",await pixels(r,[a,b],from),{clouds:two.flatMap(c=>c.clouds),from});
+ b.matrix=[0,0,-1,0,0,1,0,0,1,0,0,0,.3,.1,0,1];const h=Math.SQRT1_2,moved={clouds:[...two[0].clouds,...two[1].clouds.map(c=>({...c,nodes:[{t:[.3,.1,0],q:[0,h,0,h]}]}))],from};await judge("one of two models moved",await pixels(r,[a,b],from),moved);
+ const more=a.clone();more.matrix=[1,0,0,0,0,1,0,0,0,0,1,0,.5,0,0,1];await judge("a clone",await pixels(r,[a,more],from),{clouds:[...two[0].clouds,...two[0].clouds.map(c=>({...c,nodes:[{t:[.5,0,0]}]}))],from});a.dispose();b.dispose();more.dispose()}
+catch(e){failed.push("stopped");await send("/case",{name:"stopped",ok:false,error:String(e?.stack??e)+(wrong[0]??"")})}
+r.dispose();await send("/done",{ran,failed,gpu:adapter?.info?.architecture??""});
+</script>

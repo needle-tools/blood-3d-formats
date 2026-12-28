@@ -1,0 +1,194 @@
+/// Just enough XML for MaterialX. Entities of a DOCTYPE aren't expanded, so a small file stays small.
+namespace materialx
+
+pub const NONE: u32 = 0xffffffff
+/// More than this isn't a material
+priv const MOST_BYTES: u64 = 0x4000000
+priv const MOST_ELEMENTS: u64 = 0x80000
+priv const DEEPEST: u64 = 100
+
+pub enum Bad {
+    /// Not XML, or not MaterialX. at: which byte
+    Text { at: u64, what: str }
+    /// There is no material, or none with that name
+    Material(str)
+}
+
+/// kids: numbers of the elements in it
+pub struct Element { pub name: str, pub attributes: Vec<(str, str)>, pub kids: Vec<u32>, pub parent: u32 }
+/// The first element is `materialx`, even if the file is made of several
+pub struct Document { pub all: Vec<Element>, pub notes: Vec<str>, priv names: Map<str, u32> }
+
+pub fn Element.has(e: Element, key: str) -> bool { for a in e.attributes { if a.0 == key { return true } }; false }
+/// An attribute, or "" if there is none
+pub fn Element.get(e: Element, key: str) -> str { for a in e.attributes { if a.0 == key { return a.1.clone() } }; "" }
+
+priv fn space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+priv fn ends_name(c: u8) -> bool { space(c) || c == '/' || c == '>' || c == '=' || c == '<' }
+/// Where `what` is, from `at` on, or the end
+priv fn next_of(b: [u8], at: u64, what: str) -> u64 { std.bytes.find(b, at, b.len(), std.bytes.of_str(what)) }
+
+/// Text with &amp; and the like
+@overflow(wrap)
+priv fn plain(b: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '&' {
+            let e = i + 1
+            while e < b.len() && e < i + 12 && b[e] != ';' { e = e + 1 }
+            if e < b.len() && b[e] == ';' {
+                let name = std.text.from_utf8_lossy(b[i + 1..e].to_vec())
+                let c: u32 = if name == "amp" { 38 } else if name == "lt" { 60 } else if name == "gt" { 62 } else if name == "quot" { 34 } else if name == "apos" { 39 } else { 0 }
+                if name.starts_with("#") && name.len() > 1 {
+                    let hex = name.byte(1) == 'x'
+                    for k in (if hex { 2u64 } else { 1u64 })..name.len() {
+                        let d = name.byte(k)
+                        let v: u32 = if d >= '0' && d <= '9' { d.to_u32() - 48 } else if hex && (d | 32u8) >= 'a' && (d | 32u8) <= 'f' { (d | 32u8).to_u32() - 87 } else { 99 }
+                        if v == 99u32 || c > 0x10ffffu32 { c = 0; break }
+                        c = c * (if hex { 16u32 } else { 10u32 }) + v
+                    }
+                }
+                if c != 0u32 && c <= 0x10ffffu32 {
+                    if c < 0x80u32 { out.push(c.to_u8()) }
+                    else if c < 0x800u32 { out.push((0xc0u32 | c >> 6u32).to_u8()); out.push((0x80u32 | c & 63u32).to_u8()) }
+                    else if c < 0x10000u32 { out.push((0xe0u32 | c >> 12u32).to_u8()); out.push((0x80u32 | c >> 6u32 & 63u32).to_u8()); out.push((0x80u32 | c & 63u32).to_u8()) }
+                    else { out.push((0xf0u32 | c >> 18u32).to_u8()); out.push((0x80u32 | c >> 12u32 & 63u32).to_u8()); out.push((0x80u32 | c >> 6u32 & 63u32).to_u8()); out.push((0x80u32 | c & 63u32).to_u8()) }
+                    i = e + 1
+                    continue
+                }
+            }
+        }
+        out.push(b[i])
+        i = i + 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Reads a document. get: gives the bytes of a file that it includes, by its name
+pub fn Document.read(file: [u8], get: str -> Option<Vec<u8>> from { get }) -> Document fails { Bad } {
+    let d = Document { all: [], notes: [], names: Map.new<str, u32>() }
+    let waiting = d.add(file)?
+    // files that this one includes, and those that they include. Each only once
+    let seen = Set.new<str>()
+    let i: u64 = 0
+    while i < waiting.len() && i < 64 {
+        let name = waiting[i].clone()
+        i = i + 1
+        if !seen.insert(name.clone()) { continue }
+        let there = get(name)
+        if move there is .Some(b) { let more = try { d.add(b)? } catch { Bad.Text { what, .. } => { d.notes.push("$name: $what"); Vec.new<str>() }, Bad.Material(_) => Vec.new<str>() }; for x in more { waiting.push(x.clone()) } }
+        else { d.notes.push("$name: the file isn't there") }
+    }
+    for i in 0..d.all.len() { if d.all[i].parent == 0u32 { let n = d.all[i].get("name"); if n != "" && !d.names.contains(n) { d.names.insert(move n, i.to_u32()) } } }
+    d
+}
+/// The elements of one more file. Returns the files that it includes
+@overflow(wrap)
+fn Document.add(mut d: Document, b: [u8]) -> Vec<str> fails { Bad } {
+    if b.len() > MOST_BYTES { fail Bad.Text { at: 0, what: "the file is too large" } }
+    if b.len() > 1 && (b[0] == 0xffu8 && b[1] == 0xfeu8 || b[0] == 0xfeu8 && b[1] == 0xffu8) { fail Bad.Text { at: 0, what: "only UTF-8 is supported" } }
+    let more: Vec<str> = []
+    // elements that are open
+    let open: Vec<u32> = []
+    let done = false
+    let i: u64 = 0
+    while true {
+        while i < b.len() && b[i] != '<' { i = i + 1 }
+        if i >= b.len() { break }
+        let next = if i + 1 < b.len() { b[i + 1] } else { 0u8 }
+        if next == '?' { i = next_of(b, i, "?>") + 2; continue }
+        if next == '!' {
+            if std.bytes.starts_with(b[i..b.len()], std.bytes.of_str("<!--")) { i = next_of(b, i + 4, "-->") + 3 }
+            else if std.bytes.starts_with(b[i..b.len()], std.bytes.of_str("<![CDATA[")) { i = next_of(b, i, "]]>") + 3 }
+            else { let depth: u64 = 0; while i < b.len() { if b[i] == '[' { depth = depth + 1 } else if b[i] == ']' && depth > 0 { depth = depth - 1 } else if b[i] == '>' && depth == 0 { break }; i = i + 1 } }
+            continue
+        }
+        if next == '/' {
+            let e = next_of(b, i, ">")
+            if e >= b.len() { fail Bad.Text { at: i, what: "the file ends too early" } }
+            let k = i + 2
+            while k < e && !space(b[k]) { k = k + 1 }
+            if open.len() == 0 || d.all[open[open.len() - 1].to_u64()].name != std.text.from_utf8_lossy(b[i + 2..k].to_vec()) { fail Bad.Text { at: i, what: "an element ends that didn't begin" } }
+            open.truncate(open.len() - 1)
+            if open.len() == 0 { done = true; break }
+            i = e + 1
+            continue
+        }
+        // an element begins
+        let from = i
+        i = i + 1
+        while i < b.len() && !ends_name(b[i]) { i = i + 1 }
+        let name = std.text.from_utf8_lossy(b[from + 1..i].to_vec())
+        if name == "" { fail Bad.Text { at: from, what: "an element has no name" } }
+        let attributes: Vec<(str, str)> = []
+        let closed = false
+        while true {
+            while i < b.len() && space(b[i]) { i = i + 1 }
+            if i >= b.len() { fail Bad.Text { at: from, what: "the file ends too early" } }
+            if b[i] == '>' { i = i + 1; break }
+            if b[i] == '/' && i + 1 < b.len() && b[i + 1] == '>' { i = i + 2; closed = true; break }
+            let a = i
+            while i < b.len() && !ends_name(b[i]) { i = i + 1 }
+            let key = std.text.from_utf8_lossy(b[a..i].to_vec())
+            while i < b.len() && space(b[i]) { i = i + 1 }
+            if key == "" || i + 1 >= b.len() || b[i] != '=' { fail Bad.Text { at: a, what: "an attribute has no value" } }
+            i = i + 1
+            while i < b.len() && space(b[i]) { i = i + 1 }
+            if i >= b.len() || b[i] != '"' && b[i] != '\'' { fail Bad.Text { at: a, what: "an attribute has no value" } }
+            let (q, v) = (b[i], i + 1)
+            i = v
+            while i < b.len() && b[i] != q { i = i + 1 }
+            if i >= b.len() { fail Bad.Text { at: a, what: "the file ends too early" } }
+            attributes.push((move key, plain(b[v..i])))
+            i = i + 1
+        }
+        if d.all.len() >= MOST_ELEMENTS || open.len() >= DEEPEST { fail Bad.Text { at: from, what: "the file has too many elements" } }
+        if open.len() == 0 {
+            if name != "materialx" { fail Bad.Text { at: from, what: "this isn't a MaterialX file" } }
+            // the elements of other files end up in the first one, with what counts for all of them there
+            if d.all.len() == 0 { d.all.push(Element { name: move name, attributes: move attributes, kids: [], parent: NONE }); open.push(0u32) }
+            else {
+                let own: Vec<(str, str)> = []
+                for a in attributes { if a.0 == "colorspace" || a.0 == "fileprefix" { own.push((a.0.clone(), a.1.clone())) } }
+                let at = d.all.len().to_u32()
+                d.all.push(Element { name: "materialx", attributes: move own, kids: [], parent: 0u32 })
+                d.all[0].kids.push(at)
+                open.push(at)
+            }
+            if closed { done = true; break }
+            continue
+        }
+        if name.ends_with("include") { for a in attributes { if a.0 == "href" { more.push(a.1.clone()) } }; if closed { continue } }
+        let at = d.all.len().to_u32()
+        let up = open[open.len() - 1]
+        d.all[up.to_u64()].kids.push(at)
+        d.all.push(Element { name: move name, attributes: move attributes, kids: [], parent: up })
+        if !closed { open.push(at) }
+    }
+    if !done { fail Bad.Text { at: b.len(), what: if d.all.len() == 0 { "this isn't a MaterialX file" } else { "the file ends too early" } } }
+    more
+}
+
+/// An element of the outermost level by its name. Included files count as part of it
+pub fn Document.named(d: Document, name: str) -> u32 { if d.names.lookup(name) is .Some(x) { return x }; for i in 0..d.all.len() { if d.all[i].name != "input" && d.all[i].name != "output" && d.all[i].get("name") == name && d.outer(i.to_u32()) { return i.to_u32() } }; NONE }
+/// Whether an element lies directly in a file
+fn Document.outer(d: Document, i: u32) -> bool { let p = d.all[i.to_u64()].parent; p != NONE && d.all[p.to_u64()].name == "materialx" }
+/// An element within another one
+pub fn Document.inside(d: Document, of: u32, name: str) -> u32 { for k in d.all[of.to_u64()].kids { if d.all[k.to_u64()].get("name") == name { return k } }; NONE }
+/// An input or output of an element. A parameter is what an input was before version 1.38
+pub fn Document.port(d: Document, of: u32, kind: str, name: str) -> u32 { for k in d.all[of.to_u64()].kids { let e = d.all[k.to_u64()]; if (e.name == kind || kind == "input" && e.name == "parameter") && e.get("name") == name { return k } }; NONE }
+/// An attribute of an element or of the nearest one around it that has it
+pub fn Document.around(d: Document, of: u32, key: str) -> str { let i = of; while i != NONE { if d.all[i.to_u64()].has(key) { return d.all[i.to_u64()].get(key) }; i = d.all[i.to_u64()].parent }; "" }
+/// The names of its materials, in the order of the file
+pub fn Document.materials(d: Document) -> Vec<str> { let r: Vec<str> = []; for i in 0..d.all.len() { if d.all[i].name == "surfacematerial" && d.outer(i.to_u32()) { r.push(d.all[i].get("name")) } }; r }
+/// What `materialassign` says: names of parts, and the material for them. look: only this one, or all with ""
+pub fn Document.assigned(d: Document, look: str) -> Vec<(str, str)> {
+    let r: Vec<(str, str)> = []
+    for i in 0..d.all.len() {
+        if d.all[i].name != "materialassign" { continue }
+        if look != "" && d.all[d.all[i].parent.to_u64()].get("name") != look { continue }
+        for g in d.all[i].get("geom").split(",") { if g.trim() != "" { r.push((g.trim(), d.all[i].get("material"))) } }
+    }
+    r
+}

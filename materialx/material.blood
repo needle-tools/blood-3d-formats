@@ -1,0 +1,165 @@
+namespace materialx
+
+/// A material of a document, in the numbers that plan.blood has for materials.
+/// words: which word, and its bits. All others keep their usual values. flags: word 12
+/// solid: light goes through a body with a volume, and word 18 needs its thickness. notes: what isn't as the document wants it. lift: how it moves the surface
+pub struct Material { pub name: str, pub words: Vec<(u32, u32)>, pub flags: u32, pub solid: bool, pub graph: Option<Graph>, pub images: Vec<Image>, pub notes: Vec<str>, pub lift: Option<Lift> = .None }
+/// How far every place of the surface moves, see Reader.lift(). ray: as in Graph, but it only sets w0, a direction: along the tangent, the bitangent and the normal. flat: it is the same everywhere
+pub struct Lift { pub ray: str, pub helpers: str, pub data: Vec<f32>, pub images: Vec<Image>, pub flat: bool }
+/// What changes over the surface. pixel, ray: the same as WGSL, once with neighbouring pixels and once with the vertices ix and iy next to i. Both set w0, w8 and so on, see `sets`, and read numbers from word p on
+/// sets: words of the material that it calculates, and how many values from there. NORMAL_WORD and COAT_NORMAL_WORD stand for directions. data: the numbers it reads. Graphs with the same text are the same
+/// uses: which of wn_, wt_, view_ and i.rest it needs, see USES_. vertex: changes the vertex `o` before it's in the picture: its place in the world, its normal, and what goes to the pixels
+/// helpers: functions for all of these. reads: those that read textures, which a shader for vertices doesn't have
+/// moves: it reads time_, so the picture changes by itself
+pub struct Graph { pub pixel: str, pub ray: str, pub helpers: str, pub sets: Vec<(u32, u32)>, pub data: Vec<f32>, pub uses: u32, pub vertex: str = "", pub reads: str = "", pub moves: bool = false }
+/// Whether both can use the same shaders
+pub fn Graph.like(a: Graph, b: Graph) -> bool { a.pixel == b.pixel && a.vertex == b.vertex && a.reads == b.reads && a.sets == b.sets }
+pub const NORMAL_WORD: u32 = 300
+pub const COAT_NORMAL_WORD: u32 = 301
+pub const USES_NORMAL: u32 = 1
+pub const USES_TANGENT: u32 = 2
+pub const USES_REST: u32 = 4
+pub const USES_VIEW: u32 = 8
+
+/// The files that a document names, for whoever wants to know first which ones there are
+pub fn Document.files(d: Document) -> Vec<str> {
+    let r: Vec<str> = []
+    for i in 0..d.all.len() {
+        let e = d.all[i]
+        if (e.name != "input" && e.name != "parameter" && e.name != "output") || e.get("type") != "filename" || e.get("value") == "" { continue }
+        let name = "${d.around(i.to_u32(), "fileprefix")}${e.get("value")}".replace("<UDIM>", "1001").replace("<UVTILE>", "u1_v1")
+        let there = false
+        for x in r { if x == name { there = true } }
+        if !there { r.push(move name) }
+    }
+    r
+}
+
+/// The word of each part, how many values it has, and what others than the shader see if it changes over the surface
+priv const WORDS: [(u64, u32, u32, f32); 24] = [(BASE, 0, 3, 0.8), (ALPHA, 3, 1, 1.0), (GLOW, 4, 3, 1.0), (METAL, 8, 1, 0.5), (ROUGH, 9, 1, 0.5), (SHADE, 11, 1, 1.0), (IOR, 16, 1, 1.5), (CLEAR, 17, 1, 1.0), (TINT, 20, 3, 0.8), (FAR, 19, 1, 1.0), (SHINE, 23, 1, 1.0), (HEAD_ON, 24, 3, 1.0), (COAT, 27, 1, 1.0), (COAT_ROUGH, 32, 1, 0.1), (SHEEN, 28, 3, 0.5), (SHEEN_ROUGH, 31, 1, 0.5), (FILM, 209, 1, 1.0), (FILM_IOR, 210, 1, 1.3), (FILM_THICK, 212, 1, 400.0), (THROUGH, 213, 1, 0.5), (THROUGH_COLOR, 214, 3, 0.8), (INSIDE, 218, 3, 0.8), (AHEAD, 221, 1, 0.0), (SPREAD, 217, 1, 0.0)]
+
+/// A material by its name, or the first one with "". missing: files of the document that can't be read. An image without a file shows its usual value
+pub fn Document.material(move d: Document, name: str, missing: [str]) -> Material fails { Bad } {
+    let at = NONE
+    let list = d.materials()
+    if name != "" { at = d.named(name) } else if list.len() > 0 { at = d.named(list[0]) }
+    // some files only have the surface
+    if at == NONE && name == "" { for k in 0..d.all.len() { if at == NONE && d.all[k].get("type") == "surfaceshader" && d.outer(k.to_u32()) && d.all[k].name != "output" { at = k.to_u32() } } }
+    if at == NONE { fail Bad.Material(name.clone()) }
+    let r = Reader.new(move d, missing)
+    r.notes = r.d.notes.clone()
+    let own = r.d.all[at.to_u64()].get("name")
+    let s: Option<Surface> = if r.d.all[at.to_u64()].name == "surfacematerial" { r.surface_in(0u32, at, "surfaceshader", 0) } else { r.surface(0u32, at, 0) }
+    if r.d.port(at, "input", "backsurfaceshader") != NONE { r.note("backsurface isn't supported") }
+    if r.over() { fail Bad.Text { at: 0, what: "the graph is too large" } }
+    if move s is .Some(x) {
+        let m = r.finish(own, move x)
+        m.lift = r.lift(at)
+        m.notes = r.notes.clone()
+        m
+    } else { fail Bad.Material(own) }
+}
+/// at: the material. None: the surface stays where it is
+priv fn Reader.lift(mut r: Reader, at: u32) -> Option<Lift> {
+    let p = r.d.port(at, "input", "displacementshader")
+    if p == NONE { return .None }
+    // these images don't need a place in the shader of the material
+    r.room = 24
+    let i = match r.source(0u32, p) { .Node(s, a, _o) => r.raised(s, a, 0), _ => NONE }
+    if r.over() { r.note("displacement: the graph is too large"); return .None }
+    if i == NONE || r.g.is_(i, 0.0) { return .None }
+    let w = r.g.write([(0u32, i)], true)
+    if w.text.contains("view_") { r.note("displacement: it can't depend on the camera") }
+    let images: Vec<Image> = []
+    for x in r.images { if w.text.contains("(t${x.slot},") { images.push(x.clone()) } }
+    .Some(Lift { ray: move w.text, helpers: helpers(w.helpers), data: move w.data, images: move images, flat: r.g.known(i) })
+}
+/// The direction that a node of the type displacementshader gives, or NONE
+priv fn Reader.raised(mut r: Reader, s: u32, at: u32, deep: u64) -> u32 {
+    let n = r.d.all[at.to_u64()].name.clone()
+    if deep > 20 || r.over() { r.note("$n: goes in a circle or too deep"); return NONE }
+    if n == "displacement" {
+        let (v, k) = (r.get(s, at, "displacement", "0"), r.get(s, at, "scale", "1"))
+        let x = r.g.op("mul", [v, k])
+        if r.g.kind(x) != 1u32 { return r.g.to(x, 3u32) }
+        let z = r.g.fixed([0.0, 0.0])
+        return r.g.op("join", [z, x])
+    }
+    if n == "mix" {
+        let (a, b, m) = (r.raised_in(s, at, "bg", deep), r.raised_in(s, at, "fg", deep), r.get(s, at, "mix", "0"))
+        let z = r.g.fixed([0.0, 0.0, 0.0])
+        return r.g.op("mix", [if a == NONE { z } else { a }, if b == NONE { z } else { b }, m])
+    }
+    if n == "dot" { return r.raised_in(s, at, "in", deep) }
+    let (def, graph) = r.definition(at)
+    if def == NONE { r.note("displacement: $n isn't supported"); return NONE }
+    let inner = r.enter(graph, at, s, def)
+    for k in r.d.all[graph.to_u64()].kids.clone() { if r.d.all[k.to_u64()].name == "output" { return match r.source(inner, k) { .Node(s2, a2, _o) => r.raised(s2, a2, deep + 1), _ => NONE } } }
+    NONE
+}
+priv fn Reader.raised_in(mut r: Reader, s: u32, at: u32, name: str, deep: u64) -> u32 {
+    let p = r.d.port(at, "input", name)
+    if p == NONE { return NONE }
+    match r.source(s, p) { .Node(s2, a2, _o) => r.raised(s2, a2, deep + 1), _ => NONE }
+}
+priv fn Reader.finish(mut r: Reader, name: str, move s: Surface) -> Material {
+    let (z, o) = (r.g.number(0.0), r.g.number(1.0))
+    let m = Material { name: name.clone(), words: [], flags: 0u32, solid: false, graph: .None, images: [], notes: [] }
+    let (clear, coat, sheen, film, through, brush) = (!r.g.is_(s.is_[CLEAR], 0.0), !r.g.is_(s.is_[COAT], 0.0), !r.g.is_(s.is_[SHEEN], 0.0), !r.g.is_(s.is_[FILM], 0.0), !r.g.is_(s.is_[THROUGH], 0.0), !r.g.is_(s.is_[BRUSH], 0.0))
+    let flags: u32 = if s.unlit { 8 } else { 0 }
+    if s.cut > 0.0 { flags |= 5; m.words.push((7u32, s.cut.to_bits())) } else if !r.g.is_(s.is_[ALPHA], 1.0) { flags |= 6 }
+    if s.thin { flags |= 4 }
+    if !s.unlit {
+        if clear { flags |= 32 }
+        if brush { flags |= 64 }
+        if film { flags |= 128 }
+        if through { flags |= 256 }
+        if clear && !r.g.is_(s.is_[SPREAD], 0.0) { flags |= 512 }
+        if s.gloss { flags |= 1024; let v = s.is_[ROUGH]; s.is_[ROUGH] = r.g.op("sub", [o, v]) }
+        if s.cloudy { flags |= 2048 }
+        if coat || sheen || (flags & 0xfe0u32) != 0u32 || !r.g.is_(s.is_[IOR], 1.5) || !r.g.is_(s.is_[SHINE], 1.0) || !r.g.is_(s.is_[HEAD_ON], 1.0) { flags |= 16 }
+        m.solid = s.solid && !s.thin && (clear || s.cloudy)
+    }
+    let results: Vec<(u32, u32)> = []
+    let sets: Vec<(u32, u32)> = []
+    for w in WORDS {
+        // what the material doesn't use needs no numbers
+        if s.unlit && w.1 > 3u32 { continue }
+        if (w.1 == 27u32 || w.1 == 32u32) && !coat || (w.1 == 28u32 || w.1 == 31u32) && !sheen || w.1 >= 209u32 && w.1 <= 212u32 && !film || (w.1 == 213u32 || w.1 == 214u32) && !through || (w.1 == 218u32 || w.1 == 221u32) && !s.cloudy || (w.1 == 19u32 || w.1 == 20u32) && !clear && !through || w.1 == 17u32 && !clear || w.1 == 217u32 && !clear { continue }
+        let i = r.g.to(s.is_[w.0], w.2)
+        // no picture of the light behind it: a single number would only make everything darker, and MaterialX leaves it out as well
+        if w.0 == SHADE && r.g.known(i) { continue }
+        // blending and cutting need it as it is, and nothing else may leave its range
+        if w.0 == METAL || w.0 == COAT || w.0 == CLEAR || w.0 == ROUGH || w.0 == FILM || w.0 == THROUGH || w.0 == ALPHA || w.0 == SHADE || w.0 == SHEEN_ROUGH || w.0 == COAT_ROUGH { i = r.g.op("clamp", [i, z, o]) }
+        else if w.0 != AHEAD { i = r.g.op("max", [i, z]) }
+        if r.g.known(i) {
+            let v = r.g.nodes[i.to_u64()].value.clone()
+            for k in 0..w.2.to_u64() { m.words.push((w.1 + k.to_u32(), v[k].to_bits())) }
+            if w.0 == FILM_THICK { m.words.push((211u32, v[0].to_bits())) }
+            continue
+        }
+        for k in 0..w.2 { m.words.push((w.1 + k, w.3.to_bits())) }
+        if w.0 == FILM_THICK { m.words.push((211u32, w.3.to_bits())) }
+        results.push((w.1, i))
+        sets.push((w.1, w.2))
+    }
+    if brush {
+        let (a, q) = (r.g.op("cos", [s.is_[TURNED]]), r.g.op("sin", [s.is_[TURNED]]))
+        for w in [(207u32, r.mul(s.is_[BRUSH], a), 0.5f32), (208u32, r.mul(s.is_[BRUSH], q), 0.0)] {
+            if r.g.known(w.1) { m.words.push((w.0, r.g.first(w.1).to_bits())) } else { m.words.push((w.0, w.2.to_bits())); results.push((w.0, w.1)); sets.push((w.0, 1u32)) }
+        }
+    }
+    if !s.unlit { for w in [(NORMAL_WORD, NORMAL, true), (COAT_NORMAL_WORD, COAT_NORMAL, coat)] { if w.2 && r.g.op_of(s.is_[w.1]) != "at_normal" && !r.up(s.is_[w.1]) { let v = r.g.to(s.is_[w.1], 3u32); let u = r.g.op("normal", [v]); results.push((w.0, u)); sets.push((w.0, 3u32)) } } }
+    if results.len() > 0 {
+        flags |= 16
+        let (a, b) = (r.g.write(results, false), r.g.write(results, true))
+        let uses: u32 = 0
+        for x in [("wn_", USES_NORMAL), ("wt_", USES_TANGENT | USES_NORMAL), ("wb_", USES_TANGENT | USES_NORMAL), ("i.rest", USES_REST), ("view_", USES_VIEW)] { if a.text.contains(x.0) { uses |= x.1 } }
+        // only images that are left in the text
+        for x in r.images { if a.text.contains("(t${x.slot},") { m.images.push(x.clone()) } }
+        m.graph = .Some(Graph { pixel: move a.text, ray: move b.text, helpers: helpers(b.helpers), sets: move sets, data: move b.data, uses })
+    }
+    m.flags = flags
+    m.notes = r.notes.clone()
+    m
+}

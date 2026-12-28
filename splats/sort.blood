@@ -1,0 +1,73 @@
+//! Sorts splats where no compute shader can: for WebGL and on the processor. The same steps as the shaders in splats-shader.js, with the same words.
+namespace blood_splats
+
+/// Words of a cloud at one place in the table, see splats-shader.js
+pub const PLACE: u64 = 32
+/// Splats of a block. A cloud takes whole blocks
+pub const BLOCK: u64 = 1024
+/// The key of a splat that can't be seen
+pub const UNSEEN: u32 = 0xffffffff
+
+/// What is the same for all splats of a picture. clip: from the world to the picture. nearest, shift: how a distance becomes a key
+@derive(Copy)
+pub struct Eye { clip: [f32; 16], at: [f32; 3], nearest: u32, shift: u32 }
+
+@inline
+priv fn long(x: f32, y: f32, z: f32) -> f32 { (x * x + y * y + z * z).sqrt() }
+
+/// The keys of the splats of one block: small ones are far away. keys: where they go. Returns how many can be seen
+@overflow(wrap)
+pub fn keys(eye: Eye, base: [u32], place: [u32], block: u64, mut out: [u32]) -> u32 {
+    let start = block * BLOCK - place[24].to_u64()
+    let n = std.num.min(BLOCK, place[25].to_u64() - start)
+    let from = (place[21].to_u64() + start) * 8
+    let d = base[from..from + n * 8]
+    let m = [0.0f32; 12]
+    for k in 0..12u64 { m[k] = f32.from_bits(place[k]) }
+    // the matrix that goes from the cloud to the picture right away: rows for x, y, z and w
+    let c = eye.clip
+    let q = [0.0f32; 16]
+    for r in 0..4u64 { for k in 0..4u64 { q[r * 4 + k] = c[r] * m[k] + c[4 + r] * m[4 + k] + c[8 + r] * m[8 + k] + (if k == 3 { c[12 + r] } else { 0.0f32 }) } }
+    let w = long(c[3], c[7], c[11]) * 1.3
+    let grow = 3.0 * f32.from_bits(place[26])
+    let (gx, gy) = (grow * (long(c[0], c[4], c[8]) + w), grow * (long(c[1], c[5], c[9]) + w))
+    let seen: u32 = 0
+    for i in 0..n {
+        let s = d[i * 8..i * 8 + 8]
+        let (x, y, z) = (f32.from_bits(s[0]), f32.from_bits(s[1]), f32.from_bits(s[2]))
+        let (qx, qy, qz, qw) = (q[0] * x + q[1] * y + q[2] * z + q[3], q[4] * x + q[5] * y + q[6] * z + q[7], q[8] * x + q[9] * y + q[10] * z + q[11], q[12] * x + q[13] * y + q[14] * z + q[15])
+        let a = s[5] & 0xffff
+        let b = s[5] >> 16
+        let e = s[6] & 0xffff
+        let most = if a > b { if a > e { a } else { e } } else if b > e { b } else { e }
+        let r = from_small(most)
+        if (s[4] >> 16) != 0 && qz >= 0.0 && qz <= qw && qw > 0.0 && qx.abs() <= qw + r * gx && qy.abs() <= qw + r * gy {
+            let far = long(m[0] * x + m[1] * y + m[2] * z + m[3] - eye.at[0], m[4] * x + m[5] * y + m[6] * z + m[7] - eye.at[1], m[8] * x + m[9] * y + m[10] * z + m[11] - eye.at[2]).to_bits()
+            let k = if far > eye.nearest { (far - eye.nearest) >> eye.shift } else { 0u32 }
+            out[i] = 65535 - (if k > 65535 { 65535u32 } else { k })
+            seen += 1
+        } else { out[i] = UNSEEN }
+    }
+    for i in n..BLOCK { out[i] = UNSEEN }
+    seen
+}
+
+/// Sorts all of them, one after the other: for browsers. table: the clouds, then one word for each block. order gets the splats that can be seen from far to near, counted
+/// over all clouds. Both order and temp have room for all blocks. Returns how many there are.
+@overflow(wrap)
+pub fn sort(eye: Eye, base: [u32], table: [u32], places: u64, mut order: [u32], mut temp: [u32]) -> u32 {
+    let blocks = table.len() - places * PLACE
+    let low = [0u32; 256]
+    let high = [0u32; 256]
+    for b in 0..blocks {
+        let p = table[places * PLACE + b].to_u64() * PLACE
+        let _ = keys(eye, base, table[p..p + PLACE], b, mut order[b * BLOCK..(b + 1) * BLOCK])
+    }
+    let all = blocks * BLOCK
+    for i in 0..all { let k = order[i]; if k != UNSEEN { low[(k & 255).to_u64()] += 1; high[((k >> 8) & 255).to_u64()] += 1 } }
+    let (l, h) = (0u32, 0u32)
+    for d in 0..256u64 { let n = low[d]; low[d] = l; l += n; let m = high[d]; high[d] = h; h += m }
+    for i in 0..all { let k = order[i]; if k != UNSEEN { let d = (k & 255).to_u64(); temp[low[d].to_u64()] = ((k >> 8) << 24) | i.to_u32(); low[d] += 1 } }
+    for i in 0..l.to_u64() { let v = temp[i]; let d = (v >> 24).to_u64(); order[high[d].to_u64()] = v & 0xffffff; high[d] += 1 }
+    l
+}

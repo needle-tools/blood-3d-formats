@@ -1,0 +1,29 @@
+namespace blood_image_light.image_light_tests
+
+/// Light from one level of 16 pixels, all of them this grey, and the same from all sides
+priv fn grey(intensity: f32) -> blood_image_light.Light {
+    let l = blood_image_light.Light { size: 16, levels: 1, intensity, turn: [0.0, 0.0, 0.0, 1.0], around: [0.0; 27] }
+    for k in 0..3u64 { l.around[k] = 3.1415927 }
+    l
+}
+/// The number that 16 bits of a half float stand for
+priv fn number(h: u32) -> f32 { f32.from_bits(((h & 0x7fff) << 13) + 0x38000000) }
+
+test "sizes of the levels" {
+    let l = grey(1.0)
+    assert l.face() == 16 && l.count() == 2 && l.width(0) == 20 && l.width(1) == 10
+    let large = blood_image_light.Light { size: 4096, ..l }
+    assert large.face() == 1024 && large.side(3) == 512
+}
+
+test "even light stays even" {
+    let l = grey(2.0)
+    let texels = Vec.filled<u8>(16 * 16 * 6 * 4, 255)
+    for level in 0..l.count() {
+        let w = l.width(level)
+        let out = Vec.filled<u32>(w * w * blood_image_light.FACES * 2, 0)
+        l.rows(blood_image_light.table(), texels, level, 0, mut out)
+        // the last level comes from the coefficients, the others from the images
+        for i in 0..out.len() / 2 { for h in [out[i * 2] & 0xffff, out[i * 2] >> 16, out[i * 2 + 1] & 0xffff] { assert (number(h) - 2.0).abs() < 0.01 } }
+    }
+}

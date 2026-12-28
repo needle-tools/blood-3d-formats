@@ -1,0 +1,49 @@
+namespace blood_meshopt.meshopt_tests
+
+// The data comes from meshoptimizer's encoder. test-unpack.mjs compares many more kinds with its decoder.
+
+priv const INDICES: [u8; 9] = [209, 20, 4, 177, 9, 0, 0, 0, 0]
+priv const TRIANGLES: [u8; 19] = [225, 240, 16, 0, 118, 135, 86, 103, 120, 169, 134, 101, 137, 104, 152, 1, 105, 0, 0]
+// Three elements of a float and a whole number: 0.5 and 0, 1.5 and 1000, 2.5 and 2000. In both versions of the format
+priv const OLD: [u8; 63] = [160, 0, 0, 1, 60, 0, 0, 0, 127, 192, 1, 8, 0, 0, 0, 1, 60, 0, 0, 0, 47, 47, 1, 60, 0, 0, 0, 6, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 63, 0, 0, 0, 0]
+priv const NEW: [u8; 39] = [161, 250, 175, 0, 127, 192, 0, 0, 2, 0, 47, 47, 0, 6, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 63, 0, 0, 0, 0, 0, 0]
+// 1, -2.5 and 0.375 for the exponential filter
+priv const EXPONENTIAL: [u8; 52] = [160, 0, 1, 60, 0, 0, 0, 17, 22, 1, 24, 0, 0, 0, 1, 44, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 246]
+
+priv fn shorts(d: [u8]) -> Vec<u32> { [std.bytes.load_u16_le(d, i * 2).to_u32() for i in 0..d.len() / 2] }
+
+test "indices" {
+    let list = [0u8; 6]
+    assert blood_meshopt.unpack(INDICES, 2, 0, 3, 2, mut list) == blood_meshopt.OK
+    assert shorts(list) == [5u32, 6, 300]
+    let two = [0u8; 12]
+    assert blood_meshopt.unpack(TRIANGLES, 1, 0, 6, 2, mut two) == blood_meshopt.OK
+    assert shorts(two) == [0u32, 1, 2, 2, 1, 3]
+}
+
+test "attributes in both versions" {
+    for old in [true, false] {
+        let out = [0u8; 24]
+        assert blood_meshopt.unpack(if old { OLD[0..] } else { NEW[0..] }, 0, 0, 3, 8, mut out) == blood_meshopt.OK
+        for i in 0..3u64 {
+            assert f32.from_bits(std.bytes.load_u32_le(out, i * 8)) == i.to_f32() + 0.5
+            assert std.bytes.load_u32_le(out, i * 8 + 4) == i.to_u32() * 1000
+        }
+    }
+}
+
+test "the exponential filter" {
+    let out = [0u8; 12]
+    assert blood_meshopt.unpack(EXPONENTIAL, 0, 3, 3, 4, mut out) == blood_meshopt.OK
+    let want = [1.0f32, -2.5, 0.375]
+    for i in 0..3u64 { assert f32.from_bits(std.bytes.load_u32_le(out, i * 4)) == want[i] }
+}
+
+test "damaged data and numbers that don't fit are refused" {
+    let out = [0u8; 24]
+    for n in 0..OLD.len() { assert blood_meshopt.unpack(OLD[0..n], 0, 0, 3, 8, mut out) != blood_meshopt.OK }
+    assert blood_meshopt.unpack(INDICES, 0, 0, 3, 8, mut out) == blood_meshopt.HEADER
+    assert blood_meshopt.unpack(OLD, 0, 0, 4, 8, mut out) == blood_meshopt.ARGUMENTS
+    assert blood_meshopt.unpack(OLD, 0, 2, 6, 4, mut out) == blood_meshopt.ARGUMENTS
+    assert blood_meshopt.unpack(OLD, 3, 0, 3, 8, mut out) == blood_meshopt.ARGUMENTS
+}

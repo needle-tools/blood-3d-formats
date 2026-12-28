@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>A scene with blood-gltf</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#dfe3e8;font:15px system-ui}canvas{display:block;width:100%;height:100%;touch-action:none;cursor:grab}p{position:absolute;left:0;right:0;bottom:12px;margin:0;text-align:center;color:#444;pointer-events:none}</style>
+<canvas></canvas><p>Loading …</p>
+<script type="module">
+// One helmet, shown three times. They hang in a group that turns, and a spot light throws their shadows on a floor that is only visible in the shadow.
+// Drag to look around, scroll to come closer. ?model=<path> shows another file, ?webgl draws with WebGL 2
+import {createRenderer} from "../gltf.js";
+import {createScene, Camera, Light, Node} from "../scene.js";
+
+const Q = new URLSearchParams(location.search), text = document.querySelector("p"), canvas = document.querySelector("canvas");
+const models = "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/";
+try {
+  const renderer = await createRenderer(canvas, {lights: true, webgl: Q.has("webgl")});
+  const scene = createScene(renderer, {background: [.73, .77, .81], floor: {strength: .45}});
+  const model = await renderer.load(Q.get("model") ?? models + "DamagedHelmet/glTF-Binary/DamagedHelmet.glb");
+
+  // every model is 2 units large, whatever its file says
+  const {min, max} = model.box, size = Math.max(...max.map((v, i) => v - min[i])), scale = 2 / size, middle = min.map((v, i) => (v + max[i]) / 2);
+  const group = scene.add(new Node({name: "group"}));
+  const place = (x, z) => ({position: [x - middle[0] * scale, -min[1] * scale, z - middle[2] * scale], scale});
+  const first = group.add(scene.add(model, place(0, 1.6)));
+  group.add(first.clone(place(-1.6, -1)));
+  group.add(first.clone(place(1.6, -1)));
+
+  scene.add(new Light({type: "spot", position: [4, 8, 4], intensity: 260, outerConeAngle: .6, innerConeAngle: .3, shadow: {softness: 1.5}}).lookAt([0, .5, 0]));
+  scene.add(new Light({direction: [1, -.6, -.4], intensity: 1.2, color: [.75, .85, 1]}));
+  scene.add(new Light({direction: [-.2, -.3, -1], intensity: .8}));
+
+  const camera = new Camera({fov: .6});
+  let angle = .5, height = .45, far = 11, turning = true;
+  canvas.onpointerdown = (e) => canvas.setPointerCapture(e.pointerId);
+  canvas.onpointermove = (e) => { if (e.buttons) { turning = false; angle -= e.movementX * .008; height = Math.min(1.4, Math.max(.05, height + e.movementY * .006)); } };
+  canvas.addEventListener("wheel", (e) => { e.preventDefault(); far = Math.min(40, Math.max(3, far * Math.exp(e.deltaY * .001))); }, {passive: false});
+
+  text.textContent = "Drag to look around, scroll to come closer";
+  const frame = (now) => {
+    const w = Math.max(1, Math.round(canvas.clientWidth * devicePixelRatio)), h = Math.max(1, Math.round(canvas.clientHeight * devicePixelRatio));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    if (turning) group.rotation = [0, Math.sin(now / 8000), 0, Math.cos(now / 8000)];
+    camera.position = [Math.sin(angle) * Math.cos(height) * far, .8 + Math.sin(height) * far, Math.cos(angle) * Math.cos(height) * far];
+    scene.render(camera.lookAt([0, .8, 0]));
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+} catch (e) { console.error(e); text.textContent = e.message; }
+</script>

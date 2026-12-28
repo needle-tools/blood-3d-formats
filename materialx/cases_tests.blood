@@ -1,0 +1,17 @@
+namespace materialx
+
+fn alike(a: f32, b: f32, e: f32) -> bool { let m = b.abs().max(1.0); (a - b).abs() <= e * m }
+
+test "constant nodes are calculated here, and give what MaterialX gives" {
+    let (n, bad) = (0u64, "")
+    for (xml, type_, want) in CASES {
+        let p = probe(xml, type_, false)?
+        for x in p.notes { bad.push("$xml: $x\n") }
+        if p.value.len() == 0 { continue }
+        n += 1
+        for k in 0..p.value.len() { if !alike(p.value[k], want[k], 2.0e-5) { bad.push("$xml\n    ${k}: ${p.value[k]}, not ${want[k]}\n") } }
+    }
+    if bad != "" { provide { std.sys.Host } { std.sys.Stdio.eprintln(bad) } }
+    assert bad == ""
+    assert n > 100
+}

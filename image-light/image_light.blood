@@ -1,0 +1,139 @@
+/// Light that comes with a glTF file, for EXT_lights_image_based. The file has a cube map in several levels, for a roughness from 0 to 1 in even steps, and nine coefficients of the
+/// light that falls on a surface from all sides. This makes the texture that all renderers here read, see ../textures/env.js: six faces below each other that go on a little beyond
+/// their edges, level l of n for the roughness 1 - sqrt(1 - l / (n - 1)), and 8 pixels along a face in the last level. That one is also the light of matte surfaces, so the
+/// coefficients go there.
+///
+/// The specification leaves some things open. They are as in its only sample, EnvironmentTest, whose images, coefficients and screenshot fit together like this:
+/// - The colours are sRGB, also in RGBD images, where the linear colour is divided by alpha.
+/// - The first row of an image is at the bottom of the face, in the usual directions of a cube map. Those are mirrored along x in the world, as in every cube map.
+/// - The coefficients are for 1, y, z, x, xy, yz, 3z² - 1, xz and x² - y² without any factors. Their sum is the light that arrives at a surface, which reflects 1/pi of it.
+/// - The rotation turns the environment, not the directions that look it up.
+namespace blood_image_light
+
+/// Faces and levels of the lighting
+pub const FACES: u64 = 6
+/// Pixels along a face of the first level. Larger images are only read as finely as this needs
+priv const MOST: u64 = 1024
+
+/// The light of a file. size: pixels along a face of its first level, each further one has half as many. levels: how many. turn: rotation as x, y, z, w. around: nine coefficients for
+/// red, green and blue
+@derive(Copy)
+pub struct Light { size: u64, levels: u64, intensity: f32, turn: [f32; 4], around: [f32; 27] }
+
+/// Pixels along a face of the lighting's first level, without what goes beyond the edges
+pub fn Light.face(l: Light) -> u64 { let w: u64 = 16; while w * 2 <= l.size && w < MOST { w = w * 2 }; w }
+/// Levels of the lighting
+pub fn Light.count(l: Light) -> u64 { let (n, w): (u64, u64) = (1, l.face()); while w > 8 { n = n + 1; w = w / 2 }; n }
+/// Width of a level of the lighting. It is six times as high
+pub fn Light.width(l: Light, level: u64) -> u64 { (l.face() >> level.to_u32()) * 5 / 4 }
+/// Pixels along the images of a level in the file
+pub fn Light.side(l: Light, level: u64) -> u64 { std.num.max(l.size >> level.to_u32(), 1) }
+
+/// sRGB bytes as linear light
+pub fn table() -> [f32; 256] {
+    let t = [0.0f32; 256]
+    for i in 0..256u64 { let c = i.to_f32() / 255.0; t[i] = if c <= 0.04045 { c / 12.92 } else { (((c + 0.055) / 1.055).log2() * 2.4).exp2() } }
+    t
+}
+
+/// Where a place on a face is. u to the right, v up, both from -1 to 1
+@inline(always)
+priv fn direction(face: u64, u: f32, v: f32) -> [f32; 3] {
+    if face == 0 { [1.0, v, 0.0 - u] } else if face == 1 { [-1.0, v, u] } else if face == 2 { [u, 1.0, 0.0 - v] } else if face == 3 { [u, -1.0, v] } else if face == 4 { [u, v, 1.0] } else { [0.0 - u, v, -1.0] }
+}
+/// The other way round
+@inline(always)
+priv fn place(d: [f32; 3]) -> (u64, f32, f32) {
+    let (x, y, z) = (d[0].abs(), d[1].abs(), d[2].abs())
+    if x >= y && x >= z { let q = 1.0 / x; if d[0] > 0.0 { (0, 0.0 - d[2] * q, d[1] * q) } else { (1, d[2] * q, d[1] * q) } }
+    else if y >= z { let q = 1.0 / y; if d[1] > 0.0 { (2, d[0] * q, 0.0 - d[2] * q) } else { (3, d[0] * q, d[2] * q) } }
+    else { let q = 1.0 / z; if d[2] > 0.0 { (4, d[0] * q, d[1] * q) } else { (5, 0.0 - d[0] * q, d[1] * q) } }
+}
+/// From a direction of the lighting to one of the file's cube map
+@inline(always)
+priv fn turned(l: Light, d: [f32; 3]) -> [f32; 3] {
+    // q* v q, with x mirrored before and after
+    let (x, y, z, w) = (0.0 - l.turn[0], 0.0 - l.turn[1], 0.0 - l.turn[2], l.turn[3])
+    let v = [0.0 - d[0], d[1], d[2]]
+    let t = [2.0 * (y * v[2] - z * v[1]), 2.0 * (z * v[0] - x * v[2]), 2.0 * (x * v[1] - y * v[0])]
+    [0.0 - (v[0] + w * t[0] + y * t[2] - z * t[1]), v[1] + w * t[1] + z * t[0] - x * t[2], v[2] + w * t[2] + x * t[1] - y * t[0]]
+}
+
+/// A pixel, which may be a little beyond the edge of the face. That is one of the face next to it
+@inline(always)
+@overflow(wrap)
+priv fn pixel(texels: [u8], linear: [f32; 256], first: u64, side: u64, face: u64, x: i32, y: i32) -> [f32; 3] {
+    let (f, i, j) = (face, x, y)
+    let n = side.to_i32()
+    if x < 0 || y < 0 || x >= n || y >= n {
+        let p = place(direction(face, (x.to_f32() * 2.0 + 1.0) / n.to_f32() - 1.0, (y.to_f32() * 2.0 + 1.0) / n.to_f32() - 1.0))
+        f = p.0
+        i = std.num.max(std.num.min(((p.1 + 1.0) * 0.5 * n.to_f32()).to_i32(), n - 1), 0)
+        j = std.num.max(std.num.min(((p.2 + 1.0) * 0.5 * n.to_f32()).to_i32(), n - 1), 0)
+    }
+    let at = (first + (f * side + j.to_u64()) * side + i.to_u64()) * 4
+    let a = 255.0 / std.num.max(texels[at + 3], 1u8).to_f32()
+    [linear[texels[at].to_u64()] * a, linear[texels[at + 1].to_u64()] * a, linear[texels[at + 2].to_u64()] * a]
+}
+/// Between four pixels of a level
+@inline(always)
+@overflow(wrap)
+priv fn read(texels: [u8], linear: [f32; 256], first: u64, side: u64, d: [f32; 3]) -> [f32; 3] {
+    let (f, u, v) = place(d)
+    let (x, y) = ((u + 1.0) * 0.5 * side.to_f32() - 0.5, (v + 1.0) * 0.5 * side.to_f32() - 0.5)
+    let (i, j) = (x.floor(), y.floor())
+    let (a, b) = (x - i, y - j)
+    let (p, q) = (i.to_i32(), j.to_i32())
+    let (c, e, g, h) = (pixel(texels, linear, first, side, f, p, q), pixel(texels, linear, first, side, f, p + 1, q), pixel(texels, linear, first, side, f, p, q + 1), pixel(texels, linear, first, side, f, p + 1, q + 1))
+    let r = [0.0f32; 3]
+    for k in 0..3u64 { r[k] = (c[k] * (1.0 - a) + e[k] * a) * (1.0 - b) + (g[k] * (1.0 - a) + h[k] * a) * b }
+    r
+}
+
+/// To the nearest half float. What is too large becomes the largest one
+@inline(always)
+@overflow(wrap)
+priv fn half(x: f32) -> u32 {
+    let v = if x > 65504.0 { 65504.0f32 } else if x > 0.0 { x } else { 0.0f32 }
+    ((v * f32.from_bits(0x07800000u32)).to_bits() + 4096u32) >> 13u32
+}
+
+/// Some rows of a level of the lighting, from row `top` on, with two words for each pixel. texels: all images of the file, level by level and face by face, with four bytes for each pixel
+@overflow(wrap)
+pub fn Light.rows(l: Light, linear: [f32; 256], texels: [u8], level: u64, top: u64, mut out: [u32]) {
+    let (w, n) = (l.width(level), l.count())
+    let last = level + 1 == n
+    // which of the file's levels this roughness lies between
+    let rough = 1.0 - (1.0 - level.to_f32() / (n - 1).to_f32()).sqrt()
+    let at = rough * (l.levels - 1).to_f32()
+    let one = std.num.min(at.to_u64(), l.levels - 1)
+    let two = std.num.min(one + 1, l.levels - 1)
+    let part = at - one.to_f32()
+    let starts = [0u64; 2]
+    for k in 0..two { let s = l.side(k); if k < one { starts[0] = starts[0] + s * s * FACES }; starts[1] = starts[1] + s * s * FACES }
+    // as many places in each pixel as it takes to see all of the file's
+    let fine = std.num.max((l.side(one) + (l.face() >> level.to_u32()) - 1) / (l.face() >> level.to_u32()), 1)
+    let share = l.intensity / (fine * fine).to_f32()
+    let step = 2.5 / w.to_f32()
+    for y in 0..out.len() / (w * 2) { for x in 0..w {
+        let (face, row) = ((top + y) / w, (top + y) % w)
+        let sum = [0.0f32; 3]
+        if last {
+            let d = turned(l, direction(face, (x.to_f32() + 0.5) * step - 1.25, 1.25 - (row.to_f32() + 0.5) * step))
+            let long = 1.0 / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+            let (a, b, c) = (d[0] * long, d[1] * long, d[2] * long)
+            let by = [1.0f32, b, c, a, a * b, b * c, 3.0 * c * c - 1.0, a * c, a * a - b * b]
+            for k in 0..9u64 { for e in 0..3u64 { sum[e] = sum[e] + by[k] * l.around[k * 3 + e] * 0.31830989 * l.intensity } }
+        } else {
+            for j in 0..fine { for i in 0..fine {
+                let d = turned(l, direction(face, (x.to_f32() + (i.to_f32() + 0.5) / fine.to_f32()) * step - 1.25, 1.25 - (row.to_f32() + (j.to_f32() + 0.5) / fine.to_f32()) * step))
+                let p = read(texels, linear, starts[0], l.side(one), d)
+                let q = if part > 0.0 { read(texels, linear, starts[1], l.side(two), d) } else { p }
+                for e in 0..3u64 { sum[e] = sum[e] + (p[e] + (q[e] - p[e]) * part) * share }
+            } }
+        }
+        let to = (y * w + x) * 2
+        out[to] = half(sum[0]) | half(sum[1]) << 16u32
+        out[to + 1] = half(sum[2]) | 0x3c000000u32
+    } }
+}

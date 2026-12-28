@@ -1,0 +1,8 @@
+/// `brb_decoders.cabi`: `brb_decoders` for JavaScript. `inflate.wasm` is made from it.
+Package {
+    name: "brb_decoders.cabi"
+    version: "0.1.0"
+    src: "."
+    deps: [Dep { name: "brb_decoders", source: .Path { path: ".." } }]
+    ffi: Ffi { symbols: ["brb_*"], common: Link { ld_flags: ["--allow-undefined"] } }
+}

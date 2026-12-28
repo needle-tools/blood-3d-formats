@@ -1,0 +1,7 @@
+/// `brb_ktx2`: KTX2 files with UASTC and ETC1S for the GPU, or as pixels.
+Package {
+    name: "brb_ktx2"
+    version: "0.1.0"
+    src: "."
+    ffi: Ffi { symbols: ["brb_*"] }
+}

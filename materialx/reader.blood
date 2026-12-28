@@ -1,0 +1,624 @@
+/// What the nodes of a document mean, after the specification of MaterialX 1.39 and its libraries. The result is a Network.
+namespace materialx
+
+/// A graph as it's used at one place. caller: the element that has its inputs, or NONE. up: where that element is. def: the nodedef with the usual values
+@derive(Copy)
+priv struct Scope { graph: u32, caller: u32, up: u32, def: u32 }
+/// file: as in the document, with its fileprefix. srgb: whether the numbers in it have the curve of sRGB. mode: how it's read, in the bits that plan.blood has for samplers
+/// slot: which texture of the shader it is
+pub struct Image { pub file: str, pub srgb: bool, pub mode: u32, pub slot: u32 }
+/// room: how many images there may be
+struct Reader { d: Document, g: Network, scopes: Vec<Scope>, memo: Map<str, u32>, notes: Vec<str>, own: u64, images: Vec<Image>, missing: Vec<str>, depth: u64, work: u64, room: u64 }
+/// Where a connection leads
+priv enum Source { Node(u32, u32, str), Value(u32, u32), Nothing }
+
+priv const MOST_WORK: u64 = 200000
+/// What a graph may use: the other slots only count with certain materials
+priv const FREE_SLOTS: [u32; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+priv const TURN: f32 = 0.017453292519943295
+
+fn Reader.new(move d: Document, missing: [str]) -> Reader {
+    let own = d.all.len()
+    let m: Vec<str> = []
+    for x in missing { m.push(x.clone()) }
+    Reader { d: move d, g: Network.new(), scopes: [Scope { graph: 0u32, caller: NONE, up: 0u32, def: NONE }], memo: Map.new<str, u32>(), notes: [], own, images: [], missing: move m, depth: 0, work: 0, room: FREE_SLOTS.len() }
+}
+fn Reader.note(mut r: Reader, text: str) { for x in r.notes { if x == text { return } }; if r.notes.len() < 100 { r.notes.push(text.clone()) } }
+fn Reader.over(r: Reader) -> bool { r.work >= MOST_WORK || r.g.full() }
+/// The name of an element, for notes
+priv fn Reader.called(r: Reader, i: u32) -> str { let e = r.d.all[i.to_u64()]; let n = e.get("name"); if n == "" { e.name.clone() } else { "$n (${e.name})" } }
+
+priv fn kind_for(type_: str) -> u32 {
+    if type_ == "float" || type_ == "integer" || type_ == "boolean" { 1 } else if type_ == "vector2" { 2 } else if type_ == "color3" || type_ == "vector3" { 3 } else if type_ == "color4" || type_ == "vector4" { 4 }
+    else if type_ == "matrix33" { 9 } else if type_ == "matrix44" { 16 } else { 0 }
+}
+/// Numbers in a text, with commas or spaces between them
+priv fn numbers(s: str) -> Vec<f32> {
+    let r: Vec<f32> = []
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() && r.len() < 16 {
+        while i < b.len() && (b[i] <= ' ' || b[i] == ',') { i = i + 1 }
+        let from = i
+        while i < b.len() && b[i] > ' ' && b[i] != ',' { i = i + 1 }
+        if i == from { break }
+        let t = std.text.from_utf8_lossy(b[from..i].to_vec())
+        let v: f32 = if t == "true" { 1.0 } else if t == "false" { 0.0 } else { (std.num.parse_f64(t) catch { std.Malformed { .. } => 0.0f64 }).to_f32() }
+        r.push(if std.f32.is_finite(v) { v } else { 0.0 })
+    }
+    r
+}
+
+/// Follows an input or output of an element to the node or value that it stands for
+@overflow(wrap)
+fn Reader.source(mut r: Reader, scope_: u32, port_: u32) -> Source {
+    let (scope, port) = (scope_, port_)
+    for _i in 0..200 {
+        r.work = r.work + 1
+        let e = r.d.all[port.to_u64()]
+        let s = r.scopes[scope.to_u64()]
+        let name = e.get("interfacename")
+        if name != "" {
+            if s.caller != NONE {
+                let p = r.d.port(s.caller, "input", name)
+                if p != NONE && r.speaks(p) { scope = s.up; port = p; continue }
+                p = if s.def == NONE { NONE } else { r.d.port(s.def, "input", name) }
+                if p != NONE { port = p; continue }
+            }
+            let p = r.d.port(s.graph, "input", name)
+            if p == NONE || p == port { r.note("${r.called(port)}: there is no input \"$name\""); return .Nothing }
+            // what is connected to it lies outside of the graph
+            if !r.d.all[p.to_u64()].has("interfacename") { scope = s.up }
+            port = p
+            continue
+        }
+        let output = e.get("output")
+        let graph = e.get("nodegraph")
+        let node = e.get("nodename")
+        if graph == "" && node != "" { let at = r.beside(scope, node); if at != NONE && r.d.all[at.to_u64()].name == "nodegraph" { graph = move node; node = "" } }
+        if graph != "" {
+            let at = r.beside(scope, graph)
+            if at == NONE || r.d.all[at.to_u64()].name != "nodegraph" { r.note("${r.called(port)}: there is no graph \"$graph\""); return .Nothing }
+            let p = r.d.port(at, "output", output)
+            if output == "" { for k in r.d.all[at.to_u64()].kids { if p == NONE && r.d.all[k.to_u64()].name == "output" { p = k } } }
+            if p == NONE { r.note("${r.called(port)}: \"$graph\" has no output \"$output\""); return .Nothing }
+            scope = r.enter(at, NONE, scope, NONE)
+            port = p
+            continue
+        }
+        if node != "" {
+            let at = r.beside(scope, node)
+            if at == NONE { r.note("${r.called(port)}: there is no node \"$node\""); return .Nothing }
+            // a node outside of the graph
+            let its = if r.d.all[at.to_u64()].parent == s.graph { scope } else { 0u32 }
+            return .Node(its, at, output)
+        }
+        if output != "" && !e.has("value") { let at = r.beside(scope, output); if at != NONE && at != port && r.d.all[at.to_u64()].name == "output" { port = at; continue } }
+        if e.has("value") || e.has("defaultgeomprop") { return .Value(scope, port) }
+        return .Nothing
+    }
+    r.note("${r.called(port_)}: goes in a circle")
+    .Nothing
+}
+priv fn Reader.speaks(r: Reader, port: u32) -> bool { let e = r.d.all[port.to_u64()]; for k in ["value", "nodename", "nodegraph", "interfacename", "output"] { if e.has(k) { return true } }; false }
+priv fn Reader.beside(r: Reader, scope: u32, name: str) -> u32 { let g = r.scopes[scope.to_u64()].graph; if g != 0u32 { let i = r.d.inside(g, name); if i != NONE && r.d.all[i.to_u64()].name != "input" { return i } }; r.d.named(name) }
+fn Reader.enter(mut r: Reader, graph: u32, caller: u32, up: u32, def: u32) -> u32 {
+    let key = "in $graph $caller $up"
+    if r.memo.lookup(key) is .Some(x) { return x }
+    r.scopes.push(Scope { graph, caller, up, def })
+    let i = r.scopes.len().to_u32() - 1
+    r.memo.insert(move key, i)
+    i
+}
+
+/// The value of an input, or NONE if it isn't given
+fn Reader.input(mut r: Reader, scope: u32, node: u32, name: str) -> u32 { let p = r.d.port(node, "input", name); if p == NONE { NONE } else { r.port(scope, p) } }
+fn Reader.port(mut r: Reader, scope: u32, port: u32) -> u32 {
+    let from = r.source(scope, port)
+    let i = match from {
+        .Node(s, at, output) => r.node(s, at, output),
+        .Value(_s, at) => r.literal(at),
+        .Nothing => NONE
+    }
+    // before version 1.39, an input could pick channels itself
+    let some = r.d.all[port.to_u64()].get("channels")
+    if i == NONE || some == "" { i } else { r.swizzled(i, some) }
+}
+priv fn Reader.swizzled(mut r: Reader, i: u32, some: str) -> u32 {
+    let list: Vec<u32> = []
+    let kind = r.g.kind(i)
+    if kind > 4u32 { return i }
+    for c in std.bytes.of_str(some) {
+        if list.len() == 4 { break }
+        let k: u32 = if c == 'r' || c == 'x' { 0 } else if c == 'g' || c == 'y' { 1 } else if c == 'b' || c == 'z' { 2 } else if c == 'a' || c == 'w' { 3 } else { 9 }
+        list.push(if k == 9u32 { r.g.number(if c == '1' { 1.0 } else { 0.0 }) } else { r.g.pick(i, k) })
+    }
+    if list.len() == 0 { i } else if list.len() == 1 { list[0] } else { r.g.op("join", list) }
+}
+/// One of the values
+fn Network.pick(mut g: Network, i: u32, which: u32) -> u32 { let k = g.kind(i); if k == 1u32 || k > 4u32 { i } else { g.op("pick${["x", "y", "z", "w"][std.num.min(which, k - 1).to_u64()]}", [i]) } }
+
+priv fn Reader.literal(mut r: Reader, port: u32) -> u32 {
+    let e = r.d.all[port.to_u64()]
+    let kind = kind_for(e.get("type"))
+    if e.has("defaultgeomprop") && !e.has("value") { let which = e.get("defaultgeomprop"); return r.place(which) }
+    if kind == 0u32 { return NONE }
+    let v = numbers(e.get("value"))
+    if v.len() == 0 { return NONE }
+    while v.len() < kind.to_u64() { v.push(if v.len() == 1 && kind < 5u32 { v[0] } else { 0.0 }) }
+    v.truncate(kind.to_u64())
+    let color = e.get("type").starts_with("color")
+    let own = port.to_u64() < r.own
+    let i = if own { let key = "value $port"; if r.memo.lookup(key) is .Some(x) { return x }; let i = r.g.given(move v); r.memo.insert(move key, i); i } else { r.g.fixed(v) }
+    if color && own { let space = r.d.around(port, "colorspace"); r.linear(i, space) } else { i }
+}
+/// From another colour space to the one everything here is calculated in, linear with the colours of Rec. 709
+fn Reader.linear(mut r: Reader, i: u32, space: str) -> u32 {
+    if space == "" || space == "lin_rec709" || space == "lin_srgb" || space == "none" || space == "raw" || space == "data" || space == "auto" { return i }
+    let kind = r.g.kind(i)
+    if kind < 3u32 || kind > 4u32 { return i }
+    let c = r.g.to(i, 3u32)
+    let curve: f32 = if space == "g18_rec709" { 1.8 } else if space == "g22_rec709" || space == "g22_ap1" { 2.2 } else if space == "rec709_display" { 2.4 } else if space == "adobergb" { 2.19921875 } else { 1.0 }
+    if space.starts_with("srgb") { c = r.g.op("from_srgb", [c]) }
+    else if curve != 1.0 { let k = r.g.number(curve); c = r.g.op("pow", [c, k]) }
+    else if space != "acescg" && space != "lin_ap1" && space != "lin_adobergb" && space != "lin_displayp3" { r.note("the color space $space isn't supported"); return i }
+    let m: Vec<f32> = if space == "acescg" || space == "lin_ap1" || space == "g22_ap1" { [1.705050992658, -0.130256417507, -0.024003356805, -0.621792120657, 1.140804736575, -0.128968976065, -0.083258872001, -0.010548319068, 1.15297233287] }
+        else if space.ends_with("adobergb") { [1.39835574, 0.0, 0.0, -0.398355744, 1.0, -0.0429289893, 0.0, 0.0, 1.04292899] }
+        else if space.ends_with("displayp3") { [1.22493029, -0.04205868, -0.01964128, -0.22492968, 1.04205894, -0.07864794, 0.0, 0.0, 1.09828925] } else { [] }
+    if m.len() != 0 { let k = r.g.fixed(m); c = r.g.op("times", [k, c]) }
+    if kind == 4u32 { let a = r.g.pick(i, 3u32); r.g.op("join", [c, a]) } else { c }
+}
+
+/// Geometry by the names that nodedefs have for it
+fn Reader.place(mut r: Reader, name: str) -> u32 {
+    if name == "UV0" || name == "st" || name == "uv" || name == "map1" || name == "st0" { return r.g.op("at_uv0", []) }
+    if name == "UV1" || name == "st1" || name == "uv1" { return r.g.op("at_uv1", []) }
+    if name == "Pobject" { return r.g.op("at_rest", []) }
+    if name == "Pworld" { return r.g.op("at_world", []) }
+    if name == "Nworld" { return r.g.op("at_normal", []) }
+    if name == "Tworld" { return r.g.op("at_tangent", []) }
+    if name == "Bworld" { return r.g.op("at_bitangent", []) }
+    if name == "Vworld" { return r.g.op("at_view", []) }
+    let m = r.g.op("at_matrix", [])
+    if name == "Nobject" { let n = r.g.op("at_normal", []); return r.g.op("to_normal", [m, n]) }
+    let t = if name == "Tobject" { r.g.op("at_tangent", []) } else if name == "Bobject" { r.g.op("at_bitangent", []) } else if name == "Vobject" { r.g.op("at_view", []) } else { return NONE }
+    let v = r.g.op("to_vector", [m, t])
+    r.g.op("normal", [v])
+}
+/// The text of an input, such as the name of a file, and the element that has it
+fn Reader.text(mut r: Reader, scope: u32, node: u32, name: str, usual: str) -> (str, u32) {
+    let p = r.d.port(node, "input", name)
+    let s = scope
+    for _i in 0..50 {
+        if p == NONE { break }
+        match r.source(s, p) {
+            .Value(_s, at) => { return (r.d.all[at.to_u64()].get("value"), at) },
+            .Node(in_, at, _o) => { s = in_; p = r.d.port(at, "input", if r.d.all[at.to_u64()].name == "dot" { "in" } else { "value" }) },
+            .Nothing => { break }
+        }
+    }
+    (usual.clone(), NONE)
+}
+
+/// What comes out of a node, or NONE if that isn't known
+fn Reader.node(mut r: Reader, scope: u32, at: u32, output: str) -> u32 {
+    let key = "$scope $at $output"
+    if r.memo.lookup(key) is .Some(x) { return x }
+    r.work = r.work + 1
+    if r.over() { return NONE }
+    if r.depth > 150 { r.note("${r.called(at)}: goes in a circle or too deep"); return NONE }
+    // whoever comes back here before there is a result goes in a circle
+    r.memo.insert(key.clone(), NONE)
+    r.depth = r.depth + 1
+    let i = r.meaning(scope, at, output)
+    r.depth = r.depth - 1
+    // a wrong type in the document can't become a wrong shader
+    let kind = kind_for(r.d.all[at.to_u64()].get("type"))
+    if i != NONE && kind != 0u32 && r.g.kind(i) != kind { i = r.converted(i, kind) }
+    r.memo.insert(move key, i)
+    i
+}
+/// As `convert` does it: a fourth value is 1
+priv fn Reader.converted(mut r: Reader, i: u32, kind: u32) -> u32 {
+    let k = r.g.kind(i)
+    if kind == 4u32 && (k == 2u32 || k == 3u32) { let c = r.g.to(i, 3u32); let one = r.g.number(1.0); return r.g.op("join", [c, one]) }
+    r.g.to(i, kind)
+}
+
+/// The definition of a node by a graph, from the document or the library: nodedef and nodegraph
+fn Reader.definition(mut r: Reader, at: u32) -> (u32, u32) {
+    let name = r.d.all[at.to_u64()].name.clone()
+    for turn in 0..2u64 {
+        let wanted = r.d.all[at.to_u64()].get("nodedef")
+        let type_ = r.d.all[at.to_u64()].get("type")
+        let best: (u32, u32, u64) = (NONE, NONE, 0)
+        for i in (if turn == 0 { 0u64 } else { r.own })..r.d.all.len() {
+            let e = r.d.all[i]
+            if e.name != "nodedef" || e.get("node") != name { continue }
+            let g = r.graph_of(i.to_u32())
+            if g == NONE { continue }
+            let points: u64 = 1
+            if wanted != "" && e.get("name") == wanted { points = points + 1000 }
+            let outs: u64 = 0
+            for k in e.kids { let x = r.d.all[k.to_u64()]; if x.name == "output" { outs = outs + 1; if x.get("type") == type_ { points = points + 100 } } }
+            if type_ == "multioutput" && outs > 1 { points = points + 100 }
+            for k in r.d.all[at.to_u64()].kids { let x = r.d.all[k.to_u64()]; if x.name == "input" { let p = r.d.port(i.to_u32(), "input", x.get("name")); if p != NONE && r.d.all[p.to_u64()].get("type") == x.get("type") { points = points + 1 } } }
+            if points > best.2 { best = (i.to_u32(), g, points) }
+        }
+        if best.0 != NONE { return (best.0, best.1) }
+        if turn == 0 {
+            let text = library(name)
+            if text == "" || r.memo.contains("library $name") { return (NONE, NONE) }
+            r.memo.insert("library $name", 0u32)
+            let _ = r.d.add(std.bytes.of_str(text)) catch { Bad.Text { what, .. } => { r.note("$name: $what"); Vec.new<str>() }, Bad.Material(_) => Vec.new<str>() }
+        }
+    }
+    (NONE, NONE)
+}
+priv fn Reader.graph_of(r: Reader, def: u32) -> u32 {
+    let name = r.d.all[def.to_u64()].get("name")
+    for i in 1..r.d.all.len() {
+        let e = r.d.all[i]
+        if e.name == "nodegraph" && e.get("nodedef") == name { return i.to_u32() }
+        if e.name == "implementation" && e.get("nodedef") == name && e.has("nodegraph") { return r.d.named(e.get("nodegraph")) }
+    }
+    NONE
+}
+
+/// The two inputs of an operation, or one
+priv fn Reader.two(mut r: Reader, s: u32, at: u32, op: str, a: str, x: str, b: str, y: str) -> u32 { let p = r.get(s, at, a, x); let q = r.get(s, at, b, y); r.g.op(op, [p, q]) }
+priv fn Reader.one(mut r: Reader, s: u32, at: u32, op: str, x: str) -> u32 { let p = r.get(s, at, "in", x); r.g.op(op, [p]) }
+/// An input with its usual value: numbers, or a name for place()
+fn Reader.get(mut r: Reader, s: u32, at: u32, name: str, usual: str) -> u32 {
+    let i = r.input(s, at, name)
+    if i != NONE { return i }
+    let c = usual.byte(0)
+    if c >= 'A' { r.place(usual) } else { let v = numbers(usual); r.g.fixed(v) }
+}
+priv fn Reader.blend(mut r: Reader, s: u32, at: u32, over: u32) -> u32 { let bg = r.get(s, at, "bg", "0"); let m = r.get(s, at, "mix", "1"); r.g.op("mix", [bg, over, m]) }
+/// Whether value1 > value2, or another way to compare them. Only what is chosen is read, if that is known
+priv fn Reader.choice(mut r: Reader, s: u32, at: u32, name: str) -> u32 {
+    let (x, y) = (r.get(s, at, "value1", if name == "ifequal" { "0" } else { "1" }), r.get(s, at, "value2", "0"))
+    let truth = r.d.port(at, "input", "in1") == NONE && r.d.port(at, "input", "in2") == NONE && r.d.all[at.to_u64()].get("type") == "boolean"
+    if r.g.known(x) && r.g.known(y) {
+        let (a, b) = (r.g.first(x), r.g.first(y))
+        let yes = if name == "ifgreater" { a > b } else if name == "ifgreatereq" { a >= b } else { a == b }
+        if truth { return r.g.number(if yes { 1.0 } else { 0.0 }) }
+        return r.get(s, at, if yes { "in1" } else { "in2" }, "0")
+    }
+    let (a, b) = if truth { (r.g.number(1.0), r.g.number(0.0)) } else { (r.get(s, at, "in1", "0"), r.get(s, at, "in2", "0")) }
+    if name == "ifgreater" { r.g.op("choose", [x, y, a, b]) } else if name == "ifgreatereq" { r.g.op("choose", [y, x, b, a]) } else { let k = std.num.max(r.g.kind(a), r.g.kind(b)); a = r.g.to(a, k); b = r.g.to(b, k); r.g.op("alike", [x, y, a, b]) }
+}
+/// The matrix of the model, and a value in another space
+priv fn Reader.moved(mut r: Reader, s: u32, at: u32, name: str) -> u32 {
+    let v = r.get(s, at, "in", if name == "transformnormal" { "0,0,1" } else { "0,0,0" })
+    let (from, _a) = r.text(s, at, "fromspace", "")
+    let (to, _b) = r.text(s, at, "tospace", "")
+    let kind = name[9..name.len()].clone()
+    let (a, b) = (from == "world", to == "world")
+    if from == "" || to == "" || a == b { return if kind == "normal" { r.g.op("normal", [v]) } else { v } }
+    let m = r.g.op("at_matrix", [])
+    r.g.op(if b { "from_$kind" } else { "to_$kind" }, [m, v])
+}
+priv fn mode_for(way: str, second: bool) -> u32 { let k: u32 = if way == "clamp" || way == "constant" || way == "black" { 1 } else if way == "mirror" { 2 } else { 0 }; if second { k * 4 } else { k } }
+priv fn Reader.image(mut r: Reader, s: u32, at: u32, uv_: u32, ways: (str, str)) -> u32 {
+    let type_ = r.d.all[at.to_u64()].get("type")
+    let kind = std.num.max(kind_for(type_), 1u32)
+    let color = type_.starts_with("color")
+    let (file, from) = r.text(s, at, "file", "")
+    let usual = r.get(s, at, "default", "0")
+    if file == "" { return usual }
+    let name = "${if from == NONE { "" } else { r.d.around(from, "fileprefix") }}$file"
+    if name.contains("<UDIM>") { r.note("$name: only the first tile is used"); name = name.replace("<UDIM>", "1001") }
+    if name.contains("<UVTILE>") { r.note("$name: only the first tile is used"); name = name.replace("<UVTILE>", "u1_v1") }
+    if name.contains("<") { r.note("$name: names that depend on the model aren't supported") }
+    let (range, _a) = r.text(s, at, "framerange", "")
+    if range != "" { r.note("$name: animated images aren't supported") }
+    let (layer, _b) = r.text(s, at, "layer", "")
+    if layer != "" { r.note("$name: layers aren't supported") }
+    for m in r.missing { if m == name { return usual } }
+    let space = if from == NONE || !color { "" } else { r.d.around(from, "colorspace") }
+    let srgb = space.starts_with("srgb")
+    let (filter, _c) = r.text(s, at, "filtertype", "linear")
+    let mode = mode_for(ways.0, false) | mode_for(ways.1, true) | (if filter == "closest" { 48u32 } else { 0u32 })
+    let slot = NONE
+    for x in r.images { if x.file == name && x.srgb == srgb && x.mode == mode { slot = x.slot } }
+    if slot == NONE {
+        if r.images.len() >= r.room { r.note("$name: the material has too many images"); return usual }
+        slot = if r.images.len() < FREE_SLOTS.len() { FREE_SLOTS[r.images.len()] } else { r.images.len().to_u32() + 1 }
+        r.images.push(Image { file: move name, srgb, mode, slot })
+    }
+    let uv = r.g.to(uv_, 2u32)
+    let c = r.g.op("image$slot", [uv])
+    let v = if kind == 1u32 { r.g.pick(c, 0u32) } else { r.g.to(c, kind) }
+    if space == "srgb_displayp3" { v = r.linear(v, "lin_displayp3") } else if !srgb { v = r.linear(v, space) }
+    // outside of the image
+    for k in 0..2u32 { let w = if k == 0u32 { ways.0.clone() } else { ways.1.clone() }; if w == "constant" || w == "black" {
+        let half = r.g.number(0.5)
+        let x = if ways.0 == ways.1 { uv } else { let p = r.g.pick(uv, k); let q = if k == 0u32 { [p, half] } else { [half, p] }; r.g.op("join", q) }
+        let in_ = r.g.op("inside", [x])
+        v = r.g.op("mix", [usual, v, in_])
+        if ways.0 == ways.1 { break }
+    } }
+    v
+}
+priv fn Reader.bent(mut r: Reader, s: u32, at: u32, v: u32) -> u32 {
+    let k = r.get(s, at, "scale", "1")
+    let (k2, n, t, b) = (r.g.to(k, 2u32), r.get(s, at, "normal", "Nworld"), r.get(s, at, "tangent", "Tworld"), r.get(s, at, "bitangent", "Bworld"))
+    let c = r.g.to(v, 3u32)
+    r.g.op("bump", [c, k2, n, t, b])
+}
+/// How much of each side of a line one sees, softened over a pixel
+priv fn Reader.split(mut r: Reader, s: u32, at: u32, a: str, b: str, which: u32) -> u32 {
+    let (x, y, c, uv) = (r.get(s, at, a, "0"), r.get(s, at, b, "0"), r.get(s, at, "center", "0.5"), r.get(s, at, "texcoord", "UV0"))
+    let u = r.g.pick(uv, which)
+    let w = r.g.op("wide", [u])
+    let k = r.g.number(0.7071067811865476)
+    let h = r.g.op("mul", [w, k])
+    let (l, m) = (r.g.op("sub", [c, h]), r.g.op("add", [c, h]))
+    let t = r.g.op("smooth", [u, l, m])
+    r.g.op("mix", [x, y, t])
+}
+priv fn Reader.turned(mut r: Reader, v: u32, degrees: u32) -> u32 {
+    let k = r.g.number(TURN)
+    let a = r.g.op("mul", [degrees, k])
+    let (s, c, x, y) = (r.g.op("sin", [a]), r.g.op("cos", [a]), r.g.pick(v, 0u32), r.g.pick(v, 1u32))
+    let (p, q, t, u) = (r.g.op("mul", [x, c]), r.g.op("mul", [y, s]), r.g.op("mul", [y, c]), r.g.op("mul", [x, s]))
+    let (e, f) = (r.g.op("add", [p, q]), r.g.op("sub", [t, u]))
+    r.g.op("join", [e, f])
+}
+priv fn Reader.remapped(mut r: Reader, x: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    let (p, q, o) = (r.g.op("sub", [x, a]), r.g.op("sub", [b, a]), r.g.op("sub", [d, c]))
+    let t = r.g.op("div", [p, q])
+    let m = r.g.op("mul", [t, o])
+    r.g.op("add", [c, m])
+}
+/// Works on the colour of something that may have a fourth value, which stays
+priv fn Reader.color(mut r: Reader, i: u32, op: str) -> u32 { let c = r.g.to(i, 3u32); let v = r.g.op(op, [c]); r.with_rest(i, v) }
+priv fn Reader.with_rest(mut r: Reader, i: u32, v: u32) -> u32 { if r.g.kind(i) == 4u32 { let a = r.g.pick(i, 3u32); r.g.op("join", [v, a]) } else { v } }
+priv fn Reader.gray(mut r: Reader, s: u32, at: u32, v: u32) -> u32 { let k = r.get(s, at, "lumacoeffs", "0.2722287,0.6740818,0.0536895"); let c = r.g.to(v, 3u32); let l = r.g.op("dot", [c, k]); let g = r.g.to(l, 3u32); r.with_rest(v, g) }
+
+priv const ONE_IN: [(str, str); 15] = [("absval", "abs"), ("abs", "abs"), ("floor", "floor"), ("ceil", "ceil"), ("round", "round"), ("sin", "sin"), ("cos", "cos"), ("tan", "tan"), ("asin", "asin"), ("acos", "acos"), ("sqrt", "sqrt"), ("exp", "exp"), ("sign", "sign"), ("fract", "fract"), ("normalize", "normal")]
+priv const TWO_IN: [(str, str, str); 9] = [("add", "add", "0"), ("subtract", "sub", "0"), ("multiply", "mul", "1"), ("divide", "div", "1"), ("modulo", "mod", "1"), ("power", "pow", "1"), ("min", "min", "0"), ("max", "max", "0"), ("crossproduct", "cross", "0,0,0")]
+
+/// The meaning of one node
+@overflow(wrap)
+priv fn Reader.meaning(mut r: Reader, s: u32, at: u32, output: str) -> u32 {
+    let n = r.d.all[at.to_u64()].name.clone()
+    let type_ = r.d.all[at.to_u64()].get("type")
+    let kind = kind_for(type_)
+    for x in ONE_IN { if n == x.0 { return r.one(s, at, x.1, "0") } }
+    for x in TWO_IN { if n == x.0 { return r.two(s, at, x.1, "in1", "0", "in2", x.2) } }
+    if n == "constant" { return r.get(s, at, "value", "0") }
+    if n == "dot" || n == "convert" || n == "blur" {
+        if n == "blur" { r.note("${r.called(at)}: isn't supported") }
+        let i = r.get(s, at, "in", "0")
+        return if n == "convert" && type_ == "boolean" { let (z, a, b) = (r.g.number(0.0), r.g.number(0.0), r.g.number(1.0)); r.g.op("alike", [i, z, a, b]) } else if n == "convert" { r.converted(i, kind) } else { i }
+    }
+    if n == "ln" { return r.one(s, at, "ln", "1") }
+    if n == "atan2" { return r.two(s, at, "atan2", if r.d.port(at, "input", "in1") != NONE { "in1" } else { "iny" }, if kind > 1u32 { "1" } else { "0" }, if r.d.port(at, "input", "in2") != NONE { "in2" } else { "inx" }, if kind > 1u32 { "0" } else { "1" }) }
+    if n == "invert" { return r.two(s, at, "sub", "amount", "1", "in", "0") }
+    if n == "dotproduct" { return r.two(s, at, "dot", "in1", "0", "in2", "0") }
+    if n == "magnitude" { return r.one(s, at, "length", "0") }
+    if n == "distance" { let d = r.two(s, at, "sub", "in1", "0", "in2", "0"); return r.g.op("length", [d]) }
+    if n == "clamp" || n == "smoothstep" { let (x, a, b) = (r.get(s, at, "in", "0"), r.get(s, at, "low", "0"), r.get(s, at, "high", "1")); return r.g.op(if n == "clamp" { "clamp" } else { "smooth" }, [x, a, b]) }
+    if n == "mix" { let (a, b, m) = (r.get(s, at, "bg", "0"), r.get(s, at, "fg", "0"), r.get(s, at, "mix", "0")); return r.g.op("mix", [a, b, m]) }
+    if n == "ifgreater" || n == "ifgreatereq" || n == "ifequal" { return r.choice(s, at, n) }
+    if n == "switch" {
+        let w = r.get(s, at, "which", "0")
+        if r.g.known(w) { let k = r.g.first(w); return if k >= 0.0 && k < 10.0 { r.get(s, at, "in${k.to_u32() + 1}", "0") } else { r.g.number(0.0) } }
+        let v = r.g.number(0.0)
+        for j in 0..10u32 { let i = 10 - j; if r.d.port(at, "input", "in$i") != NONE || v != r.g.number(0.0) { let (x, k) = (r.get(s, at, "in$i", "0"), r.g.number(i.to_f32())); v = r.g.op("choose", [k, w, x, v]) } }
+        return v
+    }
+    if n == "extract" { let (v, i) = (r.get(s, at, "in", "0"), r.get(s, at, "index", "0"))
+        if !r.g.known(i) { r.note("${r.called(at)}: the index has to be a number") }
+        return r.g.pick(v, std.f32.max(r.g.first(i), 0.0).to_u32()) }
+    if n == "swizzle" { let (v, (some, _e)) = (r.get(s, at, "in", "0"), r.text(s, at, "channels", "")); return r.swizzled(v, some) }
+    if n == "separate2" || n == "separate3" || n == "separate4" { let v = r.get(s, at, "in", "0"); let c = if output.len() == 4 { output.byte(3) } else { 'x' }; return r.g.pick(v, if c == 'y' || c == 'g' { 1u32 } else if c == 'z' || c == 'b' { 2u32 } else if c == 'w' || c == 'a' { 3u32 } else { 0u32 }) }
+    if n == "combine2" || n == "combine3" || n == "combine4" { let list: Vec<u32> = []; for i in 0..n.byte(7).to_u32() - 48 { list.push(r.get(s, at, "in${i + 1}", "0")) }; return r.g.op("join", list) }
+    if n == "and" { return r.two(s, at, "mul", "in1", "0", "in2", "0") }
+    if n == "or" { return r.two(s, at, "max", "in1", "0", "in2", "0") }
+    if n == "xor" { let d = r.two(s, at, "sub", "in1", "0", "in2", "0"); return r.g.op("abs", [d]) }
+    if n == "not" { let o = r.g.number(1.0); let v = r.get(s, at, "in", "0"); return r.g.op("sub", [o, v]) }
+    // ---- geometry
+    if n == "texcoord" { let i = r.get(s, at, "index", "0"); if r.g.first(i) > 1.0 { r.note("${r.called(at)}: only two sets of texture coordinates are supported") }; return r.place(if r.g.first(i) == 0.0 { "UV0" } else { "UV1" }) }
+    if n == "position" || n == "normal" || n == "tangent" || n == "bitangent" || n == "viewdirection" {
+        let (space, _e) = r.text(s, at, "space", if n == "viewdirection" { "world" } else { "object" })
+        if n.ends_with("tangent") { let i = r.get(s, at, "index", "0"); if r.g.first(i) > 0.0 { r.note("${r.called(at)}: only the first set of texture coordinates has directions") } }
+        let c = if n == "position" { "P" } else if n == "normal" { "N" } else if n == "tangent" { "T" } else if n == "bitangent" { "B" } else { "V" }
+        return r.place("$c${if space == "world" { "world" } else { "object" }}")
+    }
+    if n == "geomcolor" { let c = r.g.op("at_color", []); return if kind == 1u32 { r.g.pick(c, 0u32) } else { r.g.to(c, kind) } }
+    if n == "geompropvalue" || n == "geompropvalueuniform" {
+        let (name, _e) = r.text(s, at, "geomprop", "")
+        if name == "displayColor" || name == "Cd" || name == "color" { let c = r.g.op("at_color", []); return if kind == 1u32 { r.g.pick(c, 0u32) } else { r.g.to(c, kind) } }
+        let i = r.place(name)
+        if i != NONE { return i }
+        r.note("${r.called(at)}: models have no \"$name\"")
+        return r.get(s, at, "default", "0")
+    }
+    if n == "time" || n == "frame" { r.note("${r.called(at)}: animation isn't supported"); return r.g.number(0.0) }
+    if n == "transformpoint" || n == "transformvector" || n == "transformnormal" { return r.moved(s, at, n) }
+    // ---- images and what belongs to them
+    if n == "image" { let (uv, (u, _a), (v, _b)) = (r.get(s, at, "texcoord", "UV0"), r.text(s, at, "uaddressmode", "periodic"), r.text(s, at, "vaddressmode", "periodic")); return r.image(s, at, uv, (move u, move v)) }
+    if n == "tiledimage" {
+        let (uv, k) = (r.get(s, at, "texcoord", "UV0"), r.get(s, at, "uvtiling", "1,1"))
+        let o = r.get(s, at, "uvoffset", "0,0")
+        let (a, b) = (r.get(s, at, "realworldimagesize", "1,1"), r.get(s, at, "realworldtilesize", "1,1"))
+        let p = r.g.op("mul", [uv, k])
+        let q = r.g.op("sub", [p, o])
+        let t = r.g.op("div", [q, a])
+        let u = r.g.op("mul", [t, b])
+        return r.image(s, at, u, ("periodic", "periodic"))
+    }
+    if n == "normalmap" { let v = r.get(s, at, "in", "0.5,0.5,1"); return r.bent(s, at, v) }
+    if n == "heighttonormal" || n == "bump" {
+        let (h, uv, k) = (r.get(s, at, if n == "bump" { "height" } else { "in" }, "0"), r.place("UV0"), if n == "bump" { r.g.number(1.0) } else { r.get(s, at, "scale", "1") })
+        let v = if r.g.known(h) { r.g.fixed([0.5, 0.5, 1.0]) } else { r.g.op("hill", [h, uv, k]) }
+        return if n == "bump" { r.bent(s, at, v) } else { v }
+    }
+    if n == "rotate2d" { let (v, a) = (r.get(s, at, "in", "0,0"), r.get(s, at, "amount", "0")); return r.turned(v, a) }
+    if n == "rotate3d" { let (v, a, x, k) = (r.get(s, at, "in", "0,0,0"), r.get(s, at, "amount", "0"), r.get(s, at, "axis", "0,1,0"), r.g.number(-TURN)); let t = r.g.op("mul", [a, k]); return r.g.op("rotate", [v, t, x]) }
+    if n == "place2d" {
+        let (uv, p, k) = (r.get(s, at, "texcoord", "0,0"), r.get(s, at, "pivot", "0,0"), r.get(s, at, "scale", "1,1"))
+        let (a, o, w) = (r.get(s, at, "rotate", "0"), r.get(s, at, "offset", "0,0"), r.get(s, at, "operationorder", "0"))
+        let v = r.g.op("sub", [uv, p])
+        if r.g.first(w) == 1.0 { let x = r.g.op("sub", [v, o]); let y = r.turned(x, a); let z = r.g.op("div", [y, k]); return r.g.op("add", [z, p]) }
+        let x = r.g.op("div", [v, k])
+        let y = r.turned(x, a)
+        let z = r.g.op("sub", [y, o])
+        return r.g.op("add", [z, p])
+    }
+    if n == "ramplr" || n == "ramptb" { let (a, b) = if n == "ramplr" { (r.get(s, at, "valuel", "0"), r.get(s, at, "valuer", "0")) } else { (r.get(s, at, "valuet", "0"), r.get(s, at, "valueb", "0")) }
+        let uv = r.get(s, at, "texcoord", "UV0")
+        let (u, z, o) = (r.g.pick(uv, if n == "ramplr" { 0u32 } else { 1u32 }), r.g.number(0.0), r.g.number(1.0))
+        let t = r.g.op("clamp", [u, z, o])
+        return r.g.op("mix", [a, b, t]) }
+    if n == "ramp4" {
+        let (uv, z, o) = (r.get(s, at, "texcoord", "UV0"), r.g.number(0.0), r.g.number(1.0))
+        let c = r.g.op("clamp", [uv, z, o])
+        let (u, v) = (r.g.pick(c, 0u32), r.g.pick(c, 1u32))
+        let (a, b, p, q) = (r.get(s, at, "valuetl", "0"), r.get(s, at, "valuetr", "0"), r.get(s, at, "valuebl", "0"), r.get(s, at, "valuebr", "0"))
+        let (x, y) = (r.g.op("mix", [a, b, u]), r.g.op("mix", [p, q, u]))
+        return r.g.op("mix", [x, y, v])
+    }
+    if n == "splitlr" { return r.split(s, at, "valuel", "valuer", 0u32) }
+    if n == "splittb" { return r.split(s, at, "valuet", "valueb", 1u32) }
+    // ---- noise
+    if n == "noise2d" || n == "noise3d" || n == "fractal3d" {
+        let flat = n == "noise2d"
+        let p = r.get(s, at, if flat { "texcoord" } else { "position" }, if flat { "UV0" } else { "Pobject" })
+        let far = if flat { r.g.fixed([19.0, 73.0]) } else if n == "noise3d" { r.g.fixed([19.0, 73.0, 29.0]) } else { r.g.fixed([19.0, 193.0, 17.0]) }
+        let k = std.num.max(kind, 1u32)
+        let more: Vec<u32> = if n == "fractal3d" { [r.get(s, at, "octaves", "3"), r.get(s, at, "lacunarity", "2"), r.get(s, at, "diminish", "0.5")] } else { [] }
+        let (one, three) = if flat { ("perlin2", "perlin23") } else if n == "noise3d" { ("perlin3", "perlin33") } else { ("fractal", "fractal33") }
+        let near: Vec<u32> = [p]
+        near.append_copy(more)
+        let v = if k == 1u32 || k == 2u32 && n == "fractal3d" { r.g.op(one, near) } else { r.g.op(three, near) }
+        if k == 4u32 || k == 2u32 && n == "fractal3d" { let q = r.g.op("add", [p, far]); let other: Vec<u32> = [q]; other.append_copy(more); let w = r.g.op(one, other); v = r.g.op("join", [v, w]) } else if k == 2u32 { v = r.g.to(v, 2u32) }
+        let a = r.get(s, at, "amplitude", "1")
+        let x = r.g.op("mul", [v, a])
+        if n == "fractal3d" { return x }
+        let c = r.get(s, at, "pivot", "0")
+        return r.g.op("add", [x, c])
+    }
+    if n == "cellnoise2d" { let p = r.get(s, at, "texcoord", "UV0"); return r.g.op("cell2", [p]) }
+    if n == "cellnoise3d" { let p = r.get(s, at, "position", "Pobject"); return r.g.op("cell3", [p]) }
+    if n == "worleynoise2d" || n == "worleynoise3d" {
+        let d = if n == "worleynoise2d" { "2" } else { "3" }
+        let p = if d == "2" { r.get(s, at, "texcoord", "UV0") } else { r.get(s, at, "position", "Pobject") }
+        let (j, style) = (r.get(s, at, "jitter", "1"), r.get(s, at, "style", "0"))
+        if !r.g.known(style) { r.note("${r.called(at)}: the style has to be a number") }
+        if r.g.first(style) == 1.0 { let q = r.g.op("spot$d", [p, j]); return if kind < 2u32 { r.g.op("cell$d", [q]) } else { let c = r.g.op("cell${d}3", [q]); r.g.to(c, kind) } }
+        let v = r.g.op("worley$d", [p, j])
+        return if kind < 2u32 { r.g.pick(v, 0u32) } else { r.g.to(v, kind) }
+    }
+    // ---- numbers and colours
+    if n == "remap" { let (x, a, b, c, d) = (r.get(s, at, "in", "0"), r.get(s, at, "inlow", "0"), r.get(s, at, "inhigh", "1"), r.get(s, at, "outlow", "0"), r.get(s, at, "outhigh", "1")); return r.remapped(x, a, b, c, d) }
+    if n == "range" {
+        let (x, a, b, e) = (r.get(s, at, "in", "0"), r.get(s, at, "inlow", "0"), r.get(s, at, "inhigh", "1"), r.get(s, at, "gamma", "1"))
+        let (c, d, k) = (r.get(s, at, "outlow", "0"), r.get(s, at, "outhigh", "1"), r.get(s, at, "doclamp", "0"))
+        let (z, o) = (r.g.number(0.0), r.g.number(1.0))
+        let t = r.remapped(x, a, b, z, o)
+        if !r.g.is_(e, 1.0) { let (f, m, q) = (r.g.op("div", [o, e]), r.g.op("abs", [t]), r.g.op("sign", [t])); let w = r.g.op("pow", [m, f]); t = r.g.op("mul", [w, q]) }
+        let y = r.remapped(t, z, o, c, d)
+        return if r.g.first(k) != 0.0 { r.g.op("clamp", [y, c, d]) } else { y }
+    }
+    if n == "contrast" { let (x, a, p) = (r.get(s, at, "in", "0"), r.get(s, at, "amount", "1"), r.get(s, at, "pivot", "0.5")); let t = r.g.op("sub", [x, p]); let m = r.g.op("mul", [t, a]); return r.g.op("add", [m, p]) }
+    if n == "safepower" { let (x, e) = (r.get(s, at, "in1", "0"), r.get(s, at, "in2", "1")); let (a, k) = (r.g.op("abs", [x]), r.g.op("sign", [x])); let p = r.g.op("pow", [a, e]); return r.g.op("mul", [k, p]) }
+    if n == "trianglewave" { let v = r.get(s, at, "in", "0"); let (h, o, a) = (r.g.number(0.5), r.g.number(1.0), r.g.op("abs", [v])); let m = r.g.op("mod", [a, o]); let t = r.g.op("sub", [m, h]); let b = r.g.op("abs", [t]); return r.g.op("sub", [h, b]) }
+    if n == "reflect" { let (v, k, t) = (r.get(s, at, "in", "1,0,0"), r.get(s, at, "normal", "Nworld"), r.g.number(2.0)); let d = r.g.op("dot", [k, v]); let e = r.g.op("mul", [d, t]); let m = r.g.op("mul", [k, e]); return r.g.op("sub", [v, m]) }
+    if n == "luminance" { let v = r.get(s, at, "in", "0,0,0"); return r.gray(s, at, v) }
+    if n == "saturate" { let (v, a) = (r.get(s, at, "in", "0,0,0"), r.get(s, at, "amount", "1")); let l = r.gray(s, at, v); return r.g.op("mix", [l, v, a]) }
+    if n == "rgbtohsv" { let v = r.get(s, at, "in", "0,0,0"); return r.color(v, "tohsv") }
+    if n == "hsvtorgb" { let v = r.get(s, at, "in", "0,0,0"); return r.color(v, "torgb") }
+    if n == "hsvadjust" {
+        let (v, a) = (r.get(s, at, "in", "0,0,0"), r.get(s, at, "amount", "0,1,1"))
+        let c = r.g.to(v, 3u32)
+        let h = r.g.op("tohsv", [c])
+        let (hx, hy, hz, ax, ay, az) = (r.g.pick(h, 0u32), r.g.pick(h, 1u32), r.g.pick(h, 2u32), r.g.pick(a, 0u32), r.g.pick(a, 1u32), r.g.pick(a, 2u32))
+        let (x, y, z) = (r.g.op("add", [hx, ax]), r.g.op("mul", [hy, ay]), r.g.op("mul", [hz, az]))
+        let j = r.g.op("join", [x, y, z])
+        let q = r.g.op("torgb", [j])
+        return r.with_rest(v, q)
+    }
+    if n == "premult" || n == "unpremult" { let v = r.get(s, at, "in", "0,0,0,1"); let (c, a) = (r.g.to(v, 3u32), r.g.pick(v, 3u32)); let q = r.g.op(if n == "premult" { "mul" } else { "div" }, [c, a]); return r.with_rest(v, q) }
+    // ---- one colour over another
+    if n == "plus" || n == "minus" { let (b, f, m) = (r.get(s, at, "bg", "0"), r.get(s, at, "fg", "0"), r.get(s, at, "mix", "1")); let k = r.g.op("mul", [f, m]); return r.g.op(if n == "plus" { "add" } else { "sub" }, [b, k]) }
+    if n == "difference" { let d = r.two(s, at, "sub", "bg", "0", "fg", "0"); let a = r.g.op("abs", [d]); return r.blend(s, at, a) }
+    if n == "screen" { let (b, f, o) = (r.get(s, at, "bg", "0"), r.get(s, at, "fg", "0"), r.g.number(1.0)); let (x, y) = (r.g.op("sub", [o, f]), r.g.op("sub", [o, b])); let p = r.g.op("mul", [x, y]); let q = r.g.op("sub", [o, p]); return r.blend(s, at, q) }
+    if n == "overlay" { let v = r.two(s, at, "overlay", "fg", "0", "bg", "0"); return r.blend(s, at, v) }
+    if n == "burn" || n == "dodge" { let (f, b, m) = (r.get(s, at, "fg", "0"), r.get(s, at, "bg", "0"), r.get(s, at, "mix", "1")); return r.g.op(n, [f, b, m]) }
+    if n == "inside" { return r.two(s, at, "mul", "in", "0", "mask", "1") }
+    if n == "outside" { let (v, m, o) = (r.get(s, at, "in", "0"), r.get(s, at, "mask", "0"), r.g.number(1.0)); let k = r.g.op("sub", [o, m]); return r.g.op("mul", [v, k]) }
+    if n == "in" || n == "out" || n == "mask" || n == "matte" || n == "over" || n == "disjointover" {
+        let (f_, b_, o) = (r.get(s, at, "fg", "0,0,0,0"), r.get(s, at, "bg", "0,0,0,0"), r.g.number(1.0))
+        let (f, b) = (r.g.to(f_, 4u32), r.g.to(b_, 4u32))
+        let (fa, ba) = (r.g.pick(f, 3u32), r.g.pick(b, 3u32))
+        let left = r.g.op("sub", [o, fa])
+        let v = if n == "in" { r.g.op("mul", [f, ba]) } else if n == "out" { let k = r.g.op("sub", [o, ba]); r.g.op("mul", [f, k]) } else if n == "mask" { r.g.op("mul", [b, fa]) }
+            else if n == "over" { let k = r.g.op("mul", [b, left]); r.g.op("add", [f, k]) }
+            else if n == "matte" { let (fc, bc) = (r.g.to(f, 3u32), r.g.to(b, 3u32)); let (x, y, z) = (r.g.op("mul", [fc, fa]), r.g.op("mul", [bc, left]), r.g.op("mul", [ba, left])); let (c, a) = (r.g.op("add", [x, y]), r.g.op("add", [fa, z])); r.g.op("join", [c, a]) }
+            else {
+                // as much of the background as there is room for
+                let q = r.g.op("div", [left, ba])
+                let k = r.g.op("min", [q, o])
+                let (fc, bc, sum) = (r.g.to(f, 3u32), r.g.to(b, 3u32), r.g.op("add", [fa, ba]))
+                let x = r.g.op("mul", [bc, k])
+                let (c, a) = (r.g.op("add", [fc, x]), r.g.op("min", [sum, o]))
+                r.g.op("join", [c, a])
+            }
+        return r.blend(s, at, v)
+    }
+    // ---- matrices
+    if n == "creatematrix" { let four = kind == 16u32; let list: Vec<u32> = []; for i in 0..(if four { 4u64 } else { 3 }) { let v = r.get(s, at, "in${i + 1}", ["1,0,0,0", "0,1,0,0", "0,0,1,0", "0,0,0,1"][i]); let w: u32 = if four { if r.g.kind(v) == 3u32 { let l = r.g.number(if i == 3 { 1.0 } else { 0.0 }); r.g.op("join", [v, l]) } else { r.g.to(v, 4u32) } } else { r.g.to(v, 3u32) }; list.push(w) }; return r.g.op(if four { "columns4" } else { "columns3" }, list) }
+    if n == "transpose" || n == "invertmatrix" || n == "determinant" {
+        let v = r.get(s, at, "in", "1,0,0,0,1,0,0,0,1")
+        if n == "invertmatrix" && r.g.kind(v) == 16u32 && !r.g.known(v) { r.note("${r.called(at)}: isn't supported"); return v }
+        return r.g.op(if n == "transpose" { "transpose" } else if n == "determinant" { "det" } else { "inverse" }, [v])
+    }
+    if n == "transformmatrix" {
+        let (v, m) = (r.get(s, at, "in", "0,0,0"), r.get(s, at, "mat", "1,0,0,0,1,0,0,0,1"))
+        let size: u32 = if r.g.kind(m) == 16u32 { 4 } else if r.g.kind(m) == 9u32 { 3 } else { return v }
+        let one = r.g.number(1.0)
+        let w = if r.g.kind(v) + 1 == size { r.g.op("join", [v, one]) } else { r.g.to(v, size) }
+        let q = r.g.op("times", [m, w])
+        return r.g.to(q, r.g.kind(v))
+    }
+    // ---- light and hair
+    if n == "blackbody" { let t = r.get(s, at, "temperature", "5000"); return r.g.op("body", [t]) }
+    if n == "deon_hair_absorption_from_melanin" {
+        let (c, k, o, z) = (r.get(s, at, "melanin_concentration", "0.25"), r.get(s, at, "melanin_redness", "0.5"), r.g.number(1.0), r.g.number(0.0001))
+        let (a, b) = (r.get(s, at, "eumelanin_color", "0.657704,0.498077,0.254107"), r.get(s, at, "pheomelanin_color", "0.829444,0.67032,0.349938"))
+        let (p, q) = (r.g.op("ln", [a]), r.g.op("ln", [b]))
+        let m = r.g.op("mix", [p, q, k])
+        let l = r.g.op("sub", [o, c])
+        let f = r.g.op("max", [l, z])
+        let e = r.g.op("ln", [f])
+        return r.g.op("mul", [m, e])
+    }
+    if n == "chiang_hair_absorption_from_color" {
+        let (c, b) = (r.get(s, at, "color", "1,1,1"), r.get(s, at, "azimuthal_roughness", "0.2"))
+        let k = r.hair(b)
+        let (z, o) = (r.g.number(0.001), r.g.number(1.0))
+        let q = r.g.op("clamp", [c, z, o])
+        let l = r.g.op("ln", [q])
+        let v = r.g.op("div", [l, k])
+        return r.g.op("mul", [v, v])
+    }
+    if n == "chiang_hair_roughness" && output != "roughness_TT" && output != "roughness_TRT" { let (a, b) = (r.get(s, at, "longitudinal", "0.1"), r.get(s, at, "azimuthal", "0.2")); return r.g.op("join", [a, b]) }
+    // ---- everything that is made of others
+    let (def, graph) = r.definition(at)
+    if def == NONE { r.note("${r.called(at)}: isn't supported"); return NONE }
+    let inner = r.enter(graph, at, s, def)
+    let p = r.d.port(graph, "output", if output == "" { "out" } else { output })
+    if p == NONE { for k in r.d.all[graph.to_u64()].kids { if p == NONE && r.d.all[k.to_u64()].name == "output" { p = k } } }
+    if p == NONE { NONE } else { r.port(inner, p) }
+}
+/// How far light goes in hair, by its roughness (Chiang et al., 2016)
+fn Reader.hair(mut r: Reader, b: u32) -> u32 {
+    let v = r.g.number(0.245)
+    for c in [5.574f32, -10.73, 2.532, -0.215, 5.969] { let k = r.g.number(c); let m = r.g.op("mul", [v, b]); v = r.g.op("add", [m, k]) }
+    v
+}

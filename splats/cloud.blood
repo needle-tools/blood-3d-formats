@@ -1,0 +1,122 @@
+//! What the renderers in Blood have in common: the clouds of a file, and which of them are where in a picture. splats.js does the same in browsers.
+namespace blood_splats
+
+/// The splats of one primitive. first: its first splat in base, more: the first word of its spherical harmonics. low, high: the box around what can be seen of it
+@derive(Copy)
+pub struct Cloud { first: u64, more: u64, count: u64, degree: u32, low: [f32; 3], high: [f32; 3] }
+/// All splats of a file, see pack.blood. clouds: one for each row of the plan; those with the same data share it
+pub struct Splats { base: Vec<u32>, more: Vec<u32>, clouds: Vec<Cloud> }
+
+/// Which clouds a picture has. words: the table for the shaders, see splats-shader.js. linear: all colours are, mixed: some are. near, far: between which distances everything lies
+pub struct Table { words: Vec<u32>, places: u64, blocks: u64, eye: Eye, linear: bool, mixed: bool, priv near: f32, priv far: f32, priv plain: bool }
+
+/// Not more splats than this in a picture, because a shader has 24 bits for one
+pub const MOST: u64 = 16777216
+/// Words of a cloud in the plan, see CLOUD in plan.blood
+priv const ROW: u64 = 88
+
+/// An empty table for a picture. clip: from the world to the picture, at: where the camera is
+pub fn Table.new(clip: [f32; 16], at: [f32; 3]) -> Table { Table { words: [], places: 0, blocks: 0, eye: Eye { clip, at, nearest: 0, shift: 0 }, linear: false, mixed: false, near: f32.INFINITY, far: 0.0, plain: false } }
+
+/// Adds the clouds of a model. p: its plan, at: the same with the places to use. first, more: where its splats start among those of all models
+@overflow(wrap)
+pub fn Table.add(mut t: Table, p: [u32], at: [u32], clouds: [Cloud], first: u64, more: u64) {
+    for i in 0..clouds.len() {
+        let r = p[52].to_u64() + i * ROW
+        let c = clouds[i]
+        if (p[r + 2] & 256) != 0 || !(c.low[0] <= c.high[0]) { continue }
+        let many = if p[r + 3] != 0 { p[p[37].to_u64() + (p[r + 3].to_u64() - 1) * 18 + 1].to_u64() } else { 1 }
+        for k in 0..many {
+            let a = p[2].to_u64() + (p[r].to_u64() + k) * 16
+            let m = [0.0f32; 16]
+            for q in 0..16u64 { m[q] = f32.from_bits(at[a + q]) }
+            let size = [long(m[0], m[1], m[2]), long(m[4], m[5], m[6]), long(m[8], m[9], m[10])]
+            let all = long(size[0], size[1], size[2])
+            let n = (c.count + BLOCK - 1) / BLOCK
+            if !(all > 0.0 && all < f32.INFINITY) || (t.blocks + n) * BLOCK > MOST { continue }
+            let row = [0u32; 32]
+            for y in 0..3u64 { for x in 0..4u64 { row[y * 4 + x] = m[x * 4 + y].to_bits() } }
+            for x in 0..3u64 { for y in 0..3u64 { row[12 + x * 3 + y] = (if size[x] > 0.0 { m[x * 4 + y] / size[x] } else { 0.0f32 }).to_bits() } }
+            row[21] = (first + c.first).to_u32()
+            row[22] = (more + c.more).to_u32()
+            row[23] = p[r + 2] & 7
+            row[24] = (t.blocks * BLOCK).to_u32()
+            row[25] = c.count.to_u32()
+            row[26] = all.to_bits()
+            for q in 0..PLACE { t.words.push(row[q]) }
+            t.places += 1
+            t.blocks += n
+            if (p[r + 2] & 1) != 0 { t.linear = true } else { t.plain = true }
+            let (d, e) = (0.0f32, 0.0f32)
+            for y in 0..3u64 {
+                let (mid, half) = (m[12 + y], 0.0f32)
+                for x in 0..3u64 { mid += m[x * 4 + y] * (c.low[x] + c.high[x]) * 0.5; half += m[x * 4 + y].abs() * (c.high[x] - c.low[x]) * 0.5 }
+                let o = (mid - t.eye.at[y]).abs()
+                if o > half { d += (o - half) * (o - half) }
+                e += (o + half) * (o + half)
+            }
+            if d.sqrt() < t.near { t.near = d.sqrt() }
+            if e.sqrt() > t.far { t.far = e.sqrt() }
+        }
+    }
+}
+/// After the last model: which cloud each block belongs to, and how distances become keys
+@overflow(wrap)
+pub fn Table.done(mut t: Table) {
+    t.mixed = t.linear && t.plain
+    t.linear = t.linear && !t.plain
+    for i in 0..t.places { for _ in 0..(t.words[i * PLACE + 25].to_u64() + BLOCK - 1) / BLOCK { t.words.push(i.to_u32()) } }
+    let least = if t.near > t.far * 0.000001 { t.near } else { t.far * 0.000001 }
+    t.eye.nearest = least.to_bits()
+    let range = t.far.to_bits() - t.eye.nearest
+    t.eye.shift = 0
+    while t.eye.shift < 31 && (range >> t.eye.shift) > 65535 { t.eye.shift += 1 }
+}
+
+/// A linear colour as sRGB
+pub fn coded(x: f32) -> f32 { if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.pow(1.0 / 2.4) - 0.055 } }
+/// An sRGB colour as linear light
+pub fn plain(x: f32) -> f32 { if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) } }
+
+/// What the spherical harmonics add to a colour in direction v, which is one of the cloud
+@overflow(wrap)
+pub fn harmonics(w: [u32], degree: u32, v: [f32; 3]) -> [f32; 3] {
+    let (x, y, z) = (v[0], v[1], v[2])
+    let (xx, yy, zz) = (x * x, y * y, z * z)
+    let f = [0.0f32; 16]
+    f[0] = -0.4886025 * y
+    f[1] = 0.4886025 * z
+    f[2] = -0.4886025 * x
+    if degree > 1 {
+        f[3] = 1.0925484 * x * y
+        f[4] = -1.0925484 * y * z
+        f[5] = 0.31539157 * (2.0 * zz - xx - yy)
+        f[6] = -1.0925484 * x * z
+        f[7] = 0.54627422 * (xx - yy)
+    }
+    if degree > 2 {
+        f[8] = -0.59004359 * y * (3.0 * xx - yy)
+        f[9] = 2.8906114 * x * y * z
+        f[10] = -0.4570458 * y * (4.0 * zz - xx - yy)
+        f[11] = 0.37317633 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy)
+        f[12] = -0.4570458 * x * (4.0 * zz - xx - yy)
+        f[13] = 1.4453057 * z * (xx - yy)
+        f[14] = -0.59004359 * x * (xx - 3.0 * yy)
+    }
+    // four coefficients are in three words. Each byte goes to the top of a lane, so it is a number with a sign, times 2^24
+    let (red, green, blue) = (std.simd.f32x4.splat(0.0), std.simd.f32x4.splat(0.0), std.simd.f32x4.splat(0.0))
+    let pick = [std.simd.u8x16.from_array([255u8, 255, 255, 0, 255, 255, 255, 3, 255, 255, 255, 6, 255, 255, 255, 9]), std.simd.u8x16.from_array([255u8, 255, 255, 1, 255, 255, 255, 4, 255, 255, 255, 7, 255, 255, 255, 10]), std.simd.u8x16.from_array([255u8, 255, 255, 2, 255, 255, 255, 5, 255, 255, 255, 8, 255, 255, 255, 11])]
+    for k in 0..(if degree == 1 { 1u64 } else if degree == 2 { 2u64 } else { 4u64 }) {
+        let b = [0u8; 16]
+        std.simd.u32x4.store(std.simd.u32x4.from_array([w[k * 3], w[k * 3 + 1], if k * 3 + 2 < w.len() { w[k * 3 + 2] } else { 0u32 }, 0]), mut b, 0)
+        let v = std.simd.u8x16.load(b, 0)
+        let g = std.simd.f32x4.load_slice(f, k * 4)
+        let part = [std.simd.f32x4.splat(0.0); 3]
+        for e in 0..3u64 { std.simd.u8x16.store(std.simd.u8x16.swizzle(v, pick[e]), mut b, 0); part[e] = std.simd.i32x4.to_f32(std.simd.i32x4.load(b, 0)) }
+        red = std.simd.f32x4.fma(part[0], g, red)
+        green = std.simd.f32x4.fma(part[1], g, green)
+        blue = std.simd.f32x4.fma(part[2], g, blue)
+    }
+    let scale = from_half(w[w.len() - 1] >> 16) * (1.0 / 127.0 / 16777216.0)
+    [std.simd.f32x4.reduce_add(red) * scale, std.simd.f32x4.reduce_add(green) * scale, std.simd.f32x4.reduce_add(blue) * scale]
+}

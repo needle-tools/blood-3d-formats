@@ -1,0 +1,352 @@
+/// The values of a material as a network of operations. What is the same everywhere is calculated right away, and the rest becomes WGSL.
+namespace materialx
+
+/// More than this isn't a material
+priv const MOST_NODES: u64 = 20000
+
+/// kind: 1 to 4 values, 9 and 16 for matrices by columns. value: if known. given: a number of this document, and not of a library: materials that only differ there share a shader
+/// op: see wgsl(). args: earlier nodes
+priv struct Node { op: str, args: Vec<u32>, kind: u32, value: Vec<f32>, known: bool, given: bool }
+/// late: for tests, nothing that depends on numbers of the document is calculated here
+struct Network { nodes: Vec<Node>, same: Map<str, u32>, late: bool }
+
+fn Network.new() -> Network { Network { nodes: [], same: Map.new<str, u32>(), late: false } }
+fn Network.full(g: Network) -> bool { g.nodes.len() >= MOST_NODES }
+/// A number of a library
+fn Network.number(mut g: Network, v: f32) -> u32 { g.fixed([v]) }
+fn Network.fixed(mut g: Network, v: [f32]) -> u32 {
+    let key = ""
+    for x in v { key.push("${x.to_bits()} ") }
+    if g.same.lookup(key) is .Some(i) { return i }
+    g.nodes.push(Node { op: "", args: [], kind: v.len().to_u32(), value: v.to_vec(), known: true, given: false })
+    let i = g.nodes.len().to_u32() - 1
+    g.same.insert(move key, i)
+    i
+}
+/// A number of the document
+fn Network.given(mut g: Network, move v: Vec<f32>) -> u32 { let kind = v.len().to_u32(); g.nodes.push(Node { op: "", args: [], kind, value: move v, known: true, given: true }); g.nodes.len().to_u32() - 1 }
+fn Network.known(g: Network, i: u32) -> bool { g.nodes[i.to_u64()].known }
+fn Network.kind(g: Network, i: u32) -> u32 { g.nodes[i.to_u64()].kind }
+/// The first value of a known one
+fn Network.first(g: Network, i: u32) -> f32 { let n = g.nodes[i.to_u64()]; if n.known { n.value[0] } else { 0.0 } }
+fn Network.is_(g: Network, i: u32, v: f32) -> bool { let n = g.nodes[i.to_u64()]; if !n.known { return false }; for x in n.value { if x != v { return false } }; true }
+fn Network.op_of(g: Network, i: u32) -> str { g.nodes[i.to_u64()].op.clone() }
+
+/// Another number of values: one is repeated, missing ones are 0
+fn Network.to(mut g: Network, i: u32, kind: u32) -> u32 {
+    let k = g.kind(i)
+    if k == kind || kind == 0u32 { return i }
+    if k == 1u32 && kind < 5u32 { return g.op("spread$kind", [i]) }
+    if k > 4u32 || kind > 4u32 { return if k > 4u32 && kind < 5u32 { let c = g.op("column0", [i]); g.to(c, kind) } else { g.fixed(identity(kind)) } }
+    if kind < k { return g.op("pick${["", "x", "xy", "xyz"][kind.to_u64()]}", [i]) }
+    let zero = g.number(0.0)
+    let list: Vec<u32> = [i]
+    for _j in k..kind { list.push(zero) }
+    g.op("join", list)
+}
+priv fn identity(kind: u32) -> Vec<f32> { let r = Vec.filled<f32>(kind.to_u64(), 0.0); let n: u64 = if kind == 9u32 { 3 } else if kind == 16u32 { 4 } else { return r }; for k in 0..n { r[k * n + k] = 1.0 }; r }
+
+priv const EACH: [str; 30] = ["add", "sub", "mul", "div", "mod", "min", "max", "pow", "atan2", "mix", "clamp", "smooth", "burn", "dodge", "abs", "sign", "floor", "ceil", "round", "fract", "sqrt", "exp", "ln", "sin", "cos", "tan", "asin", "acos", "overlay", "from_srgb"]
+priv fn each(op: str) -> bool { for x in EACH { if x == op { return true } }; false }
+
+/// Adds an operation, or gives the one that was there already
+fn Network.op(mut g: Network, op: str, list: [u32]) -> u32 {
+    let args = list.to_vec()
+    let kind: u32 = 1
+    if each(op) {
+        for a in args { let k = g.kind(a); if k > kind { kind = k } }
+        if kind > 4u32 && !(op == "add" || op == "sub" || op == "mul") { for a in mut args { a = g.to(a, 3u32) }; kind = 3 }
+        for i in 0..args.len() { let k = g.kind(args[i]); if k != kind && !(k == 1u32 && (op == "mul" || kind < 5u32)) { args[i] = g.to(args[i], kind) } }
+    } else if op == "choose" {
+        // value1, value2, then, else. The two results have one kind
+        kind = std.num.max(g.kind(args[2]), g.kind(args[3]))
+        args[2] = g.to(args[2], kind)
+        args[3] = g.to(args[3], kind)
+    } else {
+        if op == "join" { let n: u32 = 0; for a in args { n = n + g.kind(a) }; if n > 4u32 { let only = args[0]; return g.to(only, 4u32) } }
+        kind = kind_of(g, op, args)
+    }
+    // the few steps that change nothing. Only numbers of libraries count, or materials with the same graph would get different shaders
+    if op == "mul" && args.len() == 2 { for i in 0..2u64 { let n = g.nodes[args[i].to_u64()]; if n.known && !n.given && g.is_(args[i], 1.0) && g.kind(args[1 - i]) == kind { return args[1 - i] } } }
+    if op == "add" { for i in 0..2u64 { let n = g.nodes[args[i].to_u64()]; if n.known && !n.given && g.is_(args[i], 0.0) && g.kind(args[1 - i]) == kind { return args[1 - i] } } }
+    if (op == "sub" || op == "div") && !g.known(args[0]) { let n = g.nodes[args[1].to_u64()]; if n.known && !n.given && g.is_(args[1], if op == "sub" { 0.0 } else { 1.0 }) && g.kind(args[0]) == kind { return args[0] } }
+    if op == "mix" { if g.is_(args[2], 0.0) { return g.to(args[0], kind) }; if g.is_(args[2], 1.0) { return g.to(args[1], kind) } }
+    // nothing is left of the other factor
+    if op == "mul" && (g.is_(args[0], 0.0) || g.is_(args[1], 0.0)) && !(g.known(args[0]) && g.known(args[1])) { let z = g.number(0.0); return g.to(z, kind) }
+    let known = !op.starts_with("at_") && !op.starts_with("image")
+    let given = false
+    for a in args { let n = g.nodes[a.to_u64()]; if !n.known { known = false }; if n.given { given = true } }
+    if known && !(given && g.late) { if calculate(g, op, args, kind) is .Some(v) { if !given { return g.fixed(v) }; return g.given(move v) } }
+    let key = op.clone()
+    for a in args { key.push(" $a") }
+    if g.same.lookup(key) is .Some(i) { return i }
+    g.nodes.push(Node { op: op.clone(), args: move args, kind, value: [], known: false, given: false })
+    let i = g.nodes.len().to_u32() - 1
+    g.same.insert(move key, i)
+    i
+}
+priv fn digit_at_end(s: str) -> u32 { let c = s.byte(s.len() - 1); if c >= '0' && c <= '9' { c.to_u32() - 48 } else { 0 } }
+priv fn kind_of(g: Network, op: str, args: [u32]) -> u32 {
+    if op.starts_with("spread") { return digit_at_end(op) }
+    if op.starts_with("pick") { return op.len().to_u32() - 4 }
+    if op.starts_with("column") && !op.starts_with("columns") { return if g.kind(args[0]) == 9u32 { 3 } else { 4 } }
+    if op == "join" { let n: u32 = 0; for a in args { n = n + g.kind(a) }; return std.num.min(n, 4u32) }
+    if op == "normal" || op == "transpose" || op == "inverse" { return g.kind(args[0]) }
+    if op == "columns3" { return 9 }
+    if op == "columns4" || op.starts_with("at_matrix") { return 16 }
+    if op == "times" { return g.kind(args[1]) }
+    if op.starts_with("at_uv") || op == "spot2" { return 2 }
+    if op.starts_with("image") || op == "at_color" { return 4 }
+    if op == "dot" || op == "length" || op == "det" || op == "wide" || op == "inside" || op == "perlin2" || op == "perlin3" || op == "fractal" || op == "cell2" || op == "cell3" { return 1 }
+    3
+}
+
+/// 0 stays 0, as in OSL
+priv fn div(a: f32, b: f32) -> f32 { if b == 0.0 { 0.0 } else { a / b } }
+priv fn smooth(x: f32, l: f32, h: f32) -> f32 { if x >= h { 1.0 } else if x <= l { 0.0 } else { let t = (x - l) / (h - l); t * t * (3.0 - 2.0 * t) } }
+priv fn dot_of(a: [f32], b: [f32]) -> f32 { let r: f32 = 0.0; for i in 0..std.num.min(a.len(), b.len()) { r = r + a[i] * b[i] }; r }
+priv fn from_srgb(x: f32) -> f32 { if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) } }
+/// The result of an operation on known values, if it's one that is known here
+priv fn calculate(g: Network, op: str, args: [u32], kind: u32) -> Option<Vec<f32>> {
+    let n = kind.to_u64()
+    let v: Vec<Vec<f32>> = []
+    for a in args { v.push(g.nodes[a.to_u64()].value.clone()) }
+    let r = Vec.filled<f32>(n, 0.0)
+    if each(op) {
+        if n > 4 && (v[0].len() != n || op != "mul" && v[1].len() != n) { return .None }
+        if n > 4 && op == "mul" && v[1].len() == n { let m: u64 = if n == 9 { 3 } else { 4 }; for c in 0..m { for q in 0..m { for k in 0..m { r[c * m + q] = r[c * m + q] + v[0][k * m + q] * v[1][c * m + k] } } }; return .Some(move r) }
+        for i in 0..n {
+            let a = v[0][if v[0].len() == 1 { 0 } else { i }]
+            let b: f32 = if v.len() > 1 { v[1][if v[1].len() == 1 { 0 } else { i }] } else { 0.0 }
+            let c: f32 = if v.len() > 2 { v[2][if v[2].len() == 1 { 0 } else { i }] } else { 0.0 }
+            r[i] = if op == "add" { a + b } else if op == "sub" { a - b } else if op == "mul" { a * b } else if op == "div" { div(a, b) } else if op == "mod" { a - b * div(a, b).floor() }
+                else if op == "min" { std.f32.min(a, b) } else if op == "max" { std.f32.max(a, b) } else if op == "pow" { if b == 0.0 { 1.0 } else { std.f32.max(a, 0.0).pow(b) } }
+                else if op == "atan2" { a.atan2(b) } else if op == "mix" { a * (1.0 - c) + b * c } else if op == "clamp" { std.f32.min(std.f32.max(a, b), c) } else if op == "smooth" { smooth(a, b, c) }
+                else if op == "burn" { if a.abs() < 1.0e-6 { 0.0 } else { b * (1.0 - c) + (1.0 - (1.0 - b) / a) * c } } else if op == "dodge" { if (1.0 - a).abs() < 1.0e-6 { 0.0 } else { b * (1.0 - c) + b / (1.0 - a) * c } }
+                else if op == "abs" { a.abs() } else if op == "sign" { if a > 0.0 { 1.0 } else if a < 0.0 { -1.0 } else { 0.0 } } else if op == "floor" { a.floor() } else if op == "ceil" { a.ceil() } else if op == "round" { (a + 0.5).floor() }
+                else if op == "fract" { a - a.floor() } else if op == "sqrt" { std.f32.max(a, 0.0).sqrt() } else if op == "exp" { a.exp() } else if op == "ln" { std.f32.max(a, 1.0e-30).ln() }
+                else if op == "sin" { a.sin() } else if op == "cos" { a.cos() } else if op == "tan" { a.tan() } else if op == "asin" { std.f32.min(std.f32.max(a, -1.0), 1.0).asin() } else if op == "acos" { std.f32.min(std.f32.max(a, -1.0), 1.0).acos() }
+                else if op == "from_srgb" { from_srgb(a) } else if op == "overlay" { if b >= 0.5 { 1.0 - 2.0 * (1.0 - a) * (1.0 - b) } else { 2.0 * a * b } } else { return .None }
+        }
+        return .Some(move r)
+    }
+    if op == "choose" { return .Some((if v[0][0] > v[1][0] { v[2] } else { v[3] }).clone()) }
+    if op == "alike" { return .Some((if v[0][0] == v[1][0] { v[2] } else { v[3] }).clone()) }
+    if op.starts_with("spread") { for i in 0..n { r[i] = v[0][0] }; return .Some(move r) }
+    if op.starts_with("pick") { for i in 0..n { r[i] = v[0][std.num.min(place(op.byte(4 + i)), v[0].len() - 1)] }; return .Some(move r) }
+    if op.starts_with("column") && !op.starts_with("columns") { let c = digit_at_end(op).to_u64(); for i in 0..n { r[i] = v[0][c * n + i] }; return .Some(move r) }
+    if op == "join" || op == "columns3" || op == "columns4" { let i: u64 = 0; for x in v { for y in x { if i < n { r[i] = y; i = i + 1 } } }; return .Some(move r) }
+    if op == "dot" { r[0] = dot_of(v[0], v[1]); return .Some(move r) }
+    if op == "length" { r[0] = dot_of(v[0], v[0]).sqrt(); return .Some(move r) }
+    if op == "normal" { let l = dot_of(v[0], v[0]).sqrt(); for i in 0..n { r[i] = div(v[0][i], l) }; return .Some(move r) }
+    if op == "cross" { for i in 0..3u64 { let (a, b) = ((i + 1) % 3, (i + 2) % 3); r[i] = v[0][a] * v[1][b] - v[0][b] * v[1][a] }; return .Some(move r) }
+    if op == "times" { let m = n; if v[0].len() != m * m { return .None }; for q in 0..m { for k in 0..m { r[q] = r[q] + v[0][k * m + q] * v[1][k] } }; return .Some(move r) }
+    if op == "transpose" { let m: u64 = if n == 9 { 3 } else { 4 }; for c in 0..m { for q in 0..m { r[c * m + q] = v[0][q * m + c] } }; return .Some(move r) }
+    if op == "det" || op == "inverse" { let (d, i) = inverted(v[0]); return .Some(if op == "det" { [d] } else { move i }) }
+    if op == "tohsv" { return .Some(to_hsv(v[0])) }
+    if op == "torgb" { return .Some(to_rgb(v[0])) }
+    if op == "rotate" {
+        let (s, c) = (v[1][0].sin(), v[1][0].cos())
+        let l = dot_of(v[2], v[2]).sqrt()
+        let k = [div(v[2][0], l), div(v[2][1], l), div(v[2][2], l)]
+        let d = dot_of(k, v[0])
+        for i in 0..3u64 { let (a, b) = ((i + 1) % 3, (i + 2) % 3); r[i] = v[0][i] * c + (k[a] * v[0][b] - k[b] * v[0][a]) * s + k[i] * d * (1.0 - c) }
+        return .Some(move r)
+    }
+    .None
+}
+priv fn place(c: u8) -> u64 { if c == 'x' { 0 } else if c == 'y' { 1 } else if c == 'z' { 2 } else { 3 } }
+/// Determinant and inverse of a matrix. Without an inverse, the identity
+priv fn inverted(a: [f32]) -> (f32, Vec<f32>) {
+    let m: u64 = if a.len() == 9 { 3 } else if a.len() == 16 { 4 } else { return (1.0, a.to_vec()) }
+    let x: Vec<f64> = []
+    for v in a { x.push(v.to_f64()) }
+    let r = Vec.filled<f64>(m * m, 0.0)
+    for k in 0..m { r[k * m + k] = 1.0 }
+    let d: f64 = 1.0
+    for c in 0..m {
+        let p = c
+        for q in c + 1..m { if x[c * m + q].abs() > x[c * m + p].abs() { p = q } }
+        if x[c * m + p] == 0.0 { return (0.0, identity((m * m).to_u32())) }
+        if p != c { d = -d; for k in 0..m { let (s, t) = (x[k * m + c], r[k * m + c]); x[k * m + c] = x[k * m + p]; x[k * m + p] = s; r[k * m + c] = r[k * m + p]; r[k * m + p] = t } }
+        let e = x[c * m + c]
+        d = d * e
+        for k in 0..m { x[k * m + c] = x[k * m + c] / e; r[k * m + c] = r[k * m + c] / e }
+        for q in 0..m { if q != c { let f = x[c * m + q]; for k in 0..m { x[k * m + q] = x[k * m + q] - f * x[k * m + c]; r[k * m + q] = r[k * m + q] - f * r[k * m + c] } } }
+    }
+    let out: Vec<f32> = []
+    for v in r { out.push(v.to_f32()) }
+    (d.to_f32(), move out)
+}
+priv fn to_hsv(c: [f32]) -> Vec<f32> {
+    let v = std.f32.max(c[0], std.f32.max(c[1], c[2]))
+    let d = v - std.f32.min(c[0], std.f32.min(c[1], c[2]))
+    if v <= 0.0 || d <= 0.0 { return [0.0, 0.0, v] }
+    let h = (if c[0] >= v { (c[1] - c[2]) / d } else if c[1] >= v { 2.0 + (c[2] - c[0]) / d } else { 4.0 + (c[0] - c[1]) / d }) / 6.0
+    [if h < 0.0 { h + 1.0 } else { h }, d / v, v]
+}
+priv fn to_rgb(c: [f32]) -> Vec<f32> {
+    if c[1] < 0.0001 { return [c[2], c[2], c[2]] }
+    let h = 6.0 * (c[0] - c[0].floor())
+    let k = h.floor()
+    let f = h - k
+    let (p, q, t) = (c[2] * (1.0 - c[1]), c[2] * (1.0 - c[1] * f), c[2] * (1.0 - c[1] * (1.0 - f)))
+    if k == 0.0 { [c[2], t, p] } else if k == 1.0 { [q, c[2], p] } else if k == 2.0 { [p, c[2], t] } else if k == 3.0 { [p, q, c[2]] } else if k == 4.0 { [t, p, c[2]] } else { [c[2], p, q] }
+}
+
+// ---- WGSL
+
+/// What is written: `lines` before the results, the functions they need, and the numbers they read
+priv struct Writer { ray: bool, text: Vec<str>, lines: str, needs: Vec<str>, data: Vec<f32>, place: Map<u32, u32>, uses: Vec<u32>, near: Vec<bool> }
+/// text: sets w8, w9 and so on, one for each of `results`, from the vertex `i` and the numbers from word `p` on. helpers: functions it calls. data: those numbers
+pub struct Written { pub text: str, pub helpers: Vec<str>, pub data: Vec<f32> }
+
+priv fn literal(v: f32) -> str {
+    let x = if v != v { 0.0f32 } else if v > 3.4e38 { 3.4e38f32 } else if v < -3.4e38 { -3.4e38f32 } else { v }
+    let s = "$x"
+    if s.contains(".") || s.contains("e") { s } else { "$s." }
+}
+priv fn read_at(at: str, kind: u32) -> str {
+    if kind == 1u32 { return "num($at)" }
+    if kind == 3u32 { return "num3($at)" }
+    if kind == 4u32 { return "num4($at)" }
+    if kind == 2u32 { return "num4($at).xy" }
+    let n: u32 = if kind == 9u32 { 3 } else { 4 }
+    let r = "${type_of(kind)}("
+    for c in 0..n { r.push("${if c > 0u32 { "," } else { "" }}num$n($at+${c * n}u)") }
+    r.push(")")
+    r
+}
+/// A node as it's written, seen from the pixel itself ("a"), or from the ones next to it ("x", "y")
+priv fn Writer.of(w: Writer, g: Network, i: u32, from: u64) -> str { let k = i.to_u64(); if g.nodes[k].known || !w.near[k] { w.text[k * 3].clone() } else { w.text[k * 3 + from].clone() } }
+priv fn Writer.need(mut w: Writer, name: str) { for x in w.needs { if x == name { return } }; w.needs.push(name.clone()) }
+priv fn filled(t: str, a: [str]) -> str { let r = t.clone(); for i in 0..a.len() { r = r.replace("%$i", a[i]) }; r }
+
+/// How an operation is written, with %0 for its first value. The second part: functions it needs
+priv fn wgsl(op: str, kind: u32) -> (str, str) {
+    if op == "add" { return ("(%0+%1)", "") }
+    if op == "sub" { return ("(%0-%1)", "") }
+    if op == "mul" { return ("(%0*%1)", "") }
+    for f in ["div", "mod", "pow", "smooth", "burn", "dodge"] { if op == f { return ("mx_$f$kind(${["%0,%1", "%0,%1,%2"][if f == "div" || f == "mod" || f == "pow" { 0u64 } else { 1 }]})", "$f$kind") } }
+    if op == "normal" { return ("mx_unit$kind(%0)", "unit$kind") }
+    for f in ["min", "max", "atan2", "dot", "cross"] { if op == f { return ("$f(%0,%1)", "") } }
+    for f in ["mix", "clamp"] { if op == f { return ("$f(%0,%1,%2)", "") } }
+    for f in ["abs", "sign", "floor", "ceil", "fract", "exp", "sin", "cos", "tan", "length", "transpose"] { if op == f { return ("$f(%0)", "") } }
+    let t = type_of(kind)
+    if op == "round" { return ("floor(%0+.5)", "") }
+    if op == "sqrt" { return ("sqrt(max(%0,$t(0.)))", "") }
+    if op == "ln" { return ("log(max(%0,$t(1e-30)))", "") }
+    if op == "asin" || op == "acos" { return ("$op(clamp(%0,$t(-1.),$t(1.)))", "") }
+    if op == "from_srgb" { return ("select(pow(max((%0+.055)/1.055,$t(0.)),$t(2.4)),%0/12.92,%0<=$t(.04045))", "") }
+    if op == "overlay" { return ("select(2.*%0*%1,1.-2.*(1.-%0)*(1.-%1),%1>=$t(.5))", "") }
+    if op == "det" { return ("determinant(%0)", "") }
+    if op == "inverse" { return ("mx_inv(%0)", "inv") }
+    if op == "times" { return ("(%0*%1)", "") }
+    if op == "choose" { return ("select(%3,%2,%0>%1)", "") }
+    if op == "alike" { return ("select(%3,%2,%0==%1)", "") }
+    if op.starts_with("spread") { return ("$t(%0)", "") }
+    if op.starts_with("pick") { return ("%0.${op[4..op.len()]}", "") }
+    if op.starts_with("column") { return ("%0[${op[6..7]}]", "") }
+    if op == "inside" { return ("select(0.,1.,all(%0>=vec2f(0.))&&all(%0<=vec2f(1.)))", "") }
+    if op == "rotate" { return ("mx_rotate(%0,%1,%2)", "rotate") }
+    if op == "bump" { return ("mx_bump(%0,%1,%2,%3,%4)", "bump") }
+    if op == "body" || op == "tohsv" || op == "torgb" { return ("mx_$op(%0)", op.clone()) }
+    for f in ["perlin2", "perlin23", "perlin3", "perlin33", "cell2", "cell3", "cell23", "cell33"] { if op == f { return ("mx_$f(%0)", f.clone()) } }
+    for f in ["spot2", "spot3", "worley2", "worley3"] { if op == f { return ("mx_$f(%0,%1)", f.clone()) } }
+    for f in ["fractal", "fractal33"] { if op == f { return ("mx_$f(%0,%1,%2,%3)", f.clone()) } }
+    // to the space of the model: a direction, a place, a normal, and back
+    if op == "to_vector" { return ("mx_back(%0,%1)", "back") }
+    if op == "to_point" { return ("mx_back(%0,%1-%0[3].xyz)", "back") }
+    if op == "to_normal" { return ("mx_unit3((%1*%0).xyz)", "unit3") }
+    if op == "from_vector" { return ("(%0*vec4f(%1,0.)).xyz", "") }
+    if op == "from_point" { return ("(%0*vec4f(%1,1.)).xyz", "") }
+    if op == "from_normal" { return ("mx_unit3(mat3x3f(cross(%0[1].xyz,%0[2].xyz),cross(%0[2].xyz,%0[0].xyz),cross(%0[0].xyz,%0[1].xyz))*%1)", "unit3") }
+    ("", "")
+}
+/// Where geometry comes from. v: the vertex, i, ix or iy
+priv fn geometry(op: str, v: str) -> (str, str) {
+    if op == "at_uv0" { return ("vec2f($v.uv.x,1.-$v.uv.y)", "") }
+    if op == "at_uv1" { return ("vec2f($v.uv.z,1.-$v.uv.w)", "") }
+    if op == "at_rest" { return ("$v.rest", "") }
+    if op == "at_world" { return ("$v.world", "") }
+    if op == "at_color" { return ("$v.color", "") }
+    if op == "at_matrix" { return ("mx_node(i.id.z)", "node") }
+    if op == "at_view" { return ("(-view_)", "") }
+    // the normal, and the directions of the texture
+    if op == "at_normal" { return ("wn_", "") }
+    if op == "at_tangent" { return ("wt_", "") }
+    if op == "at_bitangent" { return ("wb_", "") }
+    ("vec3f(0.)", "")
+}
+
+/// ray: without neighbouring pixels. ix and iy are the vertex there. results: what is needed, by the word of the material it's for
+fn Network.write(g: Network, results: [(u32, u32)], ray: bool) -> Written {
+    let n = g.nodes.len()
+    let w = Writer { ray, text: Vec.filled<str>(n * 3, ""), lines: "", needs: [], data: [], place: Map.new<u32, u32>(), uses: Vec.filled<u32>(n, 0), near: Vec.filled<bool>(n, false) }
+    // who is needed, and who twice. Later nodes only refer to earlier ones
+    let needed = Vec.filled<bool>(n, false)
+    for r in results { needed[r.1.to_u64()] = true; w.uses[r.1.to_u64()] = 1 }
+    for j in 0..n { let i = n - 1 - j; if needed[i] && !g.nodes[i].known { for a in g.nodes[i].args { let k = a.to_u64(); needed[k] = true; w.uses[k] = w.uses[k] + 1 } } }
+    // what has to be known next to the pixel
+    if ray { for j in 0..n { let i = n - 1 - j; let x = g.nodes[i]; if !needed[i] || x.known { continue }
+        let slope = x.op.starts_with("image") || x.op == "hill" || x.op == "wide"
+        if slope || w.near[i] { for k in 0..x.args.len() { if !(slope && x.op == "hill" && k == 2) { w.near[x.args[k].to_u64()] = true } } }
+    } }
+    for i in 0..n { if needed[i] {
+        let x = g.nodes[i]
+        if x.known {
+            if x.given && x.kind != 0u32 {
+                let at = w.data.len()
+                for v in x.value { w.data.push(v) }
+                w.text[i * 3] = read_at("p+${at}u", x.kind)
+            } else if x.kind == 1u32 { w.text[i * 3] = literal(x.value[0]) }
+            else { let t = "${type_of(x.kind)}("; for k in 0..x.value.len() { t.push("${if k > 0 { "," } else { "" }}${literal(x.value[k])}") }; t.push(")"); w.text[i * 3] = move t }
+            continue
+        }
+        let turns: u64 = if ray && w.near[i] { 3 } else { 1 }
+        for from in 0..turns {
+            let t = w.one(g, i.to_u32(), from)
+            // short things that are used once stay where they are
+            let short = t.len() < 24 && !t.starts_with("(") || w.uses[i] < 2u32 && t.len() < 140
+            if short && !x.op.starts_with("image") && w.uses[i] < 4u32 && (x.kind < 5u32 || t.len() < 24) && !doubled(x.op) && !read_twice(g, i.to_u32()) { w.text[i * 3 + from] = move t }
+            else { let name = "${["a", "x", "y"][from]}$i"; w.lines.push(" let $name=$t;\n"); w.text[i * 3 + from] = move name }
+        }
+    } }
+    for r in results { w.lines.push(" w${r.0}=${w.of(g, r.1, 0)};\n") }
+    Written { text: move w.lines, helpers: move w.needs, data: move w.data }
+}
+priv fn doubled(op: str) -> bool { op == "at_matrix" || op == "columns3" || op == "columns4" }
+/// Whether somebody writes the value more than once
+priv fn read_twice(g: Network, i: u32) -> bool {
+    for x in g.nodes { if x.known { continue }; if x.op == "from_srgb" || x.op == "overlay" || x.op == "inside" || x.op == "wide" || x.op == "hill" || x.op.starts_with("image") || x.op == "to_point" || x.op == "from_normal" { for a in x.args { if a == i { return true } } } }
+    false
+}
+priv fn Writer.one(mut w: Writer, g: Network, i: u32, from: u64) -> str {
+    let x = g.nodes[i.to_u64()]
+    let v = ["i", "ix", "iy"][from]
+    if x.op.starts_with("at_") { let (t, need) = geometry(x.op, if w.near[i.to_u64()] { v } else { "i" }); if need != "" { w.need(need) }; return t.clone() }
+    if x.op.starts_with("image") {
+        let s = x.op[5..x.op.len()]
+        if !w.ray { let u = w.of(g, x.args[0], 0); return "textureSample(t$s,s$s,vec2f($u.x,1.-$u.y))" }
+        let (u, a, b, c) = (w.of(g, x.args[0], from), w.of(g, x.args[0], 0), w.of(g, x.args[0], 1), w.of(g, x.args[0], 2))
+        return "textureSampleGrad(t$s,s$s,vec2f($u.x,1.-$u.y),($b-$a)*vec2f(1.,-1.),($c-$a)*vec2f(1.,-1.))"
+    }
+    if x.op == "wide" { let a = w.of(g, x.args[0], 0); if !w.ray { return "length(vec2f(dpdx($a),dpdy($a)))" }; return "length(vec2f(${w.of(g, x.args[0], 1)}-$a,${w.of(g, x.args[0], 2)}-$a))" }
+    if x.op == "hill" {
+        w.need("hill")
+        let (h, u, s) = (w.of(g, x.args[0], 0), w.of(g, x.args[1], 0), w.of(g, x.args[2], 0))
+        if !w.ray { return "mx_hill(vec2f(dpdx($h),dpdy($h)),dpdx($u),dpdy($u),$s)" }
+        return "mx_hill(vec2f(${w.of(g, x.args[0], 1)}-$h,${w.of(g, x.args[0], 2)}-$h),${w.of(g, x.args[1], 1)}-$u,${w.of(g, x.args[1], 2)}-$u,$s)"
+    }
+    let a: Vec<str> = []
+    for k in x.args { a.push(w.of(g, k, from)) }
+    if x.op == "join" || x.op == "columns3" || x.op == "columns4" { return "${type_of(x.kind)}(${std.text.join(a, ",")})" }
+    // dividing by a number that isn't 0 needs no care
+    if x.op == "div" && g.known(x.args[1]) { let zero = false; for y in g.nodes[x.args[1].to_u64()].value { if y == 0.0 { zero = true } }; if !zero { return "(${a[0]}/${a[1]})" } }
+    let same = each(x.op) && x.op != "add" && x.op != "sub" && x.op != "mul"
+    if same { for k in 0..a.len() { if g.kind(x.args[k]) != x.kind { a[k] = "${type_of(x.kind)}(${a[k]})" } } }
+    if (x.op == "add" || x.op == "sub") && x.kind > 4u32 { for k in 0..a.len() { if g.kind(x.args[k]) == 1u32 { a[k] = "${type_of(x.kind)}()" } } }
+    let (t, need) = wgsl(x.op, if x.op == "det" { 1u32 } else { x.kind })
+    if need != "" { w.need(need) }
+    filled(t, a)
+}

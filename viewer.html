@@ -1,0 +1,72 @@
+<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Blood glTF viewer</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#15171a}canvas{display:block}</style>
+<script type="importmap">{"imports":{
+ "three":"https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.webgpu.js",
+ "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/"}}</script>
+<script type="module">
+// One model, loaded with stock three.js (?with=three), three.js and the brb plugin (?with=brb) or this package (?with=blood). Same light, same camera, same clock:
+// every file is in memory before it starts, and it stops when the GPU has finished the first frame.
+// ?webgl: with WebGL 2, as in browsers without WebGPU. ?nogpu: hides WebGPU from this page
+const Q=new URLSearchParams(location.search);if(Q.has("nogpu"))Object.defineProperty(Navigator.prototype,"gpu",{value:undefined});
+const side=Q.get("with")??"blood",rounds=+(Q.get("rounds")??4),now=()=>performance.now(),W=+(Q.get("width")??innerWidth),H=+(Q.get("height")??innerHeight);
+const report=m=>{window.result=m;parent!==window&&parent.postMessage(m,"*")},url=new URL(Q.get("model"),Q.get("assets")?new URL(Q.get("assets"),location.href):location.href).href,sky=new URL(Q.get("sky")??"../../hdr/san_giuseppe_bridge.hdr",location.href).href;
+const files=new Map(),real=window.fetch.bind(window),code=(...n)=>Promise.all(n.map(x=>real(new URL(x,import.meta.url)).then(r=>r.arrayBuffer()))),get=async u=>{const r=await real(u);if(!r.ok)throw Error(u+": HTTP "+r.status);const b=await r.blob();files.set(u,URL.createObjectURL(b));return b};
+// three.js doesn't know KHR_animation_pointer. This does what the extension says to its materials, with its own interpolation between keys
+async function pointers(THREE,g){const {json,associations}=g.parser,anims=json.animations??[];if(!anims.some(a=>a.channels.some(c=>c.target.path==="pointer")))return()=>()=>{};
+ const M=new Map();g.scene.traverse(o=>{for(const m of [o.material??[]].flat()){const i=associations.get(m)?.materials;if(i!==undefined)M.set(i,(M.get(i)??new Set()).add(m))}});
+ const maps={baseColorTexture:["map"],metallicRoughnessTexture:["metalnessMap","roughnessMap"],normalTexture:["normalMap"],occlusionTexture:["aoMap"],emissiveTexture:["emissiveMap"],specularTexture:["specularIntensityMap"],iridescenceThicknessTexture:["iridescenceThicknessMap"]},named=x=>maps[x]??[x.replace("Texture","Map")];
+ const all=await Promise.all(anims.map(a=>Promise.all(a.channels.filter(c=>c.target.path==="pointer").map(async c=>{const S=a.samplers[c.sampler],[i,o]=await Promise.all([S.input,S.output].map(x=>g.parser.getDependency("accessor",x))),track=new(o.itemSize===1?THREE.NumberKeyframeTrack:THREE.VectorKeyframeTrack)("x.y",i.array,o.array,S.interpolation==="STEP"?THREE.InterpolateDiscrete:THREE.InterpolateLinear),f=track.createInterpolant();
+  const p=c.target.extensions.KHR_animation_pointer.pointer.split("/"),last=p.at(-1),put=[];for(const m of M.get(+p[2])??[]){if(p.at(-2)==="KHR_texture_transform")for(const k of named(p.at(-4))){const t=m[k];if(t)put.push(v=>{if(last==="rotation")t.rotation=v[0];else t[last==="scale"?"repeat":"offset"].fromArray(v);if(t.matrixAutoUpdate&&last!=="rotation")return;
+     // turn after scaling, as the extension asks for and as GLTFLoader does it
+     t.matrixAutoUpdate=false;const c=Math.cos(t.rotation),q=Math.sin(t.rotation);t.matrix.set(t.repeat.x*c,t.repeat.y*q,t.offset.x,-t.repeat.x*q,t.repeat.y*c,t.offset.y,0,0,1)})}
+   else if(last==="baseColorFactor")put.push(v=>{m.color.setRGB(v[0],v[1],v[2],THREE.LinearSRGBColorSpace);m.opacity=v[3]});else console.warn("pointer not known here: "+p.join("/"))}
+  return{f,put,first:put.length&&o.array.slice(0,o.itemSize)}}))));
+ return which=>t=>{if(t!==null)for(const i of which)for(const c of all[i]??[]){const v=c.f.evaluate(t);for(const p of c.put)p(v)}}}
+const mips=async(dev,srgb)=>{const {HALF}=await import("./shader.js"),module=dev.createShaderModule({code:HALF}),p=await dev.createRenderPipelineAsync({layout:"auto",vertex:{module},fragment:{module,targets:[{format:srgb?"rgba8unorm-srgb":"rgba8unorm"}]}}),sampler=dev.createSampler({magFilter:"linear",minFilter:"linear"});
+ return(t,n)=>{const e=dev.createCommandEncoder(),view=l=>t.createView({baseMipLevel:l,mipLevelCount:1});for(let l=1;l<n;l++){const q=e.beginRenderPass({colorAttachments:[{view:view(l),loadOp:"clear",storeOp:"store"}]});q.setPipeline(p);q.setBindGroup(0,dev.createBindGroup({layout:p.getBindGroupLayout(0),entries:[{binding:0,resource:view(l-1)},{binding:1,resource:sampler}]}));q.draw(3);q.end()}dev.queue.submit([e.finish()])}};
+const normal=(v,k=1/Math.hypot(...v))=>v.map(x=>x*k),cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]],dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+// where the camera stands for a box around the model
+const inside=/Sponza/.test(url),place=({min,max})=>{const c=min.map((x,i)=>(x+max[i])/2),r=Math.hypot(...min.map((x,i)=>max[i]-x))/2;return{r,at:inside?[c[0]-r*.45,c[1]-r*.24,c[2]]:[c[0]+r*1.2,c[1]+r*.7,c[2]+r*1.9],to:inside?[c[0],c[1]-r*.2,c[2]]:c}};
+let box0;const given=Q.get("box")&&{min:Q.get("box").split(",").slice(0,3).map(Number),max:Q.get("box").split(",").slice(3).map(Number)};
+// ?at=<seconds>: a pose instead of the one in the file. ?clip=<number>, or all of them at once: ?clip=all. ?play: goes on by itself. window.seek(seconds or null) does the same from outside
+const wanted=n=>Q.get("clip")==="all"?Array.from({length:n},(_,i)=>i):+(Q.get("clip")??0);
+try{
+ await get(sky);const b=await get(url);if(/\.gltf$/.test(url)){const j=JSON.parse(await b.text());await Promise.all([...(j.buffers??[]),...(j.images??[])].filter(x=>x.uri&&!x.uri.startsWith("data:")).map(x=>get(new URL(x.uri,url).href)))}
+ window.fetch=(r,o)=>{const b=files.get(typeof r==="string"?new URL(r,location.href).href:r.url??String(r));return real(b??r,b?undefined:o)};
+ // ?cold: the clock starts with the renderer, and the sky loads next to the model, as on a first visit
+ const times=[],cold=Q.has("cold");if(cold)window.compileLog=[]; // Safari: what the helpers did and when
+ let round,info={},T0,start=cold;const clock=()=>{if(start){start=false;return T0}return now()};
+ if(side==="blood"){
+  const {createRenderer,requiredFeatures,requiredLimits}=await import("./gltf.js"),canvas=document.createElement("canvas");canvas.width=W;canvas.height=H;document.body.append(canvas);
+  let dev,c,R,lit;const errors=[],light=()=>R.loadLighting(sky,Q.has("d")?{quick:false}:{});const a=Q.has("webgl")?null:await navigator.gpu?.requestAdapter({powerPreference:"high-performance"});if(!a){T0=now();R=await createRenderer(canvas,{webgl:Q.has("webgl")});lit=light();dev=R.device}else{dev=await a.requestDevice(Q.has("plain")?{requiredFeatures:[...a.features].filter(x=>/^texture-compression/.test(x))}:Q.has("f")?{requiredFeatures:requiredFeatures(a)}:{requiredFeatures:requiredFeatures(a),requiredLimits:requiredLimits(a)});dev.onuncapturederror=e=>{errors.push(e.error.message);console.error(e.error.message)};
+  c=canvas.getContext("webgpu");const format=navigator.gpu.getPreferredCanvasFormat();c.configure({device:dev,format,alphaMode:"opaque"});
+  await Promise.all([code("./gltf.wasm","./textures/inflate.wasm","./textures/worker.js","./textures/compile-worker.js"),import("./textures/hdr.js"),import("./textures/env.js")]);if(Q.has("h6"))window.compileHelpers=6;if(Q.has("h8"))window.compileHelpers=8;
+  T0=now();R=await createRenderer(dev,{format});lit=light()}dev.lost.then(x=>report({type:"error",message:"device lost: "+x.reason+" "+x.message}));
+  if(!cold){await lit;await dev.queue.onSubmittedWorkDone();await R.loader.warmup()}if(Q.has("early"))R.loader.load=()=>new Promise(()=>{}); // ?early: stays at the first look
+  // ?raw: textures without compression in WebGPU, to tell what compression changes
+  if(Q.has("raw")&&R.backend==="webgpu"){const own=R.loader.load;R.loader.load=async(x,o0={})=>{const {srgb,alpha}=o0;if(alpha===undefined)return own(x,o0);const o={premultiplyAlpha:"none",colorSpaceConversion:"none"},b=await createImageBitmap(new Blob([x]),o),n=1+Math.floor(Math.log2(Math.max(b.width,b.height))),texture=dev.createTexture({size:[b.width,b.height],mipLevelCount:n,format:srgb?"rgba8unorm-srgb":"rgba8unorm",usage:22}),half=await mips(dev,srgb);
+   dev.queue.copyExternalImageToTexture({source:b},{texture},[b.width,b.height]);half(texture,n);return{texture}}}
+  report({type:"files"});
+  const view=box=>{const {r,at,to}=place(box),z=normal(at.map((x,i)=>x-to[i])),x=normal(cross([0,1,0],z)),y=cross(z,x),n=r/200,f=r*20,t=1/Math.tan(Math.PI/9);
+   return{eye:at,view:new Float32Array([x[0],y[0],z[0],0,x[1],y[1],z[1],0,x[2],y[2],z[2],0,-dot(x,at),-dot(y,at),-dot(z,at),1]),projection:new Float32Array([t*H/W,0,0,0,0,t,0,0,0,0,f/(n-f),-1,0,0,n*f/(n-f),0]),background:[0x15,0x17,0x1a].map(x=>((x/255+.055)/1.055)**2.4)}};
+  const full=[];let m,cam,clip;const pose=t=>{clip??=wanted(m.clips.length);m.pose(t===null?null:clip,t??0)};window.seek=t=>{pose(t);window.draw()};round=async i=>{window.at="loading "+i;m?.dispose();if(i){await dev.queue.onSubmittedWorkDone();await new Promise(r=>setTimeout(r,100))}const t=clock();m=await R.load(url,Q.has("early")||Q.has("q")?{quick:true}:Q.has("d")?{quick:false}:{});const loaded=now()-t;await lit;cam={...view(given||m.box),time:+(Q.get("time")??0)};if(Q.has("at"))pose(+Q.get("at"));window.at="drawing "+i;R.render(m,{...cam,target:c?.getCurrentTexture()});await dev.queue.onSubmittedWorkDone();times.push(now()-t);if(!Q.has("early"))await m.complete;R.render(m,{...cam,target:c?.getCurrentTexture()});await dev.queue.onSubmittedWorkDone();full.push(now()-t);info={loaded,box:m.box&&[...m.box.min,...m.box.max],clips:m.clips,notes:m.notes,errors,draws:m.draws,backend:R.backend,...(dev.check&&{errors:dev.check()}),full:full.map(Math.round),helpers:window.compileLog?.map(x=>x.map(y=>typeof y==="number"&&y>1e9?Math.round(y-performance.timeOrigin-T0):y))}};
+  if(Q.has("keep"))Object.defineProperty(window,"kept",{get:()=>({R,cam,ctx:c,url,dev})}); // for measurements
+  window.nudge=d=>{cam={...cam,eye:cam.eye.map((x,i)=>i?x:x+d)}};window.draw=()=>R.render(m,{...cam,target:c?.getCurrentTexture()});window.canvas=canvas;window.model=()=>m;window.done=()=>dev.queue.onSubmittedWorkDone();
+ }else{
+  const THREE=await import("three"),{GLTFLoader}=await import("three/addons/loaders/GLTFLoader.js"),{compressedTextures,CompressedHDRLoader}=await import("./textures/three.js"),renderer=(await(side==="brb"&&import("./textures/hdr.js")&&import("./textures/env.js")&&code("./textures/inflate.wasm","./textures/worker.js","./textures/compile-worker.js")),T0=now(),0)||new THREE.WebGPURenderer({antialias:true});await renderer.init();renderer.setPixelRatio(1);renderer.setSize(W,H);renderer.toneMapping=THREE.ACESFilmicToneMapping;document.body.append(renderer.domElement);
+  if(Q.has("h0"))globalThis.compileHelpers=0;if(Q.has("h2"))globalThis.compileHelpers=2;const dev=renderer.backend.device,loader=new GLTFLoader();let plugin;const full=[];if(side==="brb"){plugin=compressedTextures(renderer,Q.has("q")?{quick:true}:{});loader.register(plugin);if(Q.has("early"))plugin.ready.then(l=>{l.load=()=>new Promise(()=>{})})}dev.lost.then(x=>report({type:"error",message:"device lost: "+x.reason+" "+x.message}));
+  const hdr=new CompressedHDRLoader(renderer),lit=hdr.loadEnvironmentAsync(sky);
+  if(!cold){await lit;await dev.queue.onSubmittedWorkDone();await new Promise(r=>setTimeout(r,1500))}report({type:"files"});
+  let s,camera,scene,mixer,actions;window.seek=t=>{if(s!==scene){scene=s;mixer=new THREE.AnimationMixer(s.model.scene);const w=wanted(s.model.animations.length);actions=(typeof w==="object"?w:[w]).map(i=>s.model.animations[i]).filter(Boolean).map(c=>{const a=mixer.clipAction(c);a.setLoop(THREE.LoopOnce);a.clampWhenFinished=true;return a});s.pointers=s.pointed(typeof w==="object"?w:[w])}
+   for(const a of actions){a.stop();if(t!==null)a.reset().play()}if(t!==null)mixer.setTime(t);s.pointers(t);window.draw()};round=async i=>{if(s)s.traverse(o=>{o.geometry?.dispose();for(const m of [o.material??[]].flat()){for(const k in m)if(m[k]?.isTexture){m[k].dispose();m[k].image?.close?.()}m.dispose()}});THREE.Cache.clear();if(i){await dev.queue.onSubmittedWorkDone();await new Promise(r=>setTimeout(r,100))}const t=clock(),g=await loader.loadAsync(url),loaded=now()-t;
+   s=new THREE.Scene();s.background=new THREE.Color(0x15171a);s.environment=(await lit).environment;s.add(g.scene);s.model=g;s.pointed=await pointers(THREE,g);const b=new THREE.Box3().setFromObject(g.scene),{r,at,to}=place(given||{min:b.min.toArray(),max:b.max.toArray()});if(Q.has("at")||Q.has("play")||Q.has("clip"))g.scene.traverse(o=>{o.frustumCulled=false});
+   camera=new THREE.PerspectiveCamera(40,W/H,r/200,r*20);camera.position.set(...at);camera.lookAt(...to);camera.updateMatrixWorld();await renderer.compileAsync(s,camera);renderer.render(s,camera);await dev.queue.onSubmittedWorkDone();times.push(now()-t);if(plugin&&Q.has("q")&&!Q.has("early")){await plugin.complete;renderer.render(s,camera);await dev.queue.onSubmittedWorkDone();full.push(now()-t)}info={loaded,clips:g.animations.map(c=>({name:c.name,duration:c.duration})),full:full.map(Math.round),helpers:window.compileLog?.map(x=>x.map(y=>typeof y==="number"&&y>1e9?Math.round(y-performance.timeOrigin-T0):y))}};
+  window.nudge=d=>{camera.position.x+=d};window.draw=()=>renderer.render(s,camera);window.canvas=renderer.domElement;window.done=()=>dev.queue.onSubmittedWorkDone();
+ }
+ for(let i=0;i<rounds;i++)await round(i);
+ if(Q.has("at"))window.seek(+Q.get("at"));if(Q.has("play")&&info.clips?.length){const t0=now(),l=[info.clips[wanted(info.clips.length)]??info.clips].flat(),long=Math.max(...l.map(c=>c.duration),.001),next=()=>{window.seek((now()-t0)/1000%long);requestAnimationFrame(next)};next()}
+ const mid=a=>a.slice().sort((p,q)=>p-q)[a.length>>1];report({type:"finished",first:times[0],again:times.length>1?mid(times.slice(1)):null,all:times.map(Math.round),...info});
+}catch(e){console.error(e);report({type:"error",message:String(e?.message??e)+" "+(e?.stack??"").slice(0,300)})}
+</script>

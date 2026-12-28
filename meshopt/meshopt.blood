@@ -1,0 +1,583 @@
+namespace blood_meshopt
+
+// Written from the text of the two extensions in github.com/KhronosGroup/glTF, whose names are used here: a view is ATTRIBUTES (blocks of up to 256
+// elements, every byte of an element for itself, as differences), TRIANGLES or INDICES, and a filter may follow.
+//
+// Damaged data can't do harm: every stream ends with a tail that is at least as long as the most that one step reads, so a single comparison before each
+// step keeps all reads inside. Blood checks all of them once more.
+
+/// Everything is unpacked.
+pub const OK: u32 = 0
+/// The first byte isn't one that the extension knows.
+pub const HEADER: u32 = 1
+/// The data ends before all elements are there, or says something that isn't allowed.
+pub const DAMAGED: u32 = 2
+/// All elements are there, but not all of the data was needed.
+pub const TOO_LONG: u32 = 3
+/// Numbers that don't go together: size of an element, count, mode, filter, or the length of the output.
+pub const ARGUMENTS: u32 = 4
+
+priv const PLANE: u64 = 256
+
+/// Unpacks `count` elements of `stride` bytes. mode: 0 attributes, 1 triangles, 2 indices. filter: 0 none, 1 octahedral, 2 quaternion, 3 exponential,
+/// 4 color. `out` takes exactly count * stride bytes. Returns OK or what is wrong.
+pub fn unpack(data: [u8], mode: u32, filter: u32, count: u32, stride: u32, mut out: [u8]) -> u32 {
+    let n = count.to_u64()
+    let s = stride.to_u64()
+    if out.len() != n * s { return ARGUMENTS }
+    if mode == 0 {
+        if s == 0 || s > 256 || (s & 3) != 0 || filter > 4 { return ARGUMENTS }
+        if ((filter == 1 || filter == 4) && s != 4 && s != 8) || (filter == 2 && s != 8) { return ARGUMENTS }
+        let r = attributes(data, n, s, mut out)
+        if r != OK { return r }
+        if filter == 1 { if s == 4 { each(mut out, 16, 0) } else { each(mut out, 32, 1) } }
+        else if filter == 2 { each(mut out, 32, 2) }
+        else if filter == 3 { each(mut out, 16, 3) }
+        else if filter == 4 { if s == 4 { each(mut out, 16, 4) } else { each(mut out, 32, 5) } }
+        return OK
+    }
+    if filter != 0 || (s != 2 && s != 4) || mode > 2 { return ARGUMENTS }
+    if mode == 1 {
+        if n % 3 != 0 { return ARGUMENTS }
+        return if s == 2 { triangles(data, n / 3, false, mut out) } else { triangles(data, n / 3, true, mut out) }
+    }
+    if s == 2 { indices(data, n, false, mut out) } else { indices(data, n, true, mut out) }
+}
+
+// ---- vectors seen as other vectors
+
+@inline(always)
+priv fn bytes_of(v: simd<u32, 4>) -> simd<u8, 16> { let t = [0u8; 16]; std.simd.u32x4.store(v, mut t, 0); std.simd.u8x16.load(t, 0) }
+@inline(always)
+priv fn words_of(v: simd<u8, 16>) -> simd<u32, 4> { let t = [0u8; 16]; std.simd.u8x16.store(v, mut t, 0); std.simd.u32x4.load(t, 0) }
+@inline(always)
+priv fn halves_of(v: simd<u32, 4>) -> simd<i16, 8> { let t = [0u8; 16]; std.simd.u32x4.store(v, mut t, 0); std.simd.i16x8.load(t, 0) }
+@inline(always)
+priv fn from_halves(v: simd<i16, 8>) -> simd<u32, 4> { let t = [0u8; 16]; std.simd.i16x8.store(v, mut t, 0); std.simd.u32x4.load(t, 0) }
+@inline(always)
+priv fn signed(v: simd<u32, 4>) -> simd<i32, 4> { let t = [0u8; 16]; std.simd.u32x4.store(v, mut t, 0); std.simd.i32x4.load(t, 0) }
+@inline(always)
+priv fn unsigned(v: simd<i32, 4>) -> simd<u32, 4> { let t = [0u8; 16]; std.simd.i32x4.store(v, mut t, 0); std.simd.u32x4.load(t, 0) }
+@inline(always)
+priv fn bits_of(v: simd<f32, 4>) -> simd<u32, 4> { let t = [0u8; 16]; std.simd.f32x4.store(v, mut t, 0); std.simd.u32x4.load(t, 0) }
+@inline(always)
+priv fn floats_of(v: simd<u32, 4>) -> simd<f32, 4> { let t = [0u8; 16]; std.simd.u32x4.store(v, mut t, 0); std.simd.f32x4.load(t, 0) }
+
+// ---- attributes
+
+/// For every set of marked bytes out of eight: which of the bytes that follow goes where, 128 for none. All of it twice.
+priv fn places() -> [u8; 4096] {
+    let t = [128u8; 4096]
+    for m in 0..256u64 {
+        let k: u8 = 0
+        for i in 0..8u64 { if ((m >> i) & 1) == 1 { t[m * 16 + i] = k; t[m * 16 + 8 + i] = k; k += 1 } }
+    }
+    t
+}
+priv fn counts() -> [u8; 256] {
+    let t = [0u8; 256]
+    for m in 1..256u64 { t[m] = t[m >> 1] + (m & 1).to_u8() }
+    t
+}
+priv const PLACES: [u8; 4096] = places()
+priv const COUNTS: [u8; 256] = counts()
+
+/// Differences where the largest number of a group stands for a byte behind it.
+@inline(always)
+@overflow(wrap)
+priv fn marked(v: simd<u8, 16>, most: u8, data: [u8], at: u64, mut plane: [u8], to: u64) {
+    let m = v == std.simd.u8x16.splat(most)
+    let bits = std.simd.boolx16.bitmask(m)
+    let lo = (bits & 255).to_u64()
+    let hi = ((bits >> 8) & 255).to_u64()
+    let before = COUNTS[lo]
+    // the first half from the lower eight, the second from the upper ones
+    let pick = std.simd.u8x16.alignr(std.simd.u8x16.load(PLACES, lo * 16), std.simd.u8x16.wrapping_add(std.simd.u8x16.load(PLACES, hi * 16), std.simd.u8x16.splat(before)), 8)
+    let more = std.simd.u8x16.swizzle(std.simd.u8x16.load(data, at), pick)
+    std.simd.u8x16.store(std.simd.u8x16.select(m, more, v), mut plane, to)
+}
+
+/// 16 differences of 0, 1, 2, 4 or 8 bits each. Reads at most 24 bytes from `at`. Returns how many it took: that's counted without the vectors, because the next
+/// group can't start before it's known, and what the vectors do is much longer.
+@inline(always)
+@overflow(wrap)
+priv fn group(data: [u8], at: u64, bits: u32, mut plane: [u8], to: u64) -> u64 {
+    if bits == 0 { std.simd.u8x16.store(std.simd.u8x16.splat(0u8), mut plane, to); return 0 }
+    if bits == 8 { std.simd.u8x16.store(std.simd.u8x16.load(data, at), mut plane, to); return 16 }
+    let raw = std.simd.u8x16.load(data, at)
+    if bits == 4 {
+        let w = std.simd.u8x16.swizzle(raw, std.simd.u8x16.from_array([0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7]))
+        let v = std.simd.u8x16.select(every2(), w >> 4, w) & std.simd.u8x16.splat(15u8)
+        marked(v, 15u8, data, at + 8, mut plane, to)
+        let q = std.bytes.load_u64_le(data, at)
+        q = q & (q >> 1)
+        q = q & (q >> 2) & 0x1111111111111111
+        return 8 + (((q + (q >> 4)) & 0x0303030303030303) * 0x0101010101010101 >> 56)
+    }
+    if bits == 2 {
+        let w = std.simd.u8x16.swizzle(raw, std.simd.u8x16.from_array([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]))
+        let h = std.simd.u8x16.select(every4(), w >> 4, w)
+        let v = std.simd.u8x16.select(every2(), h >> 2, h) & std.simd.u8x16.splat(3u8)
+        marked(v, 3u8, data, at + 4, mut plane, to)
+        let q = std.bytes.load_u32_le(data, at)
+        q = q & (q >> 1) & 0x55555555
+        q = (q & 0x33333333) + ((q >> 2) & 0x33333333)
+        return 4 + (((q + (q >> 4)) & 0x0f0f0f0f) * 0x01010101 >> 24).to_u64()
+    }
+    let w = std.simd.u8x16.swizzle(raw, std.simd.u8x16.from_array([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1]))
+    let one = w & std.simd.u8x16.from_array([1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128])
+    let v = std.simd.u8x16.select(one == std.simd.u8x16.splat(0u8), std.simd.u8x16.splat(0u8), std.simd.u8x16.splat(1u8))
+    marked(v, 1u8, data, at + 2, mut plane, to)
+    2 + COUNTS[data[at].to_u64()].to_u64() + COUNTS[data[at + 1].to_u64()].to_u64()
+}
+@inline(always)
+priv fn every2() -> simd<bool, 16> { std.simd.boolx16.from_array([true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false]) }
+@inline(always)
+priv fn every4() -> simd<bool, 16> { std.simd.boolx16.from_array([true, true, false, false, true, true, false, false, true, true, false, false, true, true, false, false]) }
+
+/// The differences of one byte of `groups` * 16 elements. kinds: the four sizes that a group can have, a byte each. Returns where the next byte's start, 0 if
+/// the data has ended.
+@inline(always)
+@overflow(wrap)
+priv fn plane(data: [u8], from: u64, end: u64, groups: u64, kinds: u32, mut planes: [u8], to: u64) -> u64 {
+    let at = from + (groups + 3) / 4
+    if at > end { return 0 }
+    let head: u32 = 0
+    for g in 0..groups {
+        if at > end { return 0 }
+        head = if (g & 3) == 0 { data[from + g / 4].to_u32() } else { head >> 2 }
+        at += group(data, at, (kinds >> ((head & 3) * 8)) & 255, mut planes, to + g * 16)
+    }
+    if at > end { 0 } else { at }
+}
+
+/// Four bytes of `n` elements: from differences to values, and to their place. kind: 0 bytes, 1 pairs of bytes, 2 all four, turned by `turn`
+/// bits. The extension's text gives the direction in which a compressor turns them, so here it's the other one.
+@inline(always)
+@overflow(wrap)
+priv fn channel(planes: [u8], n: u64, kind: u32, turn: u32, before: u32, stride: u64, mut out: [u8], to: u64) -> u32 {
+    let zero = std.simd.u8x16.splat(0u8)
+    let mix = std.simd.u8x16.from_array([0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15])
+    let ends = std.simd.u8x16.from_array([12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15])
+    let last = std.simd.u32x4.splat(before)
+    let i: u64 = 0
+    let o = to
+    while i < n {
+        let four = std.simd.u32x4.from_array([std.bytes.load_u32_le(planes, i), std.bytes.load_u32_le(planes, i + PLANE), std.bytes.load_u32_le(planes, i + PLANE * 2), std.bytes.load_u32_le(planes, i + PLANE * 3)])
+        let v = std.simd.u8x16.swizzle(bytes_of(four), mix)
+        let r = last
+        if kind == 0 {
+            let d = (v >> 1) ^ std.simd.u8x16.wrapping_sub(zero, v & std.simd.u8x16.splat(1u8))
+            d = std.simd.u8x16.wrapping_add(d, std.simd.u8x16.alignr(zero, d, 12))
+            d = std.simd.u8x16.wrapping_add(d, std.simd.u8x16.alignr(zero, d, 8))
+            r = words_of(std.simd.u8x16.wrapping_add(d, bytes_of(last)))
+        } else if kind == 1 {
+            let w = words_of(v)
+            let low = halves_of(w & std.simd.u32x4.splat(0x00010001))
+            let d = halves_of(((w >> 1) & std.simd.u32x4.splat(0x7fff7fff)) ^ from_halves(std.simd.i16x8.wrapping_sub(std.simd.i16x8.splat(0i16), low)))
+            d = std.simd.i16x8.wrapping_add(d, halves_of(words_of(std.simd.u8x16.alignr(zero, bytes_of(from_halves(d)), 12))))
+            d = std.simd.i16x8.wrapping_add(d, halves_of(words_of(std.simd.u8x16.alignr(zero, bytes_of(from_halves(d)), 8))))
+            r = from_halves(std.simd.i16x8.wrapping_add(d, halves_of(last)))
+        } else {
+            let d = bytes_of(std.simd.u32x4.rotate_right(words_of(v), turn))
+            d = d ^ std.simd.u8x16.alignr(zero, d, 12)
+            d = d ^ std.simd.u8x16.alignr(zero, d, 8)
+            r = words_of(d) ^ last
+        }
+        if i + 4 <= n {
+            if stride == 4 { std.simd.u32x4.store(r, mut out, o) }
+            else {
+                std.bytes.store_u32_le_slice(mut out, o, std.simd.u32x4.lane(r, 0))
+                std.bytes.store_u32_le_slice(mut out, o + stride, std.simd.u32x4.lane(r, 1))
+                std.bytes.store_u32_le_slice(mut out, o + stride * 2, std.simd.u32x4.lane(r, 2))
+                std.bytes.store_u32_le_slice(mut out, o + stride * 3, std.simd.u32x4.lane(r, 3))
+            }
+            last = words_of(std.simd.u8x16.swizzle(bytes_of(r), ends))
+        } else {
+            let t = std.simd.u32x4.to_array(r)
+            for k in 0..(n - i) { std.bytes.store_u32_le_slice(mut out, o + stride * k, t[k]) }
+            return t[n - i - 1]
+        }
+        i += 4
+        o += stride * 4
+    }
+    std.simd.u32x4.lane(last, 0)
+}
+
+@overflow(wrap)
+priv fn attributes(data: [u8], count: u64, stride: u64, mut out: [u8]) -> u32 {
+    let len = data.len()
+    if len == 0 { return DAMAGED }
+    if data[0] != 0xa0 && data[0] != 0xa1 { return HEADER }
+    let newer = data[0] == 0xa1
+    let channels = stride / 4
+    let least = if newer { stride + channels } else { stride }
+    let shortest: u64 = if newer { 24 } else { 32 }
+    let tail = if least > shortest { least } else { shortest }
+    if len < 1 + tail { return DAMAGED }
+    // no read goes further than 24 bytes from here
+    let end = len - tail
+    let last = [0u32; 64]
+    let modes = [0u8; 64]
+    for c in 0..channels {
+        last[c] = std.bytes.load_u32_le(data, len - least + c * 4)
+        if newer {
+            let m = data[len - channels + c]
+            if (m & 15) > 2 || ((m & 15) < 2 && m > 15) { return DAMAGED }
+            modes[c] = m
+        }
+    }
+    let most = (8192 / stride) & 0xfffffffffffffff0
+    if most > 256 { most = 256 }
+    let planes = [0u8; 1024]
+    let at: u64 = 1
+    let done: u64 = 0
+    while done < count {
+        let n = if count - done < most { count - done } else { most }
+        let groups = (n + 15) / 16
+        let control = at
+        if newer { at += channels }
+        if at > end { return DAMAGED }
+        for c in 0..channels {
+            let kinds = if newer { data[control + c].to_u32() } else { 0xffffffff }
+            for k in 0..4 {
+                let how = (kinds >> (k * 2).to_u32()) & 3
+                let to = k * PLANE
+                if !newer { at = plane(data, at, end, groups, 0x08040200, mut planes, to); if at == 0 { return DAMAGED } }
+                else if how == 0 { at = plane(data, at, end, groups, 0x04020100, mut planes, to); if at == 0 { return DAMAGED } }
+                else if how == 1 { at = plane(data, at, end, groups, 0x08040201, mut planes, to); if at == 0 { return DAMAGED } }
+                else if how == 2 { for g in 0..groups { std.simd.u8x16.store(std.simd.u8x16.splat(0u8), mut planes, to + g * 16) } }
+                else {
+                    if at + n > end { return DAMAGED }
+                    // the last few that are read may belong to what follows. They aren't used, and the tail is longer
+                    for g in 0..groups { std.simd.u8x16.store(std.simd.u8x16.load(data, at + g * 16), mut planes, to + g * 16) }
+                    at += n
+                }
+            }
+            let kind = modes[c] & 15
+            let to = done * stride + c * 4
+            last[c] = if kind == 0 { if stride == 4 { channel(planes, n, 0, 0, last[c], 4, mut out, to) } else { channel(planes, n, 0, 0, last[c], stride, mut out, to) } }
+                else if kind == 1 { channel(planes, n, 1, 0, last[c], stride, mut out, to) }
+                else { channel(planes, n, 2, (modes[c] >> 4).to_u32(), last[c], stride, mut out, to) }
+        }
+        done += n
+    }
+    if at == end { OK } else { TOO_LONG }
+}
+
+// ---- indices
+
+/// A number of up to five bytes, seven bits in each, the lowest first. The caller makes sure that five bytes are there. Its length is in the upper half, 0 if
+/// it's longer.
+@inline(always)
+@overflow(wrap)
+priv fn number(data: [u8], at: u64) -> u64 {
+    let b = data[at].to_u64()
+    if b < 128 { return b | (1u64 << 32) }
+    let v = b & 127
+    for i in 1..5u64 {
+        b = data[at + i].to_u64()
+        v |= (b & 127) << (i * 7)
+        if b < 128 { return (v & 0xffffffff) | ((i + 1) << 32) }
+    }
+    0
+}
+@inline(always)
+@overflow(wrap)
+priv fn difference(v: u32) -> u32 { (v >> 1) ^ (0u32 - (v & 1)) }
+
+@inline(always)
+@overflow(wrap)
+priv fn put(mut out: [u8], i: u64, wide: bool, v: u32) {
+    if wide { std.bytes.store_u32_le_slice(mut out, i * 4, v) } else { std.bytes.store_u16_le_slice(mut out, i * 2, (v & 0xffff).to_u16()) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn triangles(data: [u8], count: u64, wide: bool, mut out: [u8]) -> u32 {
+    let len = data.len()
+    if len == 0 { return DAMAGED }
+    if data[0] != 0xe1 { return HEADER }
+    if len < 17 + count { return DAMAGED }
+    // One triangle takes up to 16 bytes besides its code, as many as the table at the end has
+    let end = len - 16
+    let at = 1 + count
+    let next: u32 = 0
+    let last: u32 = 0
+    // The last 16 edges and vertices, and how many there ever were
+    let ea = [0u32; 16]
+    let eb = [0u32; 16]
+    let vs = [0u32; 16]
+    let edges: u64 = 0
+    let seen: u64 = 0
+    for t in 0..count {
+        let code = data[1 + t].to_u64()
+        let x = code >> 4
+        let y = code & 15
+        let a: u32 = 0
+        let b: u32 = 0
+        let c: u32 = 0
+        if at > end { return DAMAGED }
+        if x < 15 {
+            if x >= edges { return DAMAGED }
+            a = ea[(edges - 1 - x) & 15]
+            b = eb[(edges - 1 - x) & 15]
+            if y == 0 {
+                c = next
+                next += 1
+                vs[seen & 15] = c
+                seen += 1
+            } else if y < 13 {
+                if y >= seen { return DAMAGED }
+                c = vs[(seen - 1 - y) & 15]
+            } else {
+                if y == 15 {
+                    let v = number(data, at)
+                    if v == 0 { return DAMAGED }
+                    at += v >> 32
+                    last += difference((v & 0xffffffff).to_u32())
+                } else { last = if y == 13 { last - 1 } else { last + 1 } }
+                c = last
+                vs[seen & 15] = c
+                seen += 1
+            }
+        } else {
+            let zw: u64 = 0
+            let far = false
+            if y < 14 { zw = data[end + y].to_u64() } else {
+                zw = data[at].to_u64()
+                at += 1
+                far = true
+                if zw == 0 { next = 0 }
+            }
+            let z = zw >> 4
+            let w = zw & 15
+            if y == 15 {
+                let v = number(data, at)
+                if v == 0 { return DAMAGED }
+                at += v >> 32
+                last += difference((v & 0xffffffff).to_u32())
+                a = last
+            } else { a = next; next += 1 }
+            if z == 0 { b = next; next += 1 }
+            else if far && z == 15 {
+                let v = number(data, at)
+                if v == 0 { return DAMAGED }
+                at += v >> 32
+                last += difference((v & 0xffffffff).to_u32())
+                b = last
+            } else { if z > seen { return DAMAGED }; b = vs[(seen - z) & 15] }
+            if w == 0 { c = next; next += 1 }
+            else if far && w == 15 {
+                let v = number(data, at)
+                if v == 0 { return DAMAGED }
+                at += v >> 32
+                last += difference((v & 0xffffffff).to_u32())
+                c = last
+            } else { if w > seen { return DAMAGED }; c = vs[(seen - w) & 15] }
+            ea[edges & 15] = b
+            eb[edges & 15] = a
+            edges += 1
+            vs[seen & 15] = a
+            seen += 1
+            if z == 0 || (far && z == 15) { vs[seen & 15] = b; seen += 1 }
+            if w == 0 || (far && w == 15) { vs[seen & 15] = c; seen += 1 }
+        }
+        ea[edges & 15] = c
+        eb[edges & 15] = b
+        ea[(edges + 1) & 15] = a
+        eb[(edges + 1) & 15] = c
+        edges += 2
+        put(mut out, t * 3, wide, a)
+        put(mut out, t * 3 + 1, wide, b)
+        put(mut out, t * 3 + 2, wide, c)
+    }
+    if at == end { OK } else if at > end { DAMAGED } else { TOO_LONG }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn indices(data: [u8], count: u64, wide: bool, mut out: [u8]) -> u32 {
+    let len = data.len()
+    if len == 0 { return DAMAGED }
+    if data[0] != 0xd1 { return HEADER }
+    if len < 5 { return DAMAGED }
+    let end = len - 4
+    let at: u64 = 1
+    let last = [0u32; 2]
+    for i in 0..count {
+        if at >= end { return DAMAGED }
+        let v = number(data, at)
+        if v == 0 { return DAMAGED }
+        at += v >> 32
+        let x = (v & 0xffffffff).to_u32()
+        let k = (x & 1).to_u64()
+        last[k] += difference(x >> 1)
+        put(mut out, i, wide, last[k])
+    }
+    if at == end { OK } else if at > end { DAMAGED } else { TOO_LONG }
+}
+
+// ---- filters. Each works on what is there already, 16 or 32 bytes at once. What doesn't fill them goes through a buffer of its own
+
+@inline(always)
+@overflow(wrap)
+priv fn each(mut out: [u8], step: u64, which: u32) {
+    let n = out.len()
+    let i: u64 = 0
+    while i + step <= n { apply(mut out, i, which); i += step }
+    if i < n {
+        let t = [0u8; 32]
+        for k in 0..(n - i) { t[k] = out[i + k] }
+        apply(mut t, 0, which)
+        for k in 0..(n - i) { out[i + k] = t[k] }
+    }
+}
+@inline(always)
+priv fn apply(mut d: [u8], i: u64, which: u32) {
+    if which == 0 { octahedral8(mut d, i) } else if which == 1 { octahedral16(mut d, i) } else if which == 2 { quaternion(mut d, i) }
+    else if which == 3 { exponential(mut d, i) } else if which == 4 { color8(mut d, i) } else { color16(mut d, i) }
+}
+
+/// Whole numbers between -2^22 and 2^22 as floats: they become the lowest bits of a number that is large enough. LLVM 23 fails to compile the instruction
+/// that WebAssembly has for this.
+@inline(always)
+@overflow(wrap)
+priv fn whole(v: simd<i32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.sub(floats_of(unsigned(std.simd.i32x4.wrapping_add(v, std.simd.i32x4.splat(0x4b400000)))), std.simd.f32x4.splat(12582912.0f32))
+}
+
+/// To the nearest whole number. Its lowest 16 bits are right, those above them aren't.
+@inline(always)
+priv fn rounded(v: simd<f32, 4>) -> simd<u32, 4> { bits_of(std.simd.f32x4.add(v, std.simd.f32x4.splat(12582912.0f32))) }
+@inline(always)
+priv fn scaled(v: simd<f32, 4>, by: f32) -> simd<f32, 4> { std.simd.f32x4.mul(v, std.simd.f32x4.splat(by)) }
+/// a with the sign of b turned into it
+@inline(always)
+priv fn signed_as(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { floats_of(bits_of(a) ^ (bits_of(b) & std.simd.u32x4.splat(0x80000000))) }
+
+/// Four vectors from the octahedron, times `most` and rounded.
+@inline(always)
+priv fn unfold(xi: simd<i32, 4>, yi: simd<i32, 4>, onei: simd<i32, 4>, most: f32) -> (simd<u32, 4>, simd<u32, 4>, simd<u32, 4>) {
+    let one = whole(onei)
+    let x = std.simd.f32x4.div(whole(xi), one)
+    let y = std.simd.f32x4.div(whole(yi), one)
+    let z = std.simd.f32x4.sub(std.simd.f32x4.sub(std.simd.f32x4.splat(1.0f32), std.simd.f32x4.abs(x)), std.simd.f32x4.abs(y))
+    // how far it is below the middle, as a number that isn't positive
+    let t = std.simd.f32x4.min(z, std.simd.f32x4.splat(0.0f32))
+    x = std.simd.f32x4.add(x, signed_as(t, x))
+    y = std.simd.f32x4.add(y, signed_as(t, y))
+    let long = std.simd.f32x4.sqrt(std.simd.f32x4.add(std.simd.f32x4.add(std.simd.f32x4.mul(x, x), std.simd.f32x4.mul(y, y)), std.simd.f32x4.mul(z, z)))
+    let by = std.simd.f32x4.div(std.simd.f32x4.splat(most), long)
+    (rounded(std.simd.f32x4.mul(x, by)), rounded(std.simd.f32x4.mul(y, by)), rounded(std.simd.f32x4.mul(z, by)))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn octahedral8(mut d: [u8], i: u64) {
+    let w = std.simd.u32x4.load(d, i)
+    let (x, y, z) = unfold(signed(w << 24) >> 24, signed(w << 16) >> 24, signed(w << 8) >> 24, 127.0f32)
+    let b = std.simd.u32x4.splat(255)
+    std.simd.u32x4.store((x & b) | ((y & b) << 8) | ((z & b) << 16) | (w & std.simd.u32x4.splat(0xff000000)), mut d, i)
+}
+
+/// The first and second half of four elements of four 16-bit numbers, from and to two vectors with two elements each.
+@inline(always)
+priv fn firsts(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> { std.simd.u32x4.from_array([std.simd.u32x4.lane(a, 0), std.simd.u32x4.lane(a, 2), std.simd.u32x4.lane(b, 0), std.simd.u32x4.lane(b, 2)]) }
+@inline(always)
+priv fn seconds(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> { std.simd.u32x4.from_array([std.simd.u32x4.lane(a, 1), std.simd.u32x4.lane(a, 3), std.simd.u32x4.lane(b, 1), std.simd.u32x4.lane(b, 3)]) }
+@inline(always)
+priv fn put_pairs(p: simd<u32, 4>, q: simd<u32, 4>, mut d: [u8], i: u64) {
+    std.simd.u32x4.store(std.simd.u32x4.from_array([std.simd.u32x4.lane(p, 0), std.simd.u32x4.lane(q, 0), std.simd.u32x4.lane(p, 1), std.simd.u32x4.lane(q, 1)]), mut d, i)
+    std.simd.u32x4.store(std.simd.u32x4.from_array([std.simd.u32x4.lane(p, 2), std.simd.u32x4.lane(q, 2), std.simd.u32x4.lane(p, 3), std.simd.u32x4.lane(q, 3)]), mut d, i + 16)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn octahedral16(mut d: [u8], i: u64) {
+    let a = std.simd.u32x4.load(d, i)
+    let b = std.simd.u32x4.load(d, i + 16)
+    let xy = firsts(a, b)
+    let zw = seconds(a, b)
+    let (x, y, z) = unfold(signed(xy << 16) >> 16, signed(xy) >> 16, signed(zw << 16) >> 16, 32767.0f32)
+    let m = std.simd.u32x4.splat(0xffff)
+    put_pairs((x & m) | (y << 16), (z & m) | (zw & std.simd.u32x4.splat(0xffff0000)), mut d, i)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn quaternion(mut d: [u8], i: u64) {
+    let a = std.simd.u32x4.load(d, i)
+    let b = std.simd.u32x4.load(d, i + 16)
+    let xy = firsts(a, b)
+    let zw = seconds(a, b)
+    let one = whole((signed(zw) >> 16) | std.simd.i32x4.splat(3))
+    let by = std.simd.f32x4.div(std.simd.f32x4.splat(0.70710678118654752f32), one)
+    let x = std.simd.f32x4.mul(whole(signed(xy << 16) >> 16), by)
+    let y = std.simd.f32x4.mul(whole(signed(xy) >> 16), by)
+    let z = std.simd.f32x4.mul(whole(signed(zw << 16) >> 16), by)
+    let rest = std.simd.f32x4.sub(std.simd.f32x4.sub(std.simd.f32x4.sub(std.simd.f32x4.splat(1.0f32), std.simd.f32x4.mul(x, x)), std.simd.f32x4.mul(y, y)), std.simd.f32x4.mul(z, z))
+    let w = std.simd.f32x4.sqrt(std.simd.f32x4.max(rest, std.simd.f32x4.splat(0.0f32)))
+    let m = std.simd.u32x4.splat(0xffff)
+    // w x y z, and then turned until w is where the number says
+    let p = std.simd.u32x4.to_array((rounded(scaled(w, 32767.0f32)) & m) | (rounded(scaled(x, 32767.0f32)) << 16))
+    let q = std.simd.u32x4.to_array((rounded(scaled(y, 32767.0f32)) & m) | (rounded(scaled(z, 32767.0f32)) << 16))
+    let where = std.simd.u32x4.to_array(zw >> 16)
+    for k in 0..4 {
+        let v = p[k].to_u64() | (q[k].to_u64() << 32)
+        std.bytes.store_u64_le_slice(mut d, i + k * 8, v.rotate_left((where[k] & 3).to_u64() * 16))
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn exponential(mut d: [u8], i: u64) {
+    let v = std.simd.u32x4.load(d, i)
+    let power = floats_of(((v >> 24 << 23) + std.simd.u32x4.splat(0x3f800000)) & std.simd.u32x4.splat(0x7f800000))
+    let m = std.simd.f32x4.add(scaled(whole(signed(v << 8) >> 16), 256.0f32), whole(signed(v & std.simd.u32x4.splat(255))))
+    std.simd.f32x4.store(std.simd.f32x4.mul(power, m), mut d, i)
+}
+
+/// Four colors from brightness and two differences of colors.
+@inline(always)
+@overflow(wrap)
+priv fn colors(y: simd<u32, 4>, co: simd<i32, 4>, cg: simd<i32, 4>, a: simd<u32, 4>, most: f32) -> (simd<u32, 4>, simd<u32, 4>, simd<u32, 4>, simd<u32, 4>) {
+    // all bits below the highest one of alpha: 1.0
+    let one = a | (a >> 1)
+    one = one | (one >> 2)
+    one = one | (one >> 4)
+    one = one | (one >> 8)
+    let by = std.simd.f32x4.div(std.simd.f32x4.splat(most), whole(signed(one)))
+    let low = a & (one >> 1)
+    let alpha = (low << 1) | (low & std.simd.u32x4.splat(1))
+    // sums of whole numbers, which floats hold exactly
+    let l = whole(signed(y))
+    let o = whole(co)
+    let g = whole(cg)
+    let rest = std.simd.f32x4.sub(l, g)
+    let red = std.simd.f32x4.mul(std.simd.f32x4.add(rest, o), by)
+    let green = std.simd.f32x4.mul(std.simd.f32x4.add(l, g), by)
+    let blue = std.simd.f32x4.mul(std.simd.f32x4.sub(rest, o), by)
+    (rounded(red), rounded(green), rounded(blue), rounded(std.simd.f32x4.mul(whole(signed(alpha)), by)))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn color8(mut d: [u8], i: u64) {
+    let v = std.simd.u32x4.load(d, i)
+    let m = std.simd.u32x4.splat(255)
+    let (r, g, b, a) = colors(v & m, signed(v << 16) >> 24, signed(v << 8) >> 24, v >> 24, 255.0f32)
+    std.simd.u32x4.store((r & m) | ((g & m) << 8) | ((b & m) << 16) | (a << 24), mut d, i)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn color16(mut d: [u8], i: u64) {
+    let p = std.simd.u32x4.load(d, i)
+    let q = std.simd.u32x4.load(d, i + 16)
+    let yo = firsts(p, q)
+    let ga = seconds(p, q)
+    let m = std.simd.u32x4.splat(0xffff)
+    let (r, g, b, a) = colors(yo & m, signed(yo) >> 16, signed(ga << 16) >> 16, ga >> 16, 65535.0f32)
+    put_pairs((r & m) | (g << 16), (b & m) | (a << 16), mut d, i)
+}

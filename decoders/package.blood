@@ -1,0 +1,7 @@
+/// `brb_decoders`: what a processor does with JPEG, PNG and WebP files before the GPU takes over. cabi/ exports it to JavaScript.
+Package {
+    name: "brb_decoders"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

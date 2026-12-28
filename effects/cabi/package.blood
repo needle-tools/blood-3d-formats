@@ -1,0 +1,9 @@
+/// `blood_effects.cabi`: `blood_effects` for C and JavaScript. `effects.wasm` is made from it.
+Package {
+    name: "blood_effects.cabi"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "blood_effects", source: .Path { path: ".." } }]
+    ffi: Ffi { symbols: ["effects_*"] }
+}

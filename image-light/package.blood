@@ -1,0 +1,7 @@
+/// `blood_image_light`: turns the light that comes with a glTF file (EXT_lights_image_based) into the lighting texture of the renderers.
+Package {
+    name: "blood_image_light"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

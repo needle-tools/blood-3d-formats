@@ -1,0 +1,61 @@
+namespace blood_splats.pack_tests
+
+
+test "numbers keep their size" {
+    for x in [1.0f32, 0.001, 0.37, 123.4, 0.0000001, 60000.0] {
+        assert (blood_splats.from_small(blood_splats.small(x)) / x - 1.0).abs() < 0.0005
+    }
+    for x in [1.0f32, -0.25, 3.7, -1.9] { assert (blood_splats.from_half(blood_splats.half(x)) / x - 1.0).abs() < 0.0005 }
+    assert blood_splats.from_small(blood_splats.small(0.0)) < 0.000000000001
+}
+
+test "a splat comes back" {
+    let d: Vec<u32> = []
+    // position, rotation, scale, opacity, colour, three coefficients
+    for x in [1.0f32, 2.0, 3.0, 0.2, -0.4, 0.1, -0.888819, 0.5, 0.01, 2.0, 0.75, 1.0, -1.0, 0.0, 0.5, 0.25, -0.5, 1.0, 0.0, -1.0, 0.125, 0.3, 0.6] { d.push(x.to_bits()) }
+    let at = [0u32; 80]
+    for k in 0..20u64 { at[k * 4] = 0xffffffff }
+    let from = [0u32, 12, 28, 40, 44, 56, 68, 80]
+    for k in 0..8u64 { at[k * 4] = 0; at[k * 4 + 1] = from[k]; at[k * 4 + 2] = 92; at[k * 4 + 3] = 5126 }
+    let out = [0u32; 8]
+    let more = [0u32; 3]
+    let box = [1.0e30f32, 1.0e30, 1.0e30, -1.0e30, -1.0e30, -1.0e30]
+    assert blood_splats.pack(d, at, 1, 1, mut out, mut more, mut box)
+    assert f32.from_bits(out[1]) == 2.0
+    let q = blood_splats.rotation(out[3], out[4])
+    // the same rotation with the other sign
+    let was = [-0.2f32, 0.4, -0.1, 0.888819]
+    for e in 0..4u64 { assert (q[e] - was[e]).abs() < 0.0001 }
+    assert ((out[4] >> 16).to_f32() / 65535.0 - 0.75).abs() < 0.0001
+    assert (blood_splats.from_half(out[7] & 0xffff) - 0.21790521).abs() < 0.0005
+    assert more[0] & 255 == 64
+    assert box[3] > 1.0 && box[0] < 1.0 && box[4] - 2.0 <= 6.001
+    assert !blood_splats.pack(d, at, 2, 1, mut out, mut more, mut box)
+}
+
+test "a splat in the middle of a picture" {
+    // one unit away, 45 degrees to each side, and a splat of 0.1 in all directions
+    let clip = [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0]
+    clip[14] = -0.01
+    let d: Vec<u32> = []
+    for x in [0.0f32, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.1, 0.1, 0.1, 0.5, 1.0, 1.0, 1.0] { d.push(x.to_bits()) }
+    let at = [0u32; 80]
+    for k in 0..20u64 { at[k * 4] = 0xffffffff }
+    let from = [0u32, 12, 28, 40, 44]
+    for k in 0..5u64 { at[k * 4] = 0; at[k * 4 + 1] = from[k]; at[k * 4 + 2] = 56; at[k * 4 + 3] = 5126 }
+    let base = [0u32; 8]
+    let more: [u32; 0] = []
+    let box = [1.0e30f32, 1.0e30, 1.0e30, -1.0e30, -1.0e30, -1.0e30]
+    assert blood_splats.pack(d, at, 1, 0, mut base, mut more, mut box)
+    let p = [0u32; 160]
+    p[2] = 56
+    p[52] = 72
+    for k in 0..4u64 { p[56 + k * 5] = 1.0f32.to_bits() }
+    let c = blood_splats.Cloud { first: 0, more: 0, count: 1, degree: 0, low: [box[0], box[1], box[2]], high: [box[3], box[4], box[5]] }
+    let t = blood_splats.Table.new(clip, [0.0f32; 3])
+    t.add(p, p, [c], 0, 0)
+    t.done()
+    assert t.places == 1 && t.blocks == 1 && t.words.len() == 33
+    let (order, temp) = ([0u32; 1024], [0u32; 1024])
+    assert blood_splats.sort(t.eye, base, t.words, t.places, mut order, mut temp) == 1 && order[0] == 0
+}

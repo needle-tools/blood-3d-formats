@@ -1,0 +1,123 @@
+namespace materialx
+
+fn nothing(_n: str) -> Option<Vec<u8>> { .None }
+fn first_of(text: str) -> Material fails { Bad } { Document.read(std.bytes.of_str(text)) { n => nothing(n) }?.material("", [])? }
+/// What is wrong with a file
+fn wrong(text: str) -> str { try { let _m = first_of(text)?; "" } catch { Bad.Text { what, .. } => what, Bad.Material(n) => "no $n" } }
+fn doc(inside: str) -> str { "<?xml version=\"1.0\"?><materialx version=\"1.39\" colorspace=\"lin_rec709\">$inside</materialx>" }
+fn word(m: Material, w: u32) -> f32 { for x in m.words { if x.0 == w { return f32.from_bits(x.1) } }; -99.0 }
+fn metal(rough: str) -> str { doc("<nodegraph name=\"g\"><noise3d name=\"a\" type=\"float\"><input name=\"amplitude\" type=\"float\" value=\"$rough\"/></noise3d><output name=\"o\" type=\"float\" nodename=\"a\"/></nodegraph><open_pbr_surface name=\"s\" type=\"surfaceshader\"><input name=\"base_metalness\" type=\"float\" value=\"1\"/><input name=\"specular_roughness\" type=\"float\" nodegraph=\"g\" output=\"o\"/></open_pbr_surface><surfacematerial name=\"m\" type=\"material\"><input name=\"surfaceshader\" type=\"surfaceshader\" nodename=\"s\"/></surfacematerial>") }
+
+test "a material without anything that changes needs no shader" {
+    let m = first_of(doc("<gltf_pbr name=\"s\" type=\"surfaceshader\"><input name=\"base_color\" type=\"color3\" value=\"0.1, 0.2, 0.3\"/><input name=\"metallic\" type=\"float\" value=\"0.4\"/><input name=\"roughness\" type=\"float\" value=\"0.6\"/></gltf_pbr><surfacematerial name=\"m\" type=\"material\"><input name=\"surfaceshader\" type=\"surfaceshader\" nodename=\"s\"/></surfacematerial>"))?
+    assert m.graph is .None
+    assert m.name == "m"
+    assert (word(m, 0u32) - 0.1).abs() < 1.0e-6 && (word(m, 2u32) - 0.3).abs() < 1.0e-6
+    assert (word(m, 8u32) - 0.4).abs() < 1.0e-6 && (word(m, 9u32) - 0.6).abs() < 1.0e-6
+    assert m.notes.len() == 0
+}
+
+test "materials that only differ in their numbers have the same shader" {
+    let (a, b) = (first_of(metal("0.3"))?, first_of(metal("0.7"))?)
+    let (Option.Some(x), Option.Some(y)) = (a.graph, b.graph) else { assert false; return }
+    assert x.pixel == y.pixel && x.ray == y.ray && x.sets == y.sets
+    assert x.data != y.data
+}
+
+test "what isn't supported is said" {
+    let m = first_of(doc("<nodegraph name=\"g\"><strange name=\"a\" type=\"float\"/><output name=\"o\" type=\"float\" nodename=\"a\"/></nodegraph><open_pbr_surface name=\"s\" type=\"surfaceshader\"><input name=\"specular_roughness\" type=\"float\" nodegraph=\"g\" output=\"o\"/></open_pbr_surface>"))?
+    let said = false
+    for n in m.notes { if n.contains("strange") { said = true } }
+    assert said
+}
+
+test "damaged files are refused, and none of them takes long" {
+    for text in ["", " ", "<", "<materialx", "<materialx>", "<a/>", "<materialx/>", "</materialx>", "<materialx version=\"1.39\"><open_pbr_surface", "<materialx version=\"1.39\"><a b=\"</materialx>", "<!--", "<?xml", "<!DOCTYPE x [", "\0\0\0\0", "{\"asset\":{}}"] { assert wrong(text) != "" }
+    // entities that would grow without end
+    let bomb = "<!DOCTYPE l [<!ENTITY a \"aaaaaaaaaa\">"
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"]
+    for k in 1..9u64 { bomb.push("<!ENTITY ${names[k]} \""); for _j in 0..10 { bomb.push("&${names[k - 1]};") }; bomb.push("\">") }
+    let _b = wrong("$bomb]><materialx version=\"1.39\"><open_pbr_surface name=\"&i;\" type=\"surfaceshader\"/></materialx>")
+    // too deep
+    let (open, shut) = ("", "")
+    for _i in 0..5000 { open.push("<nodegraph name=\"g\">"); shut.push("</nodegraph>") }
+    assert wrong(doc("$open$shut")) != ""
+    // nodes that need themselves, directly and around a corner
+    let surface = "<open_pbr_surface name=\"s\" type=\"surfaceshader\"><input name=\"specular_roughness\" type=\"float\" nodename=\"a\"/></open_pbr_surface>"
+    let _c = wrong(doc("<add name=\"a\" type=\"float\"><input name=\"in1\" type=\"float\" nodename=\"a\"/></add>$surface"))
+    let _d = wrong(doc("<add name=\"a\" type=\"float\"><input name=\"in1\" type=\"float\" nodename=\"b\"/></add><add name=\"b\" type=\"float\"><input name=\"in1\" type=\"float\" nodename=\"a\"/></add>$surface"))
+    let _e = wrong(doc("<nodegraph name=\"g\"><output name=\"o\" type=\"float\" nodegraph=\"g\" output=\"o\"/></nodegraph><open_pbr_surface name=\"s\" type=\"surfaceshader\"><input name=\"specular_roughness\" type=\"float\" nodegraph=\"g\" output=\"o\"/></open_pbr_surface>"))
+    // each node uses the one before twice: 2 to the power of 60 ways
+    let all = "<position name=\"n0\" type=\"vector3\"/>"
+    for i in 1..60 { all.push("<add name=\"n$i\" type=\"vector3\"><input name=\"in1\" type=\"vector3\" nodename=\"n${i - 1}\"/><input name=\"in2\" type=\"vector3\" nodename=\"n${i - 1}\"/></add>") }
+    let _f = first_of(doc("$all<open_pbr_surface name=\"s\" type=\"surfaceshader\"><input name=\"base_color\" type=\"color3\" nodename=\"n59\"/></open_pbr_surface>"))?
+    // a chain of nodedefs where each one contains the next twice
+    let defs = ""
+    for i in 0..40 { defs.push("<nodedef name=\"ND_x$i\" node=\"x$i\"><output name=\"out\" type=\"float\"/></nodedef><nodegraph name=\"NG_x$i\" nodedef=\"ND_x$i\"><x${i + 1} name=\"a\" type=\"float\"/><x${i + 1} name=\"b\" type=\"float\"/><add name=\"c\" type=\"float\"><input name=\"in1\" type=\"float\" nodename=\"a\"/><input name=\"in2\" type=\"float\" nodename=\"b\"/></add><output name=\"out\" type=\"float\" nodename=\"c\"/></nodegraph>") }
+    let _g = wrong(doc("$defs<x0 name=\"a\" type=\"float\"/>$surface"))
+}
+
+@overflow(wrap)
+fn after(x: u64) -> u64 { let r = x ^ (x << 13); r = r ^ (r >> 7); r ^ (r << 17) }
+
+test "a file that lost, gained or changed bytes never stops the program" {
+    let file = metal("0.4")
+    let whole = std.bytes.of_str(file)
+    let r: u64 = 88172645463325252
+    let read: u64 = 0
+    for k in 0..1500u64 {
+        let b: Vec<u8> = []
+        b.append_copy(whole)
+        for _j in 0..1 + k % 4 {
+            r = after(r)
+            let at = r % b.len()
+            let c = (r >> 32) % 6
+            if c == 0 { b.truncate(at + 1) } else if c == 1 { b[at] = ((r >> 40) & 255).to_u8() } else if c == 2 { b[at] = '<' } else if c == 3 { b[at] = '"' } else if c == 4 { b[at] = b[(r >> 20) % b.len()] } else { b[at] = '0' + ((r >> 40) % 10).to_u8() }
+        }
+        try { let _m = Document.read(b) { n => nothing(n) }?.material("", [])?; read += 1 } catch { Bad.Text { .. } => {}, Bad.Material(_n) => {} }
+    }
+    assert read > 100
+}
+
+test "a surface with a normal of 0, 0, 1 keeps the one of the model" {
+    let s = "<input name=\"normal\" type=\"vector3\" value=\"0, 0, 1\"/><input name=\"clearcoat_normal\" type=\"vector3\" value=\"0, 0, 1\"/><input name=\"clearcoat\" type=\"float\" value=\"1\"/>"
+    assert first_of(doc("<gltf_pbr name=\"s\" type=\"surfaceshader\">$s</gltf_pbr>"))?.graph is .None
+}
+
+fn lifted(displacement: str) -> str { doc("<noise2d name=\"h\" type=\"float\"/><noise2d name=\"v\" type=\"vector3\"/>$displacement<open_pbr_surface name=\"s\" type=\"surfaceshader\"/><surfacematerial name=\"m\" type=\"material\"><input name=\"surfaceshader\" type=\"surfaceshader\" nodename=\"s\"/><input name=\"displacementshader\" type=\"displacementshader\" nodename=\"d\"/></surfacematerial>") }
+fn shift(name: str, inside: str, scale: str) -> str { "<displacement name=\"$name\" type=\"displacementshader\"><input name=\"displacement\" $inside/><input name=\"scale\" type=\"float\" value=\"$scale\"/></displacement>" }
+test "displacement is a direction, from a height, from three numbers or from a mix of both" {
+    let (height, three) = ("type=\"float\" value=\"0.5\"", "type=\"vector3\" value=\"1, 2, 3\"")
+    let mix = "<mix name=\"d\" type=\"displacementshader\"><input name=\"bg\" type=\"displacementshader\" nodename=\"a\"/><input name=\"fg\" type=\"displacementshader\" nodename=\"b\"/><input name=\"mix\" type=\"float\" value=\"0.25\"/></mix>"
+    for (text, want) in [(shift("d", height, "0.5"), [0.0f32, 0.0, 0.25]), (shift("d", three, "2"), [2.0f32, 4.0, 6.0]), ("${shift("a", height, "1")}${shift("b", three, "1")}$mix", [0.25f32, 0.5, 1.125])] {
+        let m = first_of(lifted(text))?
+        assert m.notes.len() == 0
+        let Option.Some(l) = m.lift else { assert false; return }
+        assert l.flat && l.data.len() == 3
+        for k in 0..3u64 { assert (l.data[k] - want[k]).abs() < 1.0e-6 }
+    }
+    for x in ["type=\"float\" nodename=\"h\"", "type=\"vector3\" nodename=\"v\""] {
+        let m = first_of(lifted(shift("d", x, "0.5")))?
+        assert m.graph is .None
+        let Option.Some(l) = m.lift else { assert false; return }
+        assert !l.flat && l.ray.contains("w0=")
+    }
+    // nothing moves
+    assert first_of(lifted(shift("d", height, "0")))?.lift is .None
+    assert first_of(metal("0.3"))?.lift is .None
+    // and in a circle
+    let _a = wrong(lifted("<dot name=\"d\" type=\"displacementshader\"><input name=\"in\" type=\"displacementshader\" nodename=\"d\"/></dot>"))
+}
+
+test "light scatters below a colour that changes, and in glass with something in it" {
+    let marble = first_of(doc("<nodegraph name=\"g\"><noise3d name=\"a\" type=\"color3\"/><output name=\"o\" type=\"color3\" nodename=\"a\"/></nodegraph><standard_surface name=\"s\" type=\"surfaceshader\"><input name=\"subsurface\" type=\"float\" value=\"0.4\"/><input name=\"subsurface_color\" type=\"color3\" nodegraph=\"g\" output=\"o\"/></standard_surface><surfacematerial name=\"m\" type=\"material\"><input name=\"surfaceshader\" type=\"surfaceshader\" nodename=\"s\"/></surfacematerial>"))?
+    assert marble.graph is .Some(_)
+    assert marble.notes.len() == 0
+    // the share of the light that goes in, and what is grey in there
+    assert (word(marble, 213u32) - 0.4).abs() < 1.0e-6 && (word(marble, 218u32) - 0.8).abs() < 1.0e-6
+    let honey = first_of(doc("<open_pbr_surface name=\"s\" type=\"surfaceshader\"><input name=\"transmission_weight\" type=\"float\" value=\"1\"/><input name=\"transmission_color\" type=\"color3\" value=\"0.83, 0.4, 0.04\"/><input name=\"transmission_depth\" type=\"float\" value=\"2\"/><input name=\"transmission_scatter\" type=\"color3\" value=\"0.9, 0.9, 0.9\"/></open_pbr_surface><surfacematerial name=\"m\" type=\"material\"><input name=\"surfaceshader\" type=\"surfaceshader\" nodename=\"s\"/></surfacematerial>"))?
+    assert honey.notes.len() == 0
+    // some of it goes straight through, some doesn't, and red is scattered more often than blue before it's gone
+    assert word(honey, 17u32) > 0.3 && word(honey, 17u32) < 0.9
+    assert word(honey, 218u32) > word(honey, 219u32) && word(honey, 219u32) > word(honey, 220u32)
+}

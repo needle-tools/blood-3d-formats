@@ -1,0 +1,56 @@
+namespace blood_draco.draco_tests
+
+// Two triangles between the corners 0 0 0, 1 0 0, 0 2 0 and 1 2 0, from Draco's encoder in its two ways. Positions have 8 bits. test-unpack.mjs compares whole models with
+// Google's decoder.
+
+priv const WALKED: [u8; 79] = [68, 82, 65, 67, 79, 2, 2, 1, 1, 0, 0, 0, 4, 2, 0, 2, 0, 0, 1, 31, 255, 1, 17, 1, 255, 0, 0, 1, 0, 9, 3, 0, 0, 2, 1, 1, 1, 0, 9, 3, 1, 48, 23, 1, 16, 3, 0, 36, 130, 250, 23, 0, 16, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 8]
+priv const LISTED: [u8; 75] = [68, 82, 65, 67, 79, 2, 2, 1, 0, 0, 0, 2, 4, 1, 0, 1, 2, 2, 1, 3, 1, 1, 0, 9, 3, 0, 0, 2, 0, 1, 1, 1, 1, 128, 2, 173, 42, 85, 5, 255, 255, 255, 243, 1, 16, 4, 96, 103, 6, 146, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 8]
+
+/// Six indices of two bytes, then four positions
+priv const WISHES: [u32; 12] = [0xffffffff, 5123, 1, 6, 2, 0, 0, 5126, 3, 4, 12, 12]
+
+/// Twice the area that the triangles cover, and the sum of the places of their corners
+priv fn measured(out: [u8]) -> (f32, f32, f32) {
+    let corner = [[0.0f32; 2]; 6]
+    let (x, y) = (0.0f32, 0.0f32)
+    for i in 0..6u64 {
+        let at = 12 + std.bytes.load_u16_le(out, i * 2).to_u64() * 12
+        for k in 0..2u64 { corner[i][k] = f32.from_bits(std.bytes.load_u32_le(out, at + k * 4)) }
+        assert f32.from_bits(std.bytes.load_u32_le(out, at + 8)) == 0.0
+        x += corner[i][0]
+        y += corner[i][1]
+    }
+    let area = 0.0f32
+    for t in 0..2u64 {
+        let (a, b, c) = (corner[t * 3], corner[t * 3 + 1], corner[t * 3 + 2])
+        area += (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    }
+    (area, x, y)
+}
+
+test "both ways to store triangles" {
+    for walked in [true, false] {
+        let out = [0u8; 60]
+        assert blood_draco.unpack(if walked { WALKED[0..] } else { LISTED[0..] }, WISHES, mut out) == blood_draco.OK
+        let (area, x, y) = measured(out)
+        // corners 1 and 2 belong to both
+        assert (area - 4.0).abs() < 0.03 && (x - 3.0).abs() < 0.03 && (y - 6.0).abs() < 0.05
+    }
+}
+
+test "what is in a file" {
+    let .Some(o) = blood_draco.undraco(WALKED, 2) else { assert false; return }
+    assert o.indices.len() == 6 && o.points == 4 && o.fields.len() == 1
+    assert o.fields[0].id == 0 && o.fields[0].size == 3
+    // more triangles than the glTF file says
+    assert blood_draco.undraco(WALKED, 1) is .None
+}
+
+test "damaged files and wishes that don't fit are refused" {
+    let out = [0u8; 60]
+    for n in 0..79u64 { assert blood_draco.unpack(WALKED[0..n], WISHES, mut out) != blood_draco.OK }
+    let other = WISHES
+    other[6] = 5
+    assert blood_draco.unpack(WALKED, other, mut out) == blood_draco.OTHER
+    assert blood_draco.unpack(WALKED, WISHES, mut out[0..59]) == blood_draco.OTHER
+}

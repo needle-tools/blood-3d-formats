@@ -1,0 +1,485 @@
+/// The surfaces of MaterialX as the material that shader.js draws. Where both can do the same, the numbers are converted so that they look the same. What it can't do ends up in the notes.
+namespace materialx
+
+/// What a surface consists of. Each is the number of a node
+priv const BASE: u64 = 0
+priv const ALPHA: u64 = 1
+priv const GLOW: u64 = 2
+priv const METAL: u64 = 3
+priv const ROUGH: u64 = 4
+priv const SHADE: u64 = 5
+priv const IOR: u64 = 6
+priv const CLEAR: u64 = 7
+priv const TINT: u64 = 8
+priv const FAR: u64 = 9
+priv const SHINE: u64 = 10
+priv const HEAD_ON: u64 = 11
+priv const COAT: u64 = 12
+priv const COAT_ROUGH: u64 = 13
+priv const SHEEN: u64 = 14
+priv const SHEEN_ROUGH: u64 = 15
+priv const BRUSH: u64 = 16
+priv const TURNED: u64 = 17
+priv const FILM: u64 = 18
+priv const FILM_IOR: u64 = 19
+priv const FILM_THICK: u64 = 20
+priv const THROUGH: u64 = 21
+priv const THROUGH_COLOR: u64 = 22
+priv const INSIDE: u64 = 23
+priv const AHEAD: u64 = 24
+priv const SPREAD: u64 = 25
+priv const NORMAL: u64 = 26
+priv const COAT_NORMAL: u64 = 27
+priv const PARTS: u64 = 28
+
+/// thin: light goes through without being bent. unlit: only the colour counts. gloss: HEAD_ON is the whole reflection. cut: holes below this
+priv struct Surface { is_: [u32; 28], thin: bool, unlit: bool, gloss: bool, cloudy: bool, cut: f32, solid: bool }
+
+priv fn Surface.plain(mut r: Reader) -> Surface {
+    let (z, o, z3, o3) = (r.g.number(0.0), r.g.number(1.0), r.g.fixed([0.0, 0.0, 0.0]), r.g.fixed([1.0, 1.0, 1.0]))
+    let n = r.g.op("at_normal", [])
+    let s = Surface { is_: [z; 28], thin: false, unlit: false, gloss: false, cloudy: false, cut: 0.0, solid: false }
+    for k in [BASE, TINT, HEAD_ON, THROUGH_COLOR, INSIDE] { s.is_[k] = o3 }
+    for k in [GLOW, SHEEN] { s.is_[k] = z3 }
+    for k in [ALPHA, SHADE, SHINE] { s.is_[k] = o }
+    s.is_[ROUGH] = r.g.number(0.5)
+    s.is_[IOR] = r.g.number(1.5)
+    s.is_[FILM_IOR] = r.g.number(1.3)
+    s.is_[NORMAL] = n
+    s.is_[COAT_NORMAL] = n
+    s
+}
+
+fn Reader.mul(mut r: Reader, a: u32, b: u32) -> u32 { r.g.op("mul", [a, b]) }
+/// 1 - a
+priv fn Reader.rest_of(mut r: Reader, a: u32) -> u32 { let o = r.g.number(1.0); r.g.op("sub", [o, a]) }
+priv fn Reader.fact(mut r: Reader, name: str, i: u32) -> bool { if !r.g.known(i) { r.note("$name can't change over the surface") }; r.g.first(i) != 0.0 }
+/// Notes an input that the material here has no place for
+priv fn Reader.miss(mut r: Reader, s: u32, at: u32, name: str, harmless: f32) { let i = r.input(s, at, name); if i != NONE && !r.g.is_(i, harmless) { r.note("$name isn't supported") } }
+/// Reflection straight ahead for this index of refraction
+priv fn Reader.mirrored(mut r: Reader, ior: u32) -> u32 { let o = r.g.number(1.0); let (a, b) = (r.g.op("sub", [ior, o]), r.g.op("add", [ior, o])); let q = r.g.op("div", [a, b]); r.mul(q, q) }
+/// Two roughnesses, along and across, become the roughness across and how much is added along: along = mix(across, 1, strength²)
+priv fn Reader.brushed(mut r: Reader, mut s: Surface, along: u32, across: u32) {
+    let z = r.g.number(0.0)
+    let d = r.g.op("sub", [along, across])
+    let e = r.g.op("max", [d, z])
+    let l = r.rest_of(across)
+    let q = r.g.op("div", [e, l])
+    s.is_[BRUSH] = r.g.op("sqrt", [q])
+    s.is_[ROUGH] = r.g.op("sqrt", [across])
+}
+/// Whether it's the usual direction as older documents write it, (0, 0, 1), or none
+fn Reader.up(r: Reader, i: u32) -> bool { let v = r.g.nodes[i.to_u64()].value; v.len() == 3 && v[0] == 0.0 && v[1] == 0.0 && (v[2] == 1.0 || v[2] == 0.0) }
+priv fn Reader.volume(mut r: Reader, mut s: Surface, color: u32, depth: u32) {
+    // with a depth, light loses its colour on the way. Without, at the surface
+    if r.g.known(depth) && r.g.first(depth) > 0.0 { s.is_[TINT] = color; s.is_[FAR] = depth; return }
+    if !r.g.known(depth) { r.note("transmission_depth can't change over the surface") }
+    let k = s.is_[CLEAR]
+    s.is_[BASE] = r.g.op("mix", [s.is_[BASE], color, k])
+}
+/// What is scattered inside when its colour changes over the surface
+priv const INNER: f32 = 0.8
+/// Light that scatters inside
+priv fn Reader.beneath(mut r: Reader, mut s: Surface, color: u32, radius: u32, k: u32, ahead: u32) {
+    if r.g.is_(k, 0.0) { return }
+    if s.thin {
+        // half of it comes back, half goes through
+        let h = r.g.number(0.5)
+        s.is_[THROUGH] = r.mul(k, h)
+        s.is_[THROUGH_COLOR] = color
+        s.is_[BASE] = r.g.op("mix", [s.is_[BASE], color, k])
+        return
+    }
+    if !r.g.known(radius) || !r.g.known(s.is_[CLEAR]) || r.g.first(s.is_[CLEAR]) > 0.0 { s.is_[BASE] = r.g.op("mix", [s.is_[BASE], color, k]); r.note("light doesn't scatter inside: how far it gets changes over the surface, or the material is also clear"); return }
+    let c = r.g.to(color, 3u32)
+    // Light on its way inside meets one colour. If it changes over the surface, that is a bright grey, and the light gets the colour where it comes out
+    if !r.g.known(color) {
+        let (grey, part) = (r.g.given([INNER, INNER, INNER]), r.g.number(1.0 / INNER))
+        s.is_[THROUGH_COLOR] = r.mul(c, part)
+        c = grey
+    }
+    let w = r.g.to(radius, 3u32)
+    let far: f32 = 0.0
+    let list: Vec<f32> = r.g.nodes[w.to_u64()].value.clone()
+    for x in list { if x > far { far = x } }
+    if far <= 0.0 { s.is_[BASE] = r.g.op("mix", [s.is_[BASE], c, k]); return }
+    s.cloudy = true
+    s.is_[THROUGH] = k
+    s.is_[INSIDE] = c
+    s.is_[AHEAD] = ahead
+    s.is_[FAR] = r.g.given([far])
+    // how much of each colour is left after that distance
+    let t: Vec<f32> = []
+    for x in list { t.push((-far / std.f32.max(x, far * 0.01)).exp()) }
+    s.is_[TINT] = r.g.given(move t)
+}
+
+/// How bright something is that scatters light inside, if this share of the light goes on each time it meets something. The opposite of what the shaders do with INSIDE
+priv fn brightness(goes_on: f32) -> f32 {
+    let (low, high) = (0.0f32, 1.0f32)
+    for _i in 0..24 {
+        let c = (low + high) * 0.5
+        let s = 4.09712 + 4.20863 * c - (9.59217 + 41.6808 * c + 17.7126 * c * c).sqrt()
+        if 1.0 - s * s < goes_on { low = c } else { high = c }
+    }
+    (low + high) * 0.5
+}
+/// Glass with something in it, such as honey. A part of the light meets something on its way and is then scattered inside, the rest goes straight through.
+/// How thick the shape is isn't known here, so that part is the one for a way of 1
+priv fn Reader.murky(mut r: Reader, mut s: Surface, color: u32, depth: u32, scatter: u32, ahead: u32) {
+    if r.g.is_(scatter, 0.0) || s.thin || r.g.known(depth) && r.g.first(depth) <= 0.0 { return }
+    if !(r.g.known(color) && r.g.known(depth) && r.g.known(scatter) && r.g.known(s.is_[CLEAR])) { r.note("light doesn't scatter in the glass: its values change over the surface"); return }
+    let (c, w, far) = (r.g.to(color, 3u32), r.g.to(scatter, 3u32), r.g.first(depth))
+    let (tint, part): (Vec<f32>, Vec<f32>) = (r.g.nodes[c.to_u64()].value.clone(), r.g.nodes[w.to_u64()].value.clone())
+    // over that depth: how much is swallowed, never less than nothing, and how much is scattered
+    let less = 0.0f32
+    for k in 0..3u64 { less = std.f32.min(less, (0.0 - std.f32.max(tint[k], 0.0001).ln()) - part[k]) }
+    let (left, bright, met): (Vec<f32>, Vec<f32>, f32) = ([], [], 0.0)
+    for k in 0..3u64 {
+        let all = std.f32.max((0.0 - std.f32.max(tint[k], 0.0001).ln()) - less, 0.0001)
+        left.push((0.0 - all).exp())
+        bright.push(brightness(std.f32.min(part[k] / all, 0.9999)))
+        met = met + (1.0 - (0.0 - all / far).exp()) / 3.0
+    }
+    let clear = r.g.first(s.is_[CLEAR])
+    let rest = clear * (1.0 - met)
+    s.is_[TINT] = r.g.given(move left)
+    s.is_[INSIDE] = r.g.given(move bright)
+    s.is_[CLEAR] = r.g.given([rest])
+    s.is_[THROUGH] = r.g.given([clear * met / std.f32.max(1.0 - rest, 0.0001)])
+    s.is_[AHEAD] = ahead
+    s.cloudy = true
+}
+
+/// The surface that a node stands for, or nothing
+fn Reader.surface(mut r: Reader, s: u32, at: u32, deep: u64) -> Option<Surface> {
+    let n = r.d.all[at.to_u64()].name.clone()
+    if deep > 20 || r.over() { r.note("${n}: goes in a circle or too deep"); return .None }
+    if n == "standard_surface" { return .Some(r.standard(s, at)) }
+    if n == "open_pbr_surface" { return .Some(r.open_pbr(s, at)) }
+    if n == "gltf_pbr" { return .Some(r.gltf(s, at)) }
+    if n == "UsdPreviewSurface" { return .Some(r.usd(s, at)) }
+    if n == "disney_principled" { return .Some(r.disney(s, at)) }
+    if n == "surface_unlit" {
+        let o = Surface.plain(mut r)
+        o.unlit = true
+        let (e, c, t, a) = (r.get(s, at, "emission", "1"), r.get(s, at, "emission_color", "1,1,1"), r.get(s, at, "transmission", "0"), r.get(s, at, "opacity", "1"))
+        o.is_[BASE] = r.mul(c, e)
+        let k = r.rest_of(t)
+        o.is_[ALPHA] = r.mul(a, k)
+        r.miss(s, at, "transmission_color", 1.0)
+        return .Some(o)
+    }
+    if n == "mix" {
+        let (a, b) = (r.surface_in(s, at, "bg", deep + 1), r.surface_in(s, at, "fg", deep + 1))
+        if a is .Some(x) { if b is .Some(y) {
+            let m = r.get(s, at, "mix", "0")
+            let o = x
+            for k in 0..PARTS { if x.is_[k] != y.is_[k] { o.is_[k] = r.g.op("mix", [x.is_[k], y.is_[k], m]) } }
+            o.unlit = x.unlit && y.unlit
+            o.gloss = x.gloss && y.gloss
+            o.thin = x.thin || y.thin
+            o.solid = x.solid && y.solid
+            o.cloudy = x.cloudy || y.cloudy
+            if x.unlit != y.unlit || x.gloss != y.gloss || x.cloudy != y.cloudy { r.note("${r.d.all[at.to_u64()].get("name")}: surfaces of these kinds can't be mixed exactly") }
+            return .Some(o)
+        } }
+        return if a.is_some() { a } else { b }
+    }
+    if n == "dot" { return r.surface_in(s, at, "in", deep + 1) }
+    if n == "convert" { let o = Surface.plain(mut r); o.unlit = true; let v = r.get(s, at, "in", "0"); o.is_[BASE] = r.g.to(v, 3u32); return .Some(o) }
+    if n == "surface" { return .Some(r.made_of(s, at)) }
+    let (def, graph) = r.definition(at)
+    if def == NONE { r.note("$n isn't a surface that is supported"); return .None }
+    let inner = r.enter(graph, at, s, def)
+    for k in r.d.all[graph.to_u64()].kids.clone() { if r.d.all[k.to_u64()].name == "output" { return match r.source(inner, k) { .Node(s2, a2, _o) => r.surface(s2, a2, deep + 1), _ => .None } } }
+    .None
+}
+fn Reader.surface_in(mut r: Reader, s: u32, at: u32, name: str, deep: u64) -> Option<Surface> {
+    let p = r.d.port(at, "input", name)
+    if p == NONE { return .None }
+    match r.source(s, p) { .Node(s2, a2, _o) => r.surface(s2, a2, deep), _ => .None }
+}
+
+priv fn Reader.standard(mut r: Reader, s: u32, at: u32) -> Surface {
+    let o = Surface.plain(mut r)
+    o.solid = true
+    let (w, c) = (r.get(s, at, "base", "1"), r.get(s, at, "base_color", "0.8,0.8,0.8"))
+    o.is_[BASE] = r.mul(c, w)
+    o.is_[METAL] = r.get(s, at, "metalness", "0")
+    o.is_[SHINE] = r.get(s, at, "specular", "1")
+    o.is_[HEAD_ON] = r.get(s, at, "specular_color", "1,1,1")
+    o.is_[IOR] = r.get(s, at, "specular_IOR", "1.5")
+    let thin = r.get(s, at, "thin_walled", "0")
+    o.thin = r.fact("thin_walled", thin)
+    let (coat, coat_color, coat_rough) = (r.get(s, at, "coat", "0"), r.get(s, at, "coat_color", "1,1,1"), r.get(s, at, "coat_roughness", "0.1"))
+    o.is_[COAT] = coat
+    o.is_[COAT_ROUGH] = coat_rough
+    // reflections below a rough coat get rougher
+    let (more, one) = (r.get(s, at, "coat_affect_roughness", "0"), r.g.number(1.0))
+    let k0 = r.mul(more, coat)
+    let k = r.mul(k0, coat_rough)
+    let rough0 = r.get(s, at, "specular_roughness", "0.2")
+    let rough = r.g.op("mix", [rough0, one, k])
+    let bent = r.get(s, at, "specular_anisotropy", "0")
+    if r.g.is_(bent, 0.0) { o.is_[ROUGH] = rough } else {
+        let (n9, aa) = (r.g.number(0.9), r.mul(rough, rough))
+        let q = r.mul(bent, n9)
+        let l = r.rest_of(q)
+        let aspect = r.g.op("sqrt", [l])
+        let (along, across) = (r.g.op("div", [aa, aspect]), r.mul(aa, aspect))
+        let most = r.g.op("min", [along, one])
+        r.brushed(mut o, most, across)
+        let (turn, all_) = (r.get(s, at, "specular_rotation", "0"), r.g.number(6.283185307179586))
+        o.is_[TURNED] = r.mul(turn, all_)
+    }
+    o.is_[CLEAR] = r.get(s, at, "transmission", "0")
+    if !r.g.is_(o.is_[CLEAR], 0.0) {
+        let (tc, td) = (r.get(s, at, "transmission_color", "1,1,1"), r.get(s, at, "transmission_depth", "0"))
+        r.volume(mut o, tc, td)
+        let (ts, ta) = (r.get(s, at, "transmission_scatter", "0,0,0"), r.get(s, at, "transmission_scatter_anisotropy", "0"))
+        r.murky(mut o, tc, td, ts, ta)
+        r.miss(s, at, "transmission_extra_roughness", 0.0)
+        let abbe = r.get(s, at, "transmission_dispersion", "0")
+        let twenty = r.g.number(20.0)
+        o.is_[SPREAD] = r.g.op("div", [twenty, abbe])
+    }
+    let (sw, sc, sr, ss) = (r.get(s, at, "subsurface", "0"), r.get(s, at, "subsurface_color", "1,1,1"), r.get(s, at, "subsurface_radius", "1,1,1"), r.get(s, at, "subsurface_scale", "1"))
+    let (radius, ahead) = (r.mul(sr, ss), r.get(s, at, "subsurface_anisotropy", "0"))
+    r.beneath(mut o, sc, radius, sw, ahead)
+    let (fw, fc) = (r.get(s, at, "sheen", "0"), r.get(s, at, "sheen_color", "1,1,1"))
+    o.is_[SHEEN] = r.mul(fc, fw)
+    o.is_[SHEEN_ROUGH] = r.get(s, at, "sheen_roughness", "0.3")
+    let thick = r.get(s, at, "thin_film_thickness", "0")
+    if !r.g.is_(thick, 0.0) { o.is_[FILM] = one; o.is_[FILM_THICK] = thick; o.is_[FILM_IOR] = r.get(s, at, "thin_film_IOR", "1.5") }
+    let (ew, ec) = (r.get(s, at, "emission", "0"), r.get(s, at, "emission_color", "1,1,1"))
+    o.is_[GLOW] = r.mul(ec, ew)
+    let deeper = r.get(s, at, "coat_affect_color", "0")
+    if !r.g.is_(deeper, 0.0) { let q = r.mul(deeper, coat); let e = r.g.op("add", [q, one]); o.is_[BASE] = r.g.op("pow", [o.is_[BASE], e]) }
+    r.colored_coat(mut o, coat, coat_color)
+    let a = r.get(s, at, "opacity", "1,1,1")
+    o.is_[ALPHA] = if r.g.kind(a) == 3u32 { let l = r.g.fixed([0.2126, 0.7152, 0.0722]); r.g.op("dot", [a, l]) } else { a }
+    o.is_[NORMAL] = r.get(s, at, "normal", "Nworld")
+    o.is_[COAT_NORMAL] = r.get(s, at, "coat_normal", "Nworld")
+    for x in ["diffuse_roughness", "coat_anisotropy"] { r.miss(s, at, x, 0.0) }
+    if !r.g.is_(coat, 0.0) { r.miss(s, at, "coat_IOR", 1.5) }
+    let t = r.input(s, at, "tangent")
+    if t != NONE && r.g.op_of(t) != "at_tangent" { r.note("tangent isn't supported") }
+    o
+}
+/// A coat colours everything below it
+priv fn Reader.colored_coat(mut r: Reader, mut o: Surface, coat: u32, color: u32) {
+    if r.g.is_(coat, 0.0) || r.g.is_(color, 1.0) { return }
+    let one = r.g.fixed([1.0, 1.0, 1.0])
+    let k = r.g.op("mix", [one, color, coat])
+    o.is_[BASE] = r.mul(o.is_[BASE], k)
+    o.is_[GLOW] = r.mul(o.is_[GLOW], k)
+    if o.cloudy { o.is_[INSIDE] = r.mul(o.is_[INSIDE], k) }
+}
+
+priv fn Reader.open_pbr(mut r: Reader, s: u32, at: u32) -> Surface {
+    let o = Surface.plain(mut r)
+    o.solid = true
+    let one = r.g.number(1.0)
+    let (w, c) = (r.get(s, at, "base_weight", "1"), r.get(s, at, "base_color", "0.8,0.8,0.8"))
+    o.is_[BASE] = r.mul(c, w)
+    o.is_[METAL] = r.get(s, at, "base_metalness", "0")
+    let ior = r.get(s, at, "specular_ior", "1.5")
+    o.is_[IOR] = ior
+    let thin = r.get(s, at, "geometry_thin_walled", "0")
+    o.thin = r.fact("geometry_thin_walled", thin)
+    let (coat, coat_color, coat_rough, coat_ior) = (r.get(s, at, "coat_weight", "0"), r.get(s, at, "coat_color", "1,1,1"), r.get(s, at, "coat_roughness", "0"), r.get(s, at, "coat_ior", "1.6"))
+    let coated = !r.g.is_(coat, 0.0)
+    o.is_[COAT] = coat
+    o.is_[COAT_ROUGH] = coat_rough
+    // the weight changes how much is reflected straight ahead, and not at the edge
+    let (sw, sc) = (r.get(s, at, "specular_weight", "1"), r.get(s, at, "specular_color", "1,1,1"))
+    o.is_[HEAD_ON] = r.mul(sc, sw)
+    let rough = r.get(s, at, "specular_roughness", "0.3")
+    if coated {
+        // below a coat, there is less of a step from one material to the next, and it has to be the larger one of the two directions
+        let (a, b) = (r.g.op("div", [ior, coat_ior]), r.g.op("div", [coat_ior, ior]))
+        let e = r.g.op("max", [a, b])
+        let eta = r.g.op("mix", [ior, e, coat])
+        let (f, f0) = (r.mirrored(eta), r.mirrored(ior))
+        let q = r.g.op("div", [f, f0])
+        o.is_[HEAD_ON] = r.mul(o.is_[HEAD_ON], q)
+        let (four, two, quarter) = (r.g.number(4.0), r.g.number(2.0), r.g.number(0.25))
+        let (x, y) = (r.g.op("pow", [coat_rough, four]), r.g.op("pow", [rough, four]))
+        let x2 = r.mul(x, two)
+        let sum0 = r.g.op("add", [x2, y])
+        let sum = r.g.op("min", [sum0, one])
+        let v = r.g.op("pow", [sum, quarter])
+        rough = r.g.op("mix", [rough, v, coat])
+    }
+    let bent = r.get(s, at, "specular_roughness_anisotropy", "0")
+    if r.g.is_(bent, 0.0) { o.is_[ROUGH] = rough } else {
+        let (l, aa, two) = (r.rest_of(bent), r.mul(rough, rough), r.g.number(2.0))
+        let l2 = r.mul(l, l)
+        let sum = r.g.op("add", [one, l2])
+        let q = r.g.op("div", [two, sum])
+        let k = r.g.op("sqrt", [q])
+        let along0 = r.mul(aa, k)
+        let along = r.g.op("min", [along0, one])
+        let across = r.mul(along, l)
+        r.brushed(mut o, along, across)
+    }
+    o.is_[CLEAR] = r.get(s, at, "transmission_weight", "0")
+    if !r.g.is_(o.is_[CLEAR], 0.0) {
+        let (tc, td) = (r.get(s, at, "transmission_color", "1,1,1"), r.get(s, at, "transmission_depth", "0"))
+        r.volume(mut o, tc, td)
+        let (ts, ta) = (r.get(s, at, "transmission_scatter", "0,0,0"), r.get(s, at, "transmission_scatter_anisotropy", "0"))
+        r.murky(mut o, tc, td, ts, ta)
+        let (k, abbe, twenty) = (r.get(s, at, "transmission_dispersion_scale", "0"), r.get(s, at, "transmission_dispersion_abbe_number", "20"), r.g.number(20.0))
+        let q = r.g.op("div", [twenty, abbe])
+        o.is_[SPREAD] = r.mul(k, q)
+    }
+    let (uw, uc, ur, us, ua) = (r.get(s, at, "subsurface_weight", "0"), r.get(s, at, "subsurface_color", "0.8,0.8,0.8"), r.get(s, at, "subsurface_radius", "1"), r.get(s, at, "subsurface_radius_scale", "1,0.5,0.25"), r.get(s, at, "subsurface_scatter_anisotropy", "0"))
+    let radius = r.mul(us, ur)
+    r.beneath(mut o, uc, radius, uw, ua)
+    let (fw, fc) = (r.get(s, at, "fuzz_weight", "0"), r.get(s, at, "fuzz_color", "1,1,1"))
+    o.is_[SHEEN] = r.mul(fc, fw)
+    o.is_[SHEEN_ROUGH] = r.get(s, at, "fuzz_roughness", "0.5")
+    let film = r.get(s, at, "thin_film_weight", "0")
+    // micrometers there, nanometers here
+    if !r.g.is_(film, 0.0) { let (t, k) = (r.get(s, at, "thin_film_thickness", "0.5"), r.g.number(1000.0)); o.is_[FILM] = film; o.is_[FILM_THICK] = r.mul(t, k); o.is_[FILM_IOR] = r.get(s, at, "thin_film_ior", "1.4") }
+    let (ew, ec) = (r.get(s, at, "emission_luminance", "0"), r.get(s, at, "emission_color", "1,1,1"))
+    o.is_[GLOW] = r.mul(ec, ew)
+    if coated {
+        // light that is reflected back down from inside the coat makes everything below darker
+        let dark = r.get(s, at, "coat_darkening", "1")
+        if !r.g.is_(dark, 0.0) {
+            let f = r.mirrored(coat_ior)
+            let (g, i2) = (r.rest_of(f), r.mul(coat_ior, coat_ior))
+            let q = r.g.op("div", [g, i2])
+            let kc = r.rest_of(q)
+            let em = r.mul(c, sw)
+            let ed = r.g.op("mix", [c, uc, uw])
+            let eb = r.g.op("mix", [ed, em, o.is_[METAL]])
+            let ek = r.mul(eb, kc)
+            let below = r.rest_of(ek)
+            let d = r.g.op("div", [q, below])
+            let k = r.mul(coat, dark)
+            let m = r.g.op("mix", [one, d, k])
+            o.is_[BASE] = r.mul(o.is_[BASE], m)
+            if o.cloudy { o.is_[INSIDE] = r.mul(o.is_[INSIDE], m) }
+        }
+        r.colored_coat(mut o, coat, coat_color)
+        r.miss(s, at, "coat_roughness_anisotropy", 0.0)
+        r.miss(s, at, "coat_ior", 1.6)
+    }
+    o.is_[ALPHA] = r.get(s, at, "geometry_opacity", "1")
+    o.is_[NORMAL] = r.get(s, at, "geometry_normal", "Nworld")
+    o.is_[COAT_NORMAL] = r.get(s, at, "geometry_coat_normal", "Nworld")
+    r.miss(s, at, "base_diffuse_roughness", 0.0)
+    for x in ["geometry_tangent", "geometry_coat_tangent"] { let t = r.input(s, at, x); if t != NONE && r.g.op_of(t) != "at_tangent" { r.note("$x isn't supported") } }
+    o
+}
+
+priv fn Reader.gltf(mut r: Reader, s: u32, at: u32) -> Surface {
+    let o = Surface.plain(mut r)
+    for x in [(BASE, "base_color", "1,1,1"), (METAL, "metallic", "1"), (ROUGH, "roughness", "1"), (SHADE, "occlusion", "1"), (CLEAR, "transmission", "0"), (SHINE, "specular", "1"), (HEAD_ON, "specular_color", "1,1,1"), (IOR, "ior", "1.5"), (FILM, "iridescence", "0"), (FILM_IOR, "iridescence_ior", "1.3"), (FILM_THICK, "iridescence_thickness", "100"), (SHEEN, "sheen_color", "0,0,0"), (SHEEN_ROUGH, "sheen_roughness", "0"), (COAT, "clearcoat", "0"), (COAT_ROUGH, "clearcoat_roughness", "0"), (NORMAL, "normal", "Nworld"), (COAT_NORMAL, "clearcoat_normal", "Nworld"), (TINT, "attenuation_color", "1,1,1"), (FAR, "attenuation_distance", "0"), (SPREAD, "dispersion", "0")] { o.is_[x.0] = r.get(s, at, x.1, x.2) }
+    let (e, k) = (r.get(s, at, "emissive", "0,0,0"), r.get(s, at, "emissive_strength", "1"))
+    o.is_[GLOW] = r.mul(e, k)
+    let mode = r.get(s, at, "alpha_mode", "0")
+    let m = r.g.first(mode)
+    if m == 1.0 || m == 2.0 { o.is_[ALPHA] = r.get(s, at, "alpha", "1") }
+    if m == 1.0 { let c = r.get(s, at, "alpha_cutoff", "0.5"); o.cut = std.f32.max(r.g.first(c), 1.0e-6); if !r.g.known(c) { r.note("alpha_cutoff can't change over the surface"); o.cut = 0.5 } }
+    let bent = r.input(s, at, "anisotropy_strength")
+    if bent != NONE { o.is_[BRUSH] = bent; o.is_[TURNED] = r.get(s, at, "anisotropy_rotation", "0") }
+    let t = r.get(s, at, "thickness", "0")
+    o.thin = r.g.is_(t, 0.0)
+    o.solid = !o.thin
+    o
+}
+
+priv fn Reader.usd(mut r: Reader, s: u32, at: u32) -> Surface {
+    let o = Surface.plain(mut r)
+    let w = r.get(s, at, "useSpecularWorkflow", "0")
+    o.gloss = r.fact("useSpecularWorkflow", w)
+    for x in [(BASE, "diffuseColor", "0.18,0.18,0.18"), (GLOW, "emissiveColor", "0,0,0"), (METAL, "metallic", "0"), (ROUGH, "roughness", "0.5"), (COAT, "clearcoat", "0"), (COAT_ROUGH, "clearcoatRoughness", "0.01"), (IOR, "ior", "1.5"), (SHADE, "occlusion", "1")] { o.is_[x.0] = r.get(s, at, x.1, x.2) }
+    if o.gloss { o.is_[HEAD_ON] = r.get(s, at, "specularColor", "0,0,0"); o.is_[METAL] = r.g.number(0.0) }
+    let (a, m, t) = (r.get(s, at, "opacity", "1"), r.get(s, at, "opacityMode", "0"), r.get(s, at, "opacityThreshold", "0"))
+    if r.g.first(t) > 0.0 { o.cut = r.g.first(t); o.is_[ALPHA] = a }
+    else if r.g.first(m) == 1.0 { o.is_[ALPHA] = a }
+    // the reflections stay, and light goes through what is below them, without a colour
+    else if !r.g.is_(a, 1.0) { let k = r.rest_of(a); o.is_[CLEAR] = k; let white = r.g.fixed([1.0, 1.0, 1.0]); o.is_[BASE] = r.g.op("mix", [o.is_[BASE], white, k]); o.solid = true }
+    // a direction from -1 to 1, relative to the surface
+    let n = r.input(s, at, "normal")
+    if n != NONE && !r.up(n) {
+        let h = r.g.number(0.5)
+        let x = r.mul(n, h)
+        let v = r.g.op("add", [x, h])
+        let (two, p, q, b) = (r.g.fixed([1.0, 1.0]), r.place("Nworld"), r.place("Tworld"), r.place("Bworld"))
+        o.is_[NORMAL] = r.g.op("bump", [v, two, p, q, b])
+    }
+    r.miss(s, at, "displacement", 0.0)
+    o
+}
+
+priv fn Reader.disney(mut r: Reader, s: u32, at: u32) -> Surface {
+    let o = Surface.plain(mut r)
+    o.solid = true
+    let (one, white) = (r.g.number(1.0), r.g.fixed([1.0, 1.0, 1.0]))
+    let c = r.get(s, at, "baseColor", "0.16,0.16,0.16")
+    o.is_[BASE] = c
+    o.is_[METAL] = r.get(s, at, "metallic", "0")
+    let rough = r.get(s, at, "roughness", "0.5")
+    o.is_[ROUGH] = rough
+    let bent = r.get(s, at, "anisotropic", "0")
+    if !r.g.is_(bent, 0.0) {
+        let (k, aa) = (r.g.number(0.9), r.mul(rough, rough))
+        let q = r.mul(bent, k)
+        let l = r.rest_of(q)
+        let aspect = r.g.op("sqrt", [l])
+        let (a0, b) = (r.g.op("div", [aa, aspect]), r.mul(aa, aspect))
+        let a = r.g.op("min", [a0, one])
+        r.brushed(mut o, a, b)
+    }
+    o.is_[IOR] = r.get(s, at, "ior", "1.5")
+    // 0.08 is what `specular` 1 reflects straight ahead
+    let (sw, st, most) = (r.get(s, at, "specular", "0.5"), r.get(s, at, "specularTint", "0"), r.g.number(0.08))
+    let (tint, f0, f) = (r.g.op("mix", [white, c, st]), r.mirrored(o.is_[IOR]), r.mul(sw, most))
+    let q = r.g.op("div", [f, f0])
+    o.is_[HEAD_ON] = r.mul(tint, q)
+    let (w, t) = (r.get(s, at, "sheen", "0"), r.get(s, at, "sheenTint", "0.5"))
+    let sc = r.g.op("mix", [white, c, t])
+    o.is_[SHEEN] = r.mul(sc, w)
+    o.is_[SHEEN_ROUGH] = r.g.number(0.3)
+    let (coat, gloss) = (r.get(s, at, "clearcoat", "0"), r.get(s, at, "clearcoatGloss", "1"))
+    o.is_[COAT] = coat
+    // there, this is the square of the roughness already
+    let cr = r.rest_of(gloss)
+    o.is_[COAT_ROUGH] = r.g.op("sqrt", [cr])
+    o.is_[CLEAR] = r.get(s, at, "specTrans", "0")
+    let (u, d, z) = (r.get(s, at, "subsurface", "0"), r.get(s, at, "subsurfaceDistance", "1,1,1"), r.g.number(0.0))
+    r.beneath(mut o, c, d, u, z)
+    o
+}
+
+/// A surface out of single layers. Only hair is supported
+priv fn Reader.made_of(mut r: Reader, s: u32, at: u32) -> Surface {
+    let o = Surface.plain(mut r)
+    o.is_[ALPHA] = r.get(s, at, "opacity", "1")
+    let p = r.d.port(at, "input", "bsdf")
+    let found: Source = if p == NONE { .Nothing } else { r.source(s, p) }
+    if found is .Node(s2, a2, _o) { if r.d.all[a2.to_u64()].name == "chiang_hair_bsdf" {
+        // hair without its fibres: the colour that light has after it went through many of them, and shine along them
+        let (a, b, z) = (r.get(s2, a2, "absorption_coefficient", "0,0,0"), r.g.number(0.3), r.g.number(-1.0))
+        let q = r.g.op("sqrt", [a])
+        let k = r.hair(b)
+        let d0 = r.mul(q, k)
+        let d = r.mul(d0, z)
+        o.is_[BASE] = r.g.op("exp", [d])
+        o.is_[IOR] = r.get(s2, a2, "ior", "1.55")
+        let v = r.get(s2, a2, "roughness_R", "0.1,0.1")
+        let (along, across) = (r.g.pick(v, 1u32), r.g.pick(v, 0u32))
+        let (x, y, m) = (r.g.op("max", [along, across]), r.g.op("min", [along, across]), r.g.number(0.02))
+        let y2 = r.g.op("max", [y, m])
+        r.brushed(mut o, x, y2)
+        r.note("hair is drawn as a brushed surface")
+        return o
+    } }
+    r.note("${r.d.all[at.to_u64()].get("name")}: surfaces that consist of single layers aren't supported")
+    o
+}

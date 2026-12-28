@@ -1,0 +1,66 @@
+namespace brb_decoders
+
+/// Four rows of `w` pixels of `n` bytes from byte `from` of `rows` -> one row of w / 4 RGBA pixels, each the mean of 4x4. n: 1 grey, 2 grey and
+/// alpha, 3 RGB, 4 RGBA. What is left over at the right is ignored. Returns the pixels written, 0 for bad arguments.
+@overflow(wrap)
+pub fn quarter(rows: [u8], from: u32, w: u32, n: u32, mut out: [u8]) -> u32 {
+    let N = n.to_u64()
+    let W = w.to_u64()
+    let row = W * N
+    let a = from.to_u64()
+    if N == 0 || N > 4 || W > 65536 || rows.len() < a + row * 4 || out.len() < W / 4 * 4 { return 0 }
+    if N == 1 { means(rows, a, row, W / 4, 1, mut out) }
+    else if N == 2 { means(rows, a, row, W / 4, 2, mut out) }
+    else if N == 3 { means(rows, a, row, W / 4, 3, mut out) }
+    else { means(rows, a, row, W / 4, 4, mut out) }
+    (W / 4).to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn means(rows: [u8], from: u64, row: u64, count: u64, n: u64, mut out: [u8]) {
+    for x in 0..count {
+        let s = [8u32; 4]
+        for y in 0..4 {
+            let at = from + y * row + x * 4 * n
+            for i in 0..4 { for c in 0..n { s[c] += rows[at + i * n + c].to_u32() } }
+        }
+        let g = n < 3
+        let o = x * 4
+        out[o] = (s[0] >> 4).to_u8()
+        out[o + 1] = (s[if g { 0u64 } else { 1u64 }] >> 4).to_u8()
+        out[o + 2] = (s[if g { 0u64 } else { 2u64 }] >> 4).to_u8()
+        out[o + 3] = if n == 4 { (s[3] >> 4).to_u8() } else if n == 2 { (s[1] >> 4).to_u8() } else { 255u8 }
+    }
+}
+
+/// All smaller levels of a w x h RGBA picture at the start of `px`, one after the other behind it. Returns the bytes of all levels, 0 for bad arguments.
+@overflow(wrap)
+pub fn levels(mut px: [u8], w: u32, h: u32) -> u32 {
+    let W = w.to_u64()
+    let H = h.to_u64()
+    if W == 0 || H == 0 || W > 65536 || H > 65536 || px.len() < W * H * 8 + 64 { return 0 }
+    let from: u64 = 0
+    let to = W * H * 4
+    while W > 1 || H > 1 {
+        let a = if W > 1 { W / 2 } else { 1 }
+        let b = if H > 1 { H / 2 } else { 1 }
+        let right = if W > 1 { 4u64 } else { 0u64 }
+        let down = if H > 1 { W * 4 } else { 0u64 }
+        for y in 0..b {
+            for x in 0..a {
+                let p = from + (y * 2 * W + x * 2) * 4
+                let q = to + (y * a + x) * 4
+                for c in 0..4 {
+                    let s = px[p + c].to_u32() + px[p + c + right].to_u32() + px[p + c + down].to_u32() + px[p + c + right + down].to_u32()
+                    px[q + c] = (s + 2 >> 2).to_u8()
+                }
+            }
+        }
+        from = to
+        to += a * b * 4
+        W = a
+        H = b
+    }
+    to.to_u32()
+}

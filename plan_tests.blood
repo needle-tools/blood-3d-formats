@@ -1,0 +1,74 @@
+namespace blood_gltf.plan_tests
+
+// A red triangle, one unit wide and two high, three units to the right
+priv const TRIANGLE: str = "{
+    \"asset\": {\"version\": \"2.0\"}, \"scene\": 0, \"scenes\": [{\"nodes\": [0]}],
+    \"nodes\": [{\"mesh\": 0, \"translation\": [3, 0, 0]}],
+    \"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": 0}, \"material\": 0}]}],
+    \"materials\": [{\"pbrMetallicRoughness\": {\"baseColorFactor\": [1, 0, 0, 1], \"roughnessFactor\": 0.25}}],
+    \"accessors\": [{\"bufferView\": 0, \"componentType\": 5126, \"count\": 3, \"type\": \"VEC3\", \"min\": [0, 0, 0], \"max\": [1, 2, 0]}],
+    \"bufferViews\": [{\"buffer\": 0, \"byteOffset\": 8, \"byteLength\": 36}],
+    \"buffers\": [{\"byteLength\": 44, \"uri\": \"a.bin\"}]
+}"
+
+/// What is wrong with a file, or an empty text
+priv fn wrong(json: str) -> str {
+    try { let _ = blood_gltf.plan(std.bytes.of_str(json))?; "" } catch {
+        blood_gltf.Bad.Json => "json", blood_gltf.Bad.Version => "version", blood_gltf.Bad.NoScene => "scene", blood_gltf.Bad.Needs(name) => "needs $name"
+    }
+}
+
+test "a triangle becomes one draw" {
+    let p = blood_gltf.plan(std.bytes.of_str(TRIANGLE))?
+    assert p[0] == blood_gltf.VERSION && p[1] == p.len().to_u32()
+    // one node, whose matrix ends with where it is
+    assert p[3] == 1 && f32.from_bits(p[p[2].to_u64() + 12]) == 3.0
+    // one draw of three vertices, with the first material
+    assert p[5] == 1
+    let d = p[4].to_u64()
+    assert p[d] == 0 && p[d + 1] == 0 && p[d + 26] == 3
+    // that material, and the one for parts without any
+    assert p[7] == 2
+    let m = p[6].to_u64()
+    assert f32.from_bits(p[m]) == 1.0 && f32.from_bits(p[m + 1]) == 0.0 && f32.from_bits(p[m + 9]) == 0.25
+    for s in 0..blood_gltf.SLOTS { assert p[m + blood_gltf.TEXTURES + s] == blood_gltf.NONE }
+    // the only bytes of the file that the GPU needs
+    assert p[13] == 1 && p[31] == 36
+    let r = p[12].to_u64()
+    assert p[r] == 0 && p[r + 1] == 8 && p[r + 2] == 36 && p[r + 3] == 0
+    // the box around everything, where the node has put it
+    let box = [3.0f32, 0.0, 0.0, 4.0, 2.0, 0.0]
+    for k in 0..6u64 { assert f32.from_bits(p[24 + k]) == box[k] }
+    assert p[30] == 0
+}
+
+test "files that can't be shown say why" {
+    assert wrong("{") == "json"
+    assert wrong("{}") == "version"
+    assert wrong("{\"asset\": {\"version\": \"1.0\"}}") == "version"
+    assert wrong("{\"asset\": {\"version\": \"2.0\"}}") == "scene"
+    assert wrong(TRIANGLE) == ""
+    assert wrong(TRIANGLE.replace("\"scene\": 0,", "\"extensionsRequired\": [\"MY_colors\"],")) == "needs MY_colors"
+}
+
+test "damaged data is left out and noted" {
+    let p = blood_gltf.plan(std.bytes.of_str(TRIANGLE.replace("\"byteLength\": 36", "\"byteLength\": 35")))?
+    assert p[5] == 0 && (p[30] & blood_gltf.BROKEN) != 0
+}
+
+test "a hidden node keeps its draw" {
+    let p = blood_gltf.plan(std.bytes.of_str(TRIANGLE.replace("\"translation\": [3, 0, 0]", "\"extensions\": {\"KHR_node_visibility\": {\"visible\": false}}")))?
+    assert p[5] == 1 && (p[p[4].to_u64() + 2] & blood_gltf.HIDDEN) != 0
+    // shown again, as a clip would do it
+    p[p[45].to_u64()] = blood_gltf.bits(1.0)
+    assert blood_gltf.veil(mut p)
+    assert (p[p[4].to_u64() + 2] & blood_gltf.HIDDEN) == 0
+}
+
+test "an extension of a program" {
+    let json = TRIANGLE.replace("\"scene\": 0,", "\"extensionsRequired\": [\"MY_colors\"],").replace("\"pbrMetallicRoughness\"", "\"extensions\": {\"MY_colors\": {\"color\": [0, 0.5, 1, 1]}}, \"pbrMetallicRoughness\"")
+    let mine = blood_gltf.Extension { name: "MY_colors", numbers: [blood_gltf.Number { key: "color", word: 0, many: 4, usual: 1.0 }] }
+    let p = blood_gltf.plan(std.bytes.of_str(json), .None, .None, [mine])?
+    let m = p[6].to_u64()
+    assert f32.from_bits(p[m]) == 0.0 && f32.from_bits(p[m + 1]) == 0.5 && f32.from_bits(p[m + 2]) == 1.0
+}

@@ -1,0 +1,69 @@
+/// Functions that graphs call. Noise follows the functions of MaterialX, which come from Open Shading Language, so that patterns look the same everywhere. See NOTICE.md.
+namespace materialx
+
+/// name | what it needs | text. T: the type, for functions that exist for several
+priv const HELPERS: [(str, str, str); 33] = [
+    ("div", "", "fn mx_div#(a:T,b:T)->T{return select(a/b,T(0.),b==T(0.));}"),
+    ("mod", "div", "fn mx_mod#(a:T,b:T)->T{return a-b*floor(mx_div#(a,b));}"),
+    ("pow", "", "fn mx_pow#(a:T,b:T)->T{return select(pow(max(a,T(0.)),b),T(1.),b==T(0.));}"),
+    ("unit", "", "fn mx_unit#(a:T)->T{let l=length(a);return a/select(l,1.,l==0.);}"),
+    ("smooth", "div", "fn mx_smooth#(x:T,l:T,h:T)->T{let t=clamp(mx_div#(x-l,h-l),T(0.),T(1.));return select(select(t*t*(3.-2.*t),T(0.),x<=l),T(1.),x>=h);}"),
+    ("burn", "", "fn mx_burn#(f:T,b:T,m:T)->T{return select(mix(b,1.-(1.-b)/f,m),T(0.),abs(f)<T(1e-6));}"),
+    ("dodge", "", "fn mx_dodge#(f:T,b:T,m:T)->T{return select(mix(b,b/(1.-f),m),T(0.),abs(1.-f)<T(1e-6));}"),
+    ("tohsv", "", "fn mx_tohsv(c:vec3f)->vec3f{let v=max(c.r,max(c.g,c.b));let d=v-min(c.r,min(c.g,c.b));if(v<=0.||d<=0.){return vec3f(0.,0.,v);}var h=4.+(c.r-c.g)/d;if(c.r>=v){h=(c.g-c.b)/d;}else if(c.g>=v){h=2.+(c.b-c.r)/d;}h/=6.;return vec3f(select(h,h+1.,h<0.),d/v,v);}"),
+    ("torgb", "", "fn mx_torgb(c:vec3f)->vec3f{if(c.y<.0001){return vec3f(c.z);}let h=6.*fract(c.x);let k=floor(h);let f=h-k;let p=c.z*(1.-c.y);let q=c.z*(1.-c.y*f);let t=c.z*(1.-c.y*(1.-f));if(k==0.){return vec3f(c.z,t,p);}if(k==1.){return vec3f(q,c.z,p);}if(k==2.){return vec3f(p,c.z,t);}if(k==3.){return vec3f(p,q,c.z);}if(k==4.){return vec3f(t,p,c.z);}return vec3f(c.z,p,q);}"),
+    ("bump", "", "fn mx_bump(t:vec3f,s:vec2f,n:vec3f,u:vec3f,v:vec3f)->vec3f{if(all(t==vec3f(0.))){return n;}let c=t*2.-1.;let r=u*(c.x*s.x)+v*(c.y*s.y)+n*c.z;let l=length(r);return select(r/l,n,l==0.);}"),
+    ("hill", "", "// how steep a height is along u and v, from how it and they change to the next pixels. As steep as in MaterialX with 512 pixels for the whole texture\nfn mx_hill(h:vec2f,x:vec2f,y:vec2f,s:f32)->vec3f{let d=x.x*y.y-x.y*y.x;if(abs(d)<1e-20){return vec3f(.5,.5,1.);}let g=vec2f(h.x*y.y-h.y*x.y,h.y*x.x-h.x*y.x)/(d*64.);return normalize(vec3f(-g*s,1.))*.5+.5;}"),
+    ("rotate", "", "fn mx_rotate(v:vec3f,a:f32,x:vec3f)->vec3f{let k=normalize(x);let c=cos(a);return v*c+cross(k,v)*sin(a)+k*(dot(k,v)*(1.-c));}"),
+    ("node", "", "fn mx_node(i:u32)->mat4x4f{let a=F.at.x+i*16u;return mat4x4f(num4(a),num4(a+4u),num4(a+8u),num4(a+12u));}"),
+    ("back", "", "fn mx_back(m:mat4x4f,v:vec3f)->vec3f{let x=m[0].xyz;let y=m[1].xyz;let z=m[2].xyz;let d=dot(x,cross(y,z));return vec3f(dot(v,cross(y,z)),dot(v,cross(z,x)),dot(v,cross(x,y)))/select(d,1.,d==0.);}"),
+    ("inv", "", "fn mx_inv(m:mat3x3f)->mat3x3f{let x=cross(m[1],m[2]);let y=cross(m[2],m[0]);let z=cross(m[0],m[1]);let d=dot(m[0],x);return transpose(mat3x3f(x,y,z))*(1./select(d,1.,d==0.));}"),
+    ("body", "", "fn mx_body(k:f32)->vec3f{let t=1000./clamp(k,1667.,25000.);var x=((-3.0258469*t+2.1070379)*t+.2226347)*t+.24039;if(t>.25){x=((-.2661239*t-.234358)*t+.8776956)*t+.17991;}var y=((3.081758*x-5.8733867)*x+3.75112997)*x-.37001483;if(t>.25){y=((-.9549476*x-1.37418593)*x+2.09137015)*x-.16748867;}if(t>.450045){y=((-1.1063814*x-1.3481102)*x+2.18555832)*x-.20219683;}let c=vec3f(x/y,1.,(1.-x-y)/y);return max(vec3f(dot(c,vec3f(3.2406,-1.5372,-.4986)),dot(c,vec3f(-.9689,1.8758,.0415)),dot(c,vec3f(.0557,-.204,1.057))),vec3f(0.));}"),
+    ("hash", "", "fn mx_turn(x:u32,k:u32)->u32{return (x<<k)|(x>>(32u-k));}\nfn mx_hash(x:u32,y:u32,z:u32)->u32{var a=x;var b=y;var c=z;c=(c^b)-mx_turn(b,14u);a=(a^c)-mx_turn(c,11u);b=(b^a)-mx_turn(a,25u);c=(c^b)-mx_turn(b,16u);a=(a^c)-mx_turn(c,4u);b=(b^a)-mx_turn(a,14u);return (c^b)-mx_turn(b,24u);}\nfn mx_two(p:vec2f)->u32{let s=0xdeadbef4u+16u;return mx_hash(s+u32(i32(p.x)),s+u32(i32(p.y)),s);}\nfn mx_three(p:vec3f)->u32{let s=0xdeadbef8u+16u;return mx_hash(s+u32(i32(p.x)),s+u32(i32(p.y)),s+u32(i32(p.z)));}\nfn mx_four(p:vec3f,w:u32)->u32{let s=0xdeadbefcu+16u;var a=s+u32(i32(p.x));var b=s+u32(i32(p.y));var c=s+u32(i32(p.z));a=(a-c)^mx_turn(c,4u);c+=b;b=(b-a)^mx_turn(a,6u);a+=c;c=(c-b)^mx_turn(b,8u);b+=a;a=(a-c)^mx_turn(c,16u);c+=b;b=(b-a)^mx_turn(a,19u);a+=c;c=(c-b)^mx_turn(b,4u);b+=a;return mx_hash(a+w,b,c);}"),
+    ("lean", "hash", "fn mx_lean2(h:u32,p:vec2f)->f32{let q=select(p.yx,p,(h&4u)==0u);return select(q.x,-q.x,(h&1u)!=0u)+2.*select(q.y,-q.y,(h&2u)!=0u);}\nfn mx_lean3(h:u32,p:vec3f)->f32{let k=h&15u;let u=select(p.y,p.x,k<8u);let v=select(select(p.z,p.x,k==12u||k==14u),p.y,k<4u);return select(u,-u,(h&1u)!=0u)+select(v,-v,(h&2u)!=0u);}\nfn mx_ease(t:vec3f)->vec3f{return t*t*t*(t*(t*6.-15.)+10.);}"),
+    ("perlin2", "lean", "fn mx_perlin2(p:vec2f)->f32{let c=floor(p);let f=p-c;let e=mx_ease(vec3f(f,0.)).xy;let k=vec2f(1.,0.);return .6616*mix(mix(mx_lean2(mx_two(c),f),mx_lean2(mx_two(c+k),f-k),e.x),mix(mx_lean2(mx_two(c+k.yx),f-k.yx),mx_lean2(mx_two(c+1.),f-1.),e.x),e.y);}"),
+    ("perlin23", "lean", "fn mx_lean23(h:u32,p:vec2f)->vec3f{return vec3f(mx_lean2(h,p),mx_lean2(h>>8u,p),mx_lean2(h>>16u,p));}\nfn mx_perlin23(p:vec2f)->vec3f{let c=floor(p);let f=p-c;let e=mx_ease(vec3f(f,0.)).xy;let k=vec2f(1.,0.);return .6616*mix(mix(mx_lean23(mx_two(c),f),mx_lean23(mx_two(c+k),f-k),e.x),mix(mx_lean23(mx_two(c+k.yx),f-k.yx),mx_lean23(mx_two(c+1.),f-1.),e.x),e.y);}"),
+    ("perlin3", "lean", "fn mx_perlin3(p:vec3f)->f32{let c=floor(p);let f=p-c;let e=mx_ease(f);let k=vec2f(1.,0.);\n return .982*mix(mix(mix(mx_lean3(mx_three(c),f),mx_lean3(mx_three(c+k.xyy),f-k.xyy),e.x),mix(mx_lean3(mx_three(c+k.yxy),f-k.yxy),mx_lean3(mx_three(c+k.xxy),f-k.xxy),e.x),e.y),\n  mix(mix(mx_lean3(mx_three(c+k.yyx),f-k.yyx),mx_lean3(mx_three(c+k.xyx),f-k.xyx),e.x),mix(mx_lean3(mx_three(c+k.yxx),f-k.yxx),mx_lean3(mx_three(c+1.),f-1.),e.x),e.y),e.z);}"),
+    ("perlin33", "lean", "fn mx_lean33(h:u32,p:vec3f)->vec3f{return vec3f(mx_lean3(h,p),mx_lean3(h>>8u,p),mx_lean3(h>>16u,p));}\nfn mx_perlin33(p:vec3f)->vec3f{let c=floor(p);let f=p-c;let e=mx_ease(f);let k=vec2f(1.,0.);\n return .982*mix(mix(mix(mx_lean33(mx_three(c),f),mx_lean33(mx_three(c+k.xyy),f-k.xyy),e.x),mix(mx_lean33(mx_three(c+k.yxy),f-k.yxy),mx_lean33(mx_three(c+k.xxy),f-k.xxy),e.x),e.y),\n  mix(mix(mx_lean33(mx_three(c+k.yyx),f-k.yyx),mx_lean33(mx_three(c+k.xyx),f-k.xyx),e.x),mix(mx_lean33(mx_three(c+k.yxx),f-k.yxx),mx_lean33(mx_three(c+1.),f-1.),e.x),e.y),e.z);}"),
+    ("fractal", "perlin3", "fn mx_fractal(at:vec3f,n:f32,l:f32,d:f32)->f32{var p=at;var r=0.;var a=1.;let m=i32(min(n,32.));for(var i=0;i<m;i++){r+=a*mx_perlin3(p);a*=d;p*=l;}return r;}"),
+    ("fractal33", "perlin33", "fn mx_fractal33(at:vec3f,n:f32,l:f32,d:f32)->vec3f{var p=at;var r=vec3f(0.);var a=1.;let m=i32(min(n,32.));for(var i=0;i<m;i++){r+=a*mx_perlin33(p);a*=d;p*=l;}return r;}"),
+    ("cell2", "hash", "fn mx_cell2(p:vec2f)->f32{return f32(mx_two(floor(p)))/4294967295.;}"),
+    ("cell3", "hash", "fn mx_cell3(p:vec3f)->f32{return f32(mx_three(floor(p)))/4294967295.;}"),
+    ("cell23", "cell3", "fn mx_cell23(p:vec2f)->vec3f{return vec3f(mx_cell3(vec3f(p,0.)),mx_cell3(vec3f(p,1.)),mx_cell3(vec3f(p,2.)));}"),
+    ("cell33", "hash", "fn mx_cell33(q:vec3f)->vec3f{let p=floor(q);return vec3f(f32(mx_four(p,0u)),f32(mx_four(p,1u)),f32(mx_four(p,2u)))/4294967295.;}"),
+    ("near", "", "struct Mx_near{d:vec3f,at:vec3f};\nfn mx_closer(w:Mx_near,o:vec3f)->Mx_near{let d=dot(o,o);if(d<w.d.x){return Mx_near(vec3f(d,w.d.xy),o);}if(d<w.d.y){return Mx_near(vec3f(w.d.x,d,w.d.y),w.at);}return Mx_near(vec3f(w.d.xy,min(d,w.d.z)),w.at);}"),
+    ("spot2", "near cell23", "fn mx_near2(p:vec2f,j:f32)->Mx_near{let c=floor(p);let f=p-c;var w=Mx_near(vec3f(1e6),vec3f(0.));for(var x=-1;x<=1;x++){for(var y=-1;y<=1;y++){let k=vec2f(f32(x),f32(y));w=mx_closer(w,vec3f(k+(mx_cell23(k+c).xy-.5)*j+.5-f,0.));}}return w;}\nfn mx_spot2(p:vec2f,j:f32)->vec2f{return mx_near2(p,j).at.xy+p;}"),
+    ("worley2", "spot2", "fn mx_worley2(p:vec2f,j:f32)->vec3f{return sqrt(mx_near2(p,j).d);}"),
+    ("spot3", "near cell33", "fn mx_near3(p:vec3f,j:f32)->Mx_near{let c=floor(p);let f=p-c;var w=Mx_near(vec3f(1e6),vec3f(0.));for(var x=-1;x<=1;x++){for(var y=-1;y<=1;y++){for(var z=-1;z<=1;z++){let k=vec3f(f32(x),f32(y),f32(z));w=mx_closer(w,k+(mx_cell33(k+c)-.5)*j+.5-f);}}}return w;}\nfn mx_spot3(p:vec3f,j:f32)->vec3f{return mx_near3(p,j).at+p;}"),
+    ("worley3", "spot3", "fn mx_worley3(p:vec3f,j:f32)->vec3f{return sqrt(mx_near3(p,j).d);}")
+]
+
+priv fn type_of(kind: u32) -> str { if kind == 1u32 { "f32" } else if kind == 9u32 { "mat3x3f" } else if kind == 16u32 { "mat4x4f" } else { "vec${kind}f" } }
+
+/// Functions of this file for shaders that are written by hand, such as "perlin33" or "fractal", with what they need
+pub fn noise(names: [str]) -> str { helpers(names) }
+
+/// The functions for these names, such as "div3" or "perlin2", each once and with what they need
+priv fn helpers(wanted: [str]) -> str {
+    let list: Vec<str> = []
+    for w in wanted { list.push(w.clone()) }
+    let seen = Set.new<str>()
+    let out = ""
+    let i: u64 = 0
+    while i < list.len() {
+        let name = list[i].clone()
+        i = i + 1
+        if !seen.insert(name.clone()) { continue }
+        for h in HELPERS {
+            let many = h.2.contains("#(")
+            let kind: u32 = if name.len() > 0 { let c = name.byte(name.len() - 1); if c >= '1' && c <= '4' { c.to_u32() - 48 } else { 0 } } else { 0 }
+            if !(name == h.0 || many && kind != 0u32 && "${h.0}$kind" == name) { continue }
+            for n in h.1.split(" ") { if n != "" { list.push(if many { "$n$kind" } else { n.clone() }) } }
+            let t = type_of(kind)
+            out.push(if many { h.2.replace("#(", "$kind(").replace("T(", "$t(").replace(":T", ":$t").replace("->T", "->$t") } else { h.2 })
+            out.push("\n")
+            break
+        }
+    }
+    out
+}

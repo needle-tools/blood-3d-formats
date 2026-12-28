@@ -1,0 +1,17 @@
+namespace blood_image_light.cabi
+
+/// of: size, levels, then as floats intensity, rotation and coefficients. Writes a level and returns its width. No room in `out`: only the width. After the last
+/// level: 0
+@export("image_light_level")
+pub fn level(of: [u32], texels: [u8], level: u32, mut out: [u32]) -> u32 {
+    if of.len() < 34 || of[0] == 0u32 || of[1] == 0u32 { return 0u32 }
+    let l = blood_image_light.Light { size: of[0].to_u64(), levels: of[1].to_u64(), intensity: f32.from_bits(of[2]), turn: [0.0; 4], around: [0.0; 27] }
+    for k in 0..4u64 { l.turn[k] = f32.from_bits(of[3 + k]) }
+    for k in 0..27u64 { l.around[k] = f32.from_bits(of[7 + k]) }
+    if level.to_u64() >= l.count() { return 0u32 }
+    let w = l.width(level.to_u64())
+    let need: u64 = 0
+    for k in 0..l.levels { need = need + l.side(k) * l.side(k) * blood_image_light.FACES * 4 }
+    if out.len() >= w * w * 12 && texels.len() >= need { l.rows(blood_image_light.table(), texels, level.to_u64(), 0, mut out[0..w * w * 12]) }
+    w.to_u32()
+}

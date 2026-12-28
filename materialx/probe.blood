@@ -1,0 +1,22 @@
+/// Single nodes, for tests
+namespace materialx
+
+/// What a node gives. value: if it's known already. text: otherwise, WGSL that sets w0. data, helpers: see Graph
+pub struct Probe { value: Vec<f32>, text: str, helpers: str, data: Vec<f32>, notes: Vec<str> }
+
+/// xml: nodes, and one of them is called n. type_: of its result. late: leaves everything to the shader
+pub fn probe(xml: str, type_: str, late: bool) -> Probe fails { Bad } {
+    let text = "<materialx version=\"1.39\" colorspace=\"lin_rec709\"><nodegraph name=\"g\">$xml<output name=\"out\" type=\"$type_\" nodename=\"n\"/></nodegraph></materialx>"
+    let r = Reader.new(Document.read(std.bytes.of_str(text)) { _n => Option<Vec<u8>>.None }?, [])
+    r.g.late = late
+    let g = r.d.named("g")
+    let o = r.d.port(g, "output", "out")
+    let s = r.enter(g, NONE, 0u32, NONE)
+    let i = r.port(s, o)
+    if r.over() { fail Bad.Text { at: 0, what: "the graph is too large" } }
+    if i == NONE { return Probe { value: [], text: "", helpers: "", data: [], notes: r.notes.clone() } }
+    i = r.g.to(i, kind_for(type_))
+    let value: Vec<f32> = if r.g.known(i) && !late { r.g.nodes[i.to_u64()].value.clone() } else { [] }
+    let w = r.g.write([(0u32, i)], false)
+    Probe { value: move value, text: move w.text, helpers: helpers(w.helpers), data: move w.data, notes: r.notes.clone() }
+}

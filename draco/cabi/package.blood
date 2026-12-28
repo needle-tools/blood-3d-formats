@@ -1,0 +1,9 @@
+/// `blood_draco.cabi`: `blood_draco` for C and JavaScript. `draco.wasm` is made from it.
+Package {
+    name: "blood_draco.cabi"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "blood_draco", source: .Path { path: ".." } }]
+    ffi: Ffi { symbols: ["draco_*"] }
+}
