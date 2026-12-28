@@ -47,6 +47,15 @@ let X=normalize(vec3f(F.view[0].x,F.view[1].x,F.view[2].x));let Y=normalize(vec3
 o.world=c+X*(d.x/dot(vec3f(F.clip[0].x,F.clip[1].x,F.clip[2].x),X))+Y*(d.y/dot(vec3f(F.clip[0].y,F.clip[1].y,F.clip[2].y),Y));
 var eye=fc_local(M,F.eye.xyz)-o.color.xyz;if(fc_flat()){eye=fc_local(M,fc_back()+M[3].xyz);}o.color=vec4f(normalize(eye),1.);
 "
+/// The same on the shell of a grid that moves with bones: o.world has the middle of the cell after them, o.color the normal of the side at rest and which sides of the cell there are. Only the side that looks
+/// to the camera most is drawn
+priv fn ridden() -> str {
+    let eye = "var eye=fc_local(M,F.eye.xyz)-o.color.xyz;if(fc_flat()){eye=fc_local(M,fc_back()+M[3].xyz);}o.color=vec4f(normalize(eye),1.);"
+    let side = "var eye=fc_local(M,F.eye.xyz)-fc_local(M,c);if(fc_flat()){eye=fc_local(M,fc_back()+M[3].xyz);}eye=normalize(eye);let sides=u32(o.color.w+.5);var best=-2.;
+for(var k=0u;k<6u;k++){if(((sides>>k)&1u)==1u){let a=select(select(eye.y,eye.z,k<4u),eye.x,k<2u);best=max(best,select(-a,a,(k&1u)==1u));}}
+let on=dot(o.color.xyz,eye)>=best-1e-5;if(!on){o.world=c;}o.color=vec4f(eye,select(0.,1.,on));"
+    SQUARE.replace("let c=(M*vec4f(o.color.xyz,1.)).xyz;", "let c=o.world;").replace(eye, side)
+}
 priv const FLAT: str = "let e=vec2u(i.uv.zw*vec2f(num(p+11u),num(p+12u)));let b=textureLoad(t0,e,0);let M=fc_node(i.id.z);var n=normalize(i.color.xyz);NORMALw300=fc_out(M,n);w0=b.rgb;w3=select(0.,1.,b.a>num(p+19u));DRESS
 "
 /// The shell of the file with the normals that belong to it
@@ -56,17 +65,19 @@ priv const SHELL: str = "let e=vec2u(i.uv.xy*vec2f(num(p+11u),num(p+12u)));let M
 /// What the file wants to see
 @derive(Copy, Eq)
 priv enum Shown { Shell, Squares, Volume, Screen }
-priv struct Grid { shown: Shown, sparse: bool, normals: bool, dressed: bool }
+priv struct Grid { shown: Shown, sparse: bool, normals: bool, dressed: bool, bones: bool = false }
 priv fn Grid.text(g: Grid) -> Text {
     let sets: Vec<(u32, u32)> = [(materialx.NORMAL_WORD, 3)]
     sets.push((0, 3))
     if g.shown != .Shell { sets.push((3, 1)) }
     if g.dressed || g.shown == .Shell { sets.push((8, 1)); sets.push((9, 1)); sets.push((11, 1)) }
     if g.shown == .Volume || g.shown == .Screen { sets.push((materialx.PLACE_WORD, 3)) }
-    let volume = "$CELL${if g.sparse { SPARSE } else { DENSE }}$WALK"
-    let pixel = match g.shown { .Shell => SHELL.clone(), .Squares => FLAT.clone(), .Volume => "$STRAIGHT\n$VOLUME", .Screen => "$SNAP\n$VOLUME" }
+    // the processor has this as a single step of its own
+    let name = if g.sparse { "march_cells_1" } else { "march_cells_0" }
+    let volume = "$CELL${if g.sparse { SPARSE } else { DENSE }}${WALK.replace("fv_find", name)}"
+    let pixel = match g.shown { .Shell => SHELL.clone(), .Squares => if g.bones { FLAT.replace("select(0.,1.,b.a>num(p+19u))", "select(0.,1.,b.a>num(p+19u)&&i.color.w>.5)") } else { FLAT.clone() }, .Volume => "$STRAIGHT\n${VOLUME.replace("fv_find", name)}", .Screen => "$SNAP\n${VOLUME.replace("fv_find", name)}" }
     Text {
-        vertex: match g.shown { .Shell => "", .Squares => SQUARE.clone(), _ => CUBE.replace("STRIDE", "15") }, helpers: NODE.clone(), reads: match g.shown { .Volume | .Screen => move volume, _ => "" },
+        vertex: match g.shown { .Shell => "", .Squares => if g.bones { ridden() } else { SQUARE.clone() }, _ => CUBE.replace("STRIDE", "15") }, helpers: NODE.clone(), reads: match g.shown { .Volume | .Screen => move volume, _ => "" },
         pixel: pixel.replace("NORMAL", if g.normals { BAKED } else { "" }).replace("DRESS", if g.dressed { DRESS } else if g.shown == .Shell { "w11=1.;w9=1.;w8=0.;" } else { "" }), sets, moves: false
     }
 }
@@ -145,30 +156,66 @@ priv fn squares(mut l: Lists, mut b: Vec<u8>, buffer: u64, cells: [[f32; 5]], v:
     l.accessors.push(parsed("{\"bufferView\":${w + 1},\"componentType\":5125,\"count\":${cells.len() * 6},\"type\":\"SCALAR\"}"))
     parsed("{\"attributes\":{\"POSITION\":$a,\"TEXCOORD_0\":${a + 1},\"TEXCOORD_1\":${a + 2},\"COLOR_0\":${a + 3}},\"indices\":${a + 4},\"material\":$material}")
 }
+/// The shell of a file as carrier of squares that move with its bones. None: something for that isn't there
+priv fn File.ridden(f: File, mut l: Lists, mut b: Vec<u8>, buffer: u64, part: std.json.Value, v: [f32], material: u64) -> Option<std.json.Value> {
+    let .Some(a) = part.get_view("attributes") else { return .None }
+    let lists: Vec<Vec<f32>> = []
+    for (name, n) in [("_VOXEL_CENTER", 3u64), ("_VOXEL_CORNER", 2), ("TEXCOORD_0", 2), ("NORMAL", 3), ("_VOXEL_FACE_MASK", 1)] {
+        let .Some(i) = whole(a, name) else { return .None }
+        let .Some(x) = f.numbers(i, n) else { return .None }
+        if lists.len() != 0 && x.len() / n != lists[0].len() / 3 { return .None }
+        lists.push(move x)
+    }
+    let (from, n) = (b.len(), lists[0].len() / 3)
+    for i in 0..n { for k in 0..5u64 { let many = [3u64, 2, 2, 3, 1][k]; for c in 0..many { word(mut b, lists[k][i * many + c].to_bits()) } } }
+    let (w, at) = (l.views.len(), l.accessors.len())
+    l.views.push(parsed("{\"buffer\":$buffer,\"byteOffset\":$from,\"byteLength\":${b.len() - from},\"byteStride\":44}"))
+    l.accessors.push(parsed("{\"bufferView\":$w,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\",\"min\":[${v[24] - v[27]},${v[25] - v[28]},${v[26] - v[29]}],\"max\":[${v[24] + v[27]},${v[25] + v[28]},${v[26] + v[29]}]}"))
+    for (o, kind) in [(12u64, "VEC2"), (20, "VEC2"), (28, "VEC4")] { l.accessors.push(parsed("{\"bufferView\":$w,\"byteOffset\":$o,\"componentType\":5126,\"count\":$n,\"type\":\"$kind\"}")) }
+    let r = "\"POSITION\":$at,\"TEXCOORD_0\":${at + 1},\"TEXCOORD_1\":${at + 2},\"COLOR_0\":${at + 3}"
+    for name in ["JOINTS_0", "WEIGHTS_0", "JOINTS_1", "WEIGHTS_1"] { if whole(a, name) is .Some(i) { r.push(",\"$name\":$i") } }
+    let order = match whole(part, "indices") { .Some(i) => "\"indices\":$i,", .None => "" }
+    .Some(parsed("{\"attributes\":{$r},$order\"material\":$material}"))
+}
 
 /// Shows the grids in the way that their file asks for. Without such a wish, and with a version that isn't known, the mesh of the file stays
 fn File.voxels(mut f: File) {
     let (l, b, buffer, used) = (f.lists(), Vec.new<u8>(), f.bins.len(), false)
-    let (textures, samplers) = (all(f.doc, "textures"), all(f.doc, "samplers"))
+    let (textures, samplers, scenes) = (all(f.doc, "textures"), all(f.doc, "samplers"), all(f.doc, "scenes"))
     for i in 0..l.meshes.len() {
         let parts = all(l.meshes[i], "primitives")
         let skinned = false
         for n in l.nodes { if whole(n, "mesh") == .Some(i) && n.get_view("skin") is .Some(_) { skinned = true } }
         let mine = false
+        // parts that leave the bones, and what is shown for them
+        let (away, rest): (Vec<u64>, Vec<std.json.Value>) = ([], [])
         for k in 0..parts.len() {
             let .Some(e) = extension(parts[k], VOXELS) else { continue }
             if e.get_view("display") is .None { continue }
             let .Some((v, g)) = grid_of(e) else { f.notes.push("$VOXELS: a version or a mode that isn't known, so its plain mesh is shown"); continue }
-            // a grid doesn't bend
-            if skinned && g.shown != .Shell { f.notes.push("$VOXELS: it moves with bones, so its plain mesh is shown"); continue }
+            // as in Needle's runtime, a grid that rays go through stays at rest, next to the bones. Squares move with them
+            let still = skinned && (g.shown == .Volume || g.shown == .Screen)
+            g.bones = skinned && g.shown == .Squares
             let slots = ""
             let there = true
             for (n, slot, needed) in [("atlas", 0u32, true), ("normalAtlas", 1, g.normals), ("ormAtlas", 2, g.dressed), ("indexAtlas", 3, g.sparse && (g.shown == .Volume || g.shown == .Screen))] { if needed { match f.clear(mut textures, mut samplers, e, n) { .Some(x) => slots.push(",\"texture$slot\":{\"index\":$x,\"exact\":true}"), .None => { there = false } } } }
             if !there { f.notes.push("$VOXELS: a picture is missing, so its plain mesh is shown"); continue }
             let cells: Vec<[f32; 5]> = []
-            if g.shown == .Squares { match f.cells(e, parts[k], v) { .Some(x) => { cells = x }, .None => { f.notes.push("$VOXELS: its cells can't be read, so its plain mesh is shown"); continue } } }
+            if g.shown == .Squares && !g.bones { match f.cells(e, parts[k], v) { .Some(x) => { cells = x }, .None => { f.notes.push("$VOXELS: its cells can't be read, so its plain mesh is shown"); continue } } }
+            // the triangles that rays meet
+            let surface: Option<Surface> = .None
+            if g.shown != .Shell && !g.bones && f.open_picture is .Some(_) {
+                let (atlas, index) = (textures.len(), Option<u64>.None)
+                if f.clear(mut textures, mut samplers, e, "atlas") is .Some(x) { atlas = x }
+                if g.sparse { index = f.clear(mut textures, mut samplers, e, "indexAtlas") }
+                let full = if g.sparse && index is .None { Option<Vec<[f32; 5]>>.None } else { f.full_cells(textures, atlas, index, v) }
+                if full is .None { full = f.cells(e, parts[k], v) }
+                if full is .Some(x) { surface = cells_surface(v, x) }
+            }
+            let shell_stands = g.bones && f.open_picture is .Some(_)
+            let stands = if surface is .Some(_) || shell_stands { "\"stands\":$WITHOUT_RAYS," } else { "" }
             let material = l.materials.len()
-            let look = "\"BRB_look\":{\"look\":${f.look(g.text().graph())},\"across\":4,\"numbers\":${numbers_of(v)}$slots}"
+            let look = "\"BRB_look\":{$stands\"look\":${f.look(g.text().graph())},\"across\":4,\"numbers\":${numbers_of(v)}$slots}"
             if g.shown == .Shell {
                 let base = item(f.doc, "materials", whole(parts[k], "material") ?? 0xffffffff)
                 let m = match base { .Some(x) => x.to_owned(), .None => parsed("{}") }
@@ -177,14 +224,41 @@ fn File.voxels(mut f: File) {
                 parts[k] = changed(parts[k], [("material", parsed("$material")), ("extensions", .Null)])
             } else {
                 l.materials.push(parsed("{\"name\":\"pixel impostor\",\"alphaMode\":\"MASK\",\"pbrMetallicRoughness\":{\"metallicFactor\":0},\"extensions\":{$look}}"))
-                parts[k] = if g.shown == .Squares { squares(mut l, mut b, buffer, cells, v, material) } else { cubes(mut l, mut b, buffer, v, 15, material) }
+                let before = parts[k].clone()
+                let made = if g.bones {
+                    match f.ridden(mut l, mut b, buffer, before, v, material) { .Some(x) => move x, .None => { l.materials.truncate(material); f.notes.push("$VOXELS: its shell doesn't say which cells it belongs to, so its plain mesh is shown"); continue } }
+                } else if g.shown == .Squares { squares(mut l, mut b, buffer, cells, v, material) } else { cubes(mut l, mut b, buffer, v, 15, material) }
+                if still { away.push(k); rest.push(move made) } else { parts[k] = move made }
+                if surface.is_some() || shell_stands {
+                    let more = l.materials.len()
+                    let shell = Grid { shown: .Shell, ..g }
+                    l.materials.push(parsed("{\"name\":\"surface of a pixel impostor\",\"pbrMetallicRoughness\":{\"metallicFactor\":0},\"extensions\":{\"BRB_look\":{\"stands\":$WITH_RAYS,\"look\":${f.look(shell.text().graph())},\"across\":4,\"numbers\":${numbers_of(v)}$slots}}}"))
+                    if surface is .Some(s) { let x = s.write(mut l, mut b, buffer, more); if still { rest.push(move x) } else { parts.push(move x) } }
+                    else { parts.push(changed(before, [("material", parsed("$more")), ("extensions", .Null)])) }
+                }
             }
             mine = true
+        }
+        if away.len() != 0 {
+            let kept: Vec<std.json.Value> = []
+            for k in 0..parts.len() { if !away.contains(k) { kept.push(parts[k].clone()) } }
+            parts = move kept
+            let node = l.nodes.len()
+            for n in mut scenes {
+                let there = false
+                for x in f.stands(n) { if x.mesh == i { there = true } }
+                if !there { continue }
+                let nodes = all(n, "nodes")
+                nodes.push(parsed("$node"))
+                n = changed(n, [("nodes", list(move nodes))])
+            }
+            l.nodes.push(parsed("{\"name\":\"pixel impostor\",\"mesh\":${l.meshes.len()}}"))
+            l.meshes.push(changed(parsed("{}"), [("primitives", list(move rest))]))
         }
         if mine { used = true; l.meshes[i] = changed(l.meshes[i], [("primitives", list(move parts)), ("extensions", .Null)]) }
     }
     if !used { return }
     if b.len() != 0 { l.buffers.push(parsed("{\"byteLength\":${b.len()}}")); f.bins.push(move b) }
     f.take(move l)
-    f.doc = changed(f.doc, [("textures", list(move textures)), ("samplers", list(move samplers))])
+    f.doc = changed(f.doc, [("textures", list(move textures)), ("samplers", list(move samplers)), ("scenes", list(move scenes))])
 }

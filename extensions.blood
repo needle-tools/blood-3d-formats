@@ -150,6 +150,7 @@ priv fn look(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> V
     if e.get_view("numbers") is .Some(l) { for i in 0..l.len() { b.numbers.push(bits(part(e, "numbers", i, 0.0))) } }
     m[LOOK + 2] = b.numbers.len().to_u32() - m[LOOK + 1]
     m[LOOK + 3] = bits(real(e, "across", 4.0))
+    m[STANDS] = real(e, "stands", 0.0).clamp(0.0, 2.0).to_u32()
     .Read
 }
 priv fn emissive_strength(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> Values {

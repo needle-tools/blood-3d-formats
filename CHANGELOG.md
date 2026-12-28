@@ -13,6 +13,7 @@
 
 ### Changed
 
+- Velvet and other cloth (`KHR_materials_sheen`) is brighter and closer to the glTF specification in light from an environment map. It no longer looks the same as in three.js, which uses a simpler formula.
 - A missing file with compressed geometry is reported as missing, not as damaged.
 
 ## 2026-12-27 – Gaussian splats

@@ -1,0 +1,289 @@
+/// The surfaces that box and voxel impostors stand for. Rays can't follow a shader that looks for its surface, so they meet these triangles instead. Only for programs with rays, which say how to
+/// read a picture
+namespace blood_effects
+
+/// rgba: four bytes for each pixel, from the top left
+pub struct Picture { width: u32, height: u32, rgba: Vec<u8> }
+
+/// A material is drawn as always, or only with rays, or never with them
+const WITH_RAYS: u32 = 1
+const WITHOUT_RAYS: u32 = 2
+
+/// The most corners that one impostor gets. Larger pictures are read in larger steps
+priv const MOST: u64 = 150000
+
+struct Surface { words: Vec<u32>, indices: Vec<u32>, low: [f32; 3], high: [f32; 3] }
+priv fn Surface.new() -> Surface { Surface { words: [], indices: [], low: [1.0e30f32; 3], high: [0.0f32 - 1.0e30; 3] } }
+/// A corner: its place, its normal, and four numbers for the shader
+priv fn Surface.corner(mut s: Surface, at: [f32; 3], n: [f32; 3], more: [f32; 4]) {
+    for k in 0..3u64 { s.low[k] = s.low[k].min(at[k]); s.high[k] = s.high[k].max(at[k]); s.words.push(at[k].to_bits()) }
+    for x in n { s.words.push(x.to_bits()) }
+    for x in more { s.words.push(x.to_bits()) }
+}
+priv fn Surface.count(s: Surface) -> u32 { (s.words.len() / 10).to_u32() }
+
+/// The picture of a texture, if the file has it inside
+fn File.picture(f: File, textures: Vec<std.json.Value>, i: u64) -> Option<Picture> {
+    let .Some(open) = f.open_picture else { return .None }
+    if i >= textures.len() { return .None }
+    let source = whole(textures[i], "source")
+    for name in ["EXT_texture_webp", "EXT_texture_avif", "KHR_texture_basisu"] { if extension(textures[i], name) is .Some(e) { if whole(e, "source") is .Some(s) { source = .Some(s) } } }
+    let .Some(s) = source else { return .None }
+    let .Some(image) = item(f.doc, "images", s) else { return .None }
+    let .Some(v) = whole(image, "bufferView") else { return .None }
+    let .Some(view_) = item(f.doc, "bufferViews", v) else { return .None }
+    let (b, from, long) = (whole(view_, "buffer") ?? 0, whole(view_, "byteOffset") ?? 0, whole(view_, "byteLength") ?? 0)
+    if b >= f.bins.len() || from + long > f.bins[b].len() { return .None }
+    let bin: [u8] = f.bins[b]
+    let x = Picture { width: 0u32, height: 0u32, rgba: [] }
+    if open(bin[from..from + long], mut x) && x.width != 0u32 && x.height != 0u32 && x.rgba.len() == x.width.to_u64() * x.height.to_u64() * 4 { .Some(move x) } else { .None }
+}
+@inline(always)
+priv fn Picture.at(p: Picture, x: u64, y: u64) -> u64 { (std.num.min(y, p.height.to_u64() - 1) * p.width.to_u64() + std.num.min(x, p.width.to_u64() - 1)) * 4 }
+
+/// Word i of a picture that has whole numbers. wide: how many are in a row
+priv fn Picture.word(p: Picture, wide: u64, i: u64) -> u32 { let k = p.at(i % wide, i / wide); p.rgba[k].to_u32() | p.rgba[k + 1].to_u32() << 8u32 | p.rgba[k + 2].to_u32() << 16u32 | p.rgba[k + 3].to_u32() << 24u32 }
+
+/// Adds the triangles to the file, as a part of a mesh
+fn Surface.write(s: Surface, mut l: Lists, mut b: Vec<u8>, buffer: u64, material: u64) -> std.json.Value {
+    let from = b.len()
+    for x in s.words { word(mut b, x) }
+    let end = b.len()
+    for x in s.indices { word(mut b, x) }
+    let (v, a, n) = (l.views.len(), l.accessors.len(), s.count())
+    l.views.push(parsed("{\"buffer\":$buffer,\"byteOffset\":$from,\"byteLength\":${end - from},\"byteStride\":40}"))
+    l.views.push(parsed("{\"buffer\":$buffer,\"byteOffset\":$end,\"byteLength\":${b.len() - end}}"))
+    l.accessors.push(parsed("{\"bufferView\":$v,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\",\"min\":[${s.low[0]},${s.low[1]},${s.low[2]}],\"max\":[${s.high[0]},${s.high[1]},${s.high[2]}]}"))
+    for (at, kind) in [(12u64, "VEC3"), (24, "VEC2"), (32, "VEC2")] { l.accessors.push(parsed("{\"bufferView\":$v,\"byteOffset\":$at,\"componentType\":5126,\"count\":$n,\"type\":\"$kind\"}")) }
+    l.accessors.push(parsed("{\"bufferView\":${v + 1},\"componentType\":5125,\"count\":${s.indices.len()},\"type\":\"SCALAR\"}"))
+    parsed("{\"attributes\":{\"POSITION\":$a,\"NORMAL\":${a + 1},\"TEXCOORD_0\":${a + 2},\"TEXCOORD_1\":${a + 3}},\"indices\":${a + 4},\"material\":$material}")
+}
+
+/// The axis, right and up of a side, as fb_side() has them
+priv const SIDE: [[[f32; 3]; 3]; 6] = [
+    [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], [[-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]],
+    [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]], [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+    [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+]
+@inline(always)
+priv fn inner(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+/// The pictures of boxes that say where something is
+priv struct Boxes { color: Picture, deep: Picture, rest: Picture, size: f32, cut: f32 }
+/// How deep a picture is at a texel, from 0 to 1. Less than 0: nothing is there
+@inline(always)
+priv fn Boxes.depth(b: Boxes, x: u64, y: u64) -> f32 {
+    if b.rest.rgba[b.rest.at(x, y) + 3] <= 127u8 || b.color.rgba[b.color.at(x, y) + 3].to_f32() / 255.0 < b.cut { return 0.0 - 1.0 }
+    let k = b.deep.at(x, y)
+    (b.deep.rgba[k + 2].to_f32() * 256.0 + b.deep.rgba[k + 3].to_f32()) / 65535.0
+}
+priv fn Boxes.normal(b: Boxes, x: u64, y: u64, s: [[f32; 3]; 3]) -> [f32; 3] {
+    let k = b.deep.at(x, y)
+    let q = [b.deep.rgba[k].to_f32() / 255.0 * 2.0 - 1.0, b.deep.rgba[k + 1].to_f32() / 255.0 * 2.0 - 1.0]
+    let z = 1.0 - q[0].abs() - q[1].abs()
+    if z < 0.0 { q = [(1.0 - q[1].abs()) * (if q[0] >= 0.0 { 1.0f32 } else { 0.0 - 1.0f32 }), (1.0 - q[0].abs()) * (if q[1] >= 0.0 { 1.0f32 } else { 0.0 - 1.0f32 })] }
+    let r = [0.0f32; 3]
+    let long = (q[0] * q[0] + q[1] * q[1] + z * z).sqrt().max(1e-6)
+    // seen from behind it counts for the side that sees it
+    let turn = if z < 0.0 { 0.0 - 1.0f32 } else { 1.0f32 }
+    for i in 0..3u64 { r[i] = (s[1][i] * q[0] + s[2][i] * q[1] + s[0][i] * z) / long * turn }
+    r
+}
+/// The texels of a side: the first one, how many, and how large one is along its two axes, with half the box as 1
+priv fn view_of(v: [f32], q: u64, f: u64, size: f32) -> ([f32; 2], [u64; 2]) {
+    let r = v[q + 15 + f * 4..q + 19 + f * 4]
+    ([r[0] * size, r[1] * size], [(r[2] * size + 0.5).floor().max(1.0).to_u64(), (r[3] * size + 0.5).floor().max(1.0).to_u64()])
+}
+priv fn half_of(a: [f32; 3], h: [f32; 3]) -> f32 { (a[0] * h[0]).abs() + (a[1] * h[1]).abs() + (a[2] * h[2]).abs() }
+/// How far off a picture may be and still show the same place, as fb_fits() has it
+priv fn width_of(v: [f32], q: u64, f: u64, many: [u64; 2]) -> f32 {
+    let h = [v[q + 3], v[q + 4], v[q + 5]]
+    let s = SIDE[f]
+    (half_of(s[1], h) / many[0].to_f32()).max(half_of(s[2], h) / many[1].to_f32()) / half_of(s[0], h) * 4.0 + 4.0 / 65535.0
+}
+
+priv fn texel_of(x: u64, y: u64, step: u64, many: [u64; 2]) -> [u64; 2] { [std.num.min(x * step + step / 2, many[0] - 1), std.num.min(y * step + step / 2, many[1] - 1)] }
+/// Higher than anything in a box
+priv const NOTHING: f32 = 99.0
+/// Each picture is a landscape of depths. Where several show the same surface, only the one that looks at it most directly gives it
+priv fn Boxes.surface(b: Boxes, v: [f32], stride: u64, flat: bool, clear: bool) -> Surface {
+    let s = Surface.new()
+    // what lies under other pictures comes last
+    let late: Vec<u32> = []
+    let boxes = (v.len() - HEAD) / stride
+    if flat {
+        for i in 0..boxes { for f in 0..6u64 {
+            let q = HEAD + i * stride
+            let r = v[q + 15 + f * 4..q + 19 + f * 4]
+            let first = s.count()
+            for (x, y) in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] { s.place(v, q, f, [x * 2.0 - 1.0, y * 2.0 - 1.0], 1.0 - 2.0 * v[q + 39 + f], SIDE[f][0], [r[0] + x * r[2], r[1] + y * r[3], i.to_f32(), f.to_f32()]) }
+            s.sides(v, q, first, [[0u32, 1, 2], [0, 2, 3]])
+        } }
+        return s
+    }
+    let all: u64 = 0
+    for i in 0..boxes { for f in 0..6u64 { let (from, many) = view_of(v, HEAD + i * stride, f, b.size); for y in 0..many[1] { for x in 0..many[0] { if b.depth(from[0].to_u64() + x, from[1].to_u64() + y) >= 0.0 { all = all + 1 } } } } }
+    let step: u64 = 1
+    while all / (step * step) > MOST { step = step + 1 }
+    for i in 0..boxes {
+        let q = HEAD + i * stride
+        for f in 0..6u64 {
+            if v[q + 45 + f * 2] > v[q + 46 + f * 2] { continue }
+            let (from, many) = view_of(v, q, f, b.size)
+            let (w, h) = ((many[0] + step - 1) / step, (many[1] + step - 1) / step)
+            let wide = width_of(v, q, f, many) * step.to_f32()
+            // each texel is a small square. Its height, how that goes on to the right and up, and whether this picture has to give it
+            let high = Vec.filled<f32>(w * h, NOTHING)
+            let slope = Vec.filled<[f32; 2]>(w * h, [0.0f32; 2])
+            let mine = Vec.filled<bool>(w * h, false)
+            for y in 0..h { for x in 0..w {
+                let t = texel_of(x, y, step, many)
+                let d = b.depth(from[0].to_u64() + t[0], from[1].to_u64() + t[1])
+                if d < 0.0 { continue }
+                let g = y * w + x
+                high[g] = 1.0 - 2.0 * d
+                let xy = [(t[0].to_f32() + 0.5) / many[0].to_f32() * 2.0 - 1.0, (t[1].to_f32() + 0.5) / many[1].to_f32() * 2.0 - 1.0]
+                let at = [0.0f32; 3]
+                for k in 0..3u64 { at[k] = SIDE[f][1][k] * xy[0] + SIDE[f][2][k] * xy[1] + SIDE[f][0][k] * high[g] }
+                mine[g] = b.best(v, q, f, at, b.normal(from[0].to_u64() + t[0], from[1].to_u64() + t[1], SIDE[f]))
+            } }
+            for y in 0..h { for x in 0..w {
+                let g = y * w + x
+                if high[g] == NOTHING { continue }
+                for a in 0..2u64 {
+                    let (i, n, one) = (if a == 0 { x } else { y }, if a == 0 { w } else { h }, if a == 0 { 1u64 } else { w })
+                    let (sum, some) = (0.0f32, 0.0f32)
+                    if i > 0 { let e = high[g] - high[g - one]; if e.abs() <= wide { sum = sum + e; some = some + 1.0 } }
+                    if i + 1 < n { let e = high[g + one] - high[g]; if e.abs() <= wide { sum = sum + e; some = some + 1.0 } }
+                    if some > 0.0 { slope[g][a] = sum / some }
+                }
+            } }
+            // corners that all four squares around them share
+            let number = Vec.filled<u32>((w + 1) * (h + 1), 0xffffffffu32)
+            for y in 0..h { for x in 0..w {
+                let g = y * w + x
+                // one more around those, a little lower, so that nothing is open where another picture goes on. It would show if one can see through
+                if high[g] == NOTHING || !(mine[g] || !clear && (x > 0 && mine[g - 1] || x + 1 < w && mine[g + 1] || y > 0 && mine[g - w] || y + 1 < h && mine[g + w])) { continue }
+                let t = texel_of(x, y, step, many)
+                let n = b.normal(from[0].to_u64() + t[0], from[1].to_u64() + t[1], SIDE[f])
+                let own = [0u32; 4]
+                for k in 0..4u64 {
+                    let (cx, cy) = (x + (if k == 1 || k == 2 { 1u64 } else { 0u64 }), y + k / 2)
+                    let (sum, some) = (0.0f32, 0.0f32)
+                    for j in 0..4u64 {
+                        let (ox, oy) = (cx + (j & 1), cy + j / 2)
+                        if ox == 0 || oy == 0 || ox > w || oy > h { continue }
+                        let o = (oy - 1) * w + ox - 1
+                        if (high[o] - high[g]).abs() > wide { continue }
+                        sum = sum + high[o] + slope[o][0] * (0.5 - (j & 1).to_f32()) + slope[o][1] * (0.5 - (j / 2).to_f32())
+                        some = some + 1.0
+                    }
+                    let c = cy * (w + 1) + cx
+                    if some == 4.0 && mine[g] && number[c] != 0xffffffffu32 { own[k] = number[c]; continue }
+                    own[k] = s.count()
+                    if some == 4.0 && mine[g] { number[c] = own[k] }
+                    let (px, py) = (std.num.min(cx * step, many[0]).to_f32(), std.num.min(cy * step, many[1]).to_f32())
+                    s.place(v, q, f, [px / many[0].to_f32() * 2.0 - 1.0, py / many[1].to_f32() * 2.0 - 1.0], (sum / some - (if mine[g] || some == 4.0 && touches(mine, w, h, cx, cy) { 0.0f32 } else { wide * 0.25 })).clamp(0.0 - 1.0, 1.0), n, [(from[0] + px) / b.size, (from[1] + py) / b.size, i.to_f32(), f.to_f32()])
+                }
+                let n_ = s.indices.len()
+                s.sides(v, q, 0u32, [[own[0], own[1], own[2]], [own[0], own[2], own[3]]])
+                if !mine[g] { for e in n_..s.indices.len() { late.push(s.indices[e]) }; s.indices.truncate(n_) }
+            } }
+        }
+    }
+    s.indices.append_copy(late)
+    s
+}
+/// Whether a square at this corner is given by the picture itself
+priv fn touches(mine: [bool], w: u64, h: u64, cx: u64, cy: u64) -> bool { for j in 0..4u64 { let (x, y) = (cx + (j & 1), cy + j / 2); if x != 0 && y != 0 && x <= w && y <= h && mine[(y - 1) * w + x - 1] { return true } }; false }
+/// Whether no other picture shows this place more directly. at: in the box, which goes from -1 to 1
+priv fn Boxes.best(b: Boxes, v: [f32], q: u64, f: u64, at: [f32; 3], n: [f32; 3]) -> bool {
+    let own = inner(n, SIDE[f][0])
+    for g in 0..6u64 {
+        let l = inner(n, SIDE[g][0])
+        if g == f || l < own || l == own && g > f || v[q + 45 + g * 2] > v[q + 46 + g * 2] { continue }
+        let (from, many) = view_of(v, q, g, b.size)
+        let x = ((inner(at, SIDE[g][1]) * 0.5 + 0.5).clamp(0.0, 0.999999) * many[0].to_f32()).to_u64()
+        let y = ((inner(at, SIDE[g][2]) * 0.5 + 0.5).clamp(0.0, 0.999999) * many[1].to_f32()).to_u64()
+        let d = b.depth(from[0].to_u64() + x, from[1].to_u64() + y)
+        if d >= 0.0 && (inner(at, SIDE[g][0]) - 1.0 + 2.0 * d).abs() <= width_of(v, q, g, many) { return false }
+    }
+    true
+}
+/// A corner at a place of a side. high: along its axis
+priv fn Surface.place(mut s: Surface, v: [f32], q: u64, f: u64, xy: [f32; 2], high: f32, n: [f32; 3], more: [f32; 4]) {
+    let (at, m) = ([v[q], v[q + 1], v[q + 2]], [0.0f32; 3])
+    for a in 0..3u64 {
+        let along = (SIDE[f][1][a] * xy[0] + SIDE[f][2][a] * xy[1] + SIDE[f][0][a] * high) * v[q + 3 + a]
+        for k in 0..3u64 { at[k] = at[k] + v[q + 6 + a * 3 + k] * along; m[k] = m[k] + v[q + 6 + a * 3 + k] * n[a] }
+    }
+    s.corner(at, m, more)
+}
+/// Triangles that face away from the box, also if its axes are a mirror image
+priv fn Surface.sides(mut s: Surface, v: [f32], q: u64, first: u32, all: [[u32; 3]]) {
+    let (a, b, c) = ([v[q + 6], v[q + 7], v[q + 8]], [v[q + 9], v[q + 10], v[q + 11]], [v[q + 12], v[q + 13], v[q + 14]])
+    let turned = inner(a, [b[1] * c[2] - b[2] * c[1], b[2] * c[0] - b[0] * c[2], b[0] * c[1] - b[1] * c[0]]) < 0.0
+    for t in all { for k in (if turned { [0u64, 2, 1] } else { [0u64, 1, 2] }) { s.indices.push(first + t[k]) } }
+}
+
+/// The surface of boxes, or None if the file doesn't have their pictures inside. maps: the textures of an impostor
+fn File.boxes_surface(f: File, textures: Vec<std.json.Value>, maps: [u64], v: [f32], stride: u64, flat: bool, clear: bool) -> Option<Surface> {
+    let (.Some(color), .Some(deep), .Some(rest)) = (f.picture(textures, maps[0]), f.picture(textures, maps[1]), f.picture(textures, maps[2])) else { return .None }
+    let s = Boxes { color: move color, deep: move deep, rest: move rest, size: v[0], cut: v[2] }.surface(v, stride, flat, clear)
+    if s.indices.len() == 0 { .None } else { .Some(move s) }
+}
+
+priv fn key_of(c: [i64; 3], n: [i64; 3]) -> u64 { ((c[2] * n[1] + c[1]) * n[0] + c[0]).to_u64() }
+/// The sides of all full cells that no other full cell covers. uv: where the picture has the cell, or None if it's empty
+fn cells_surface(v: [f32], all: [[f32; 5]]) -> Option<Surface> {
+    let n = [v[0].to_i64(), v[1].to_i64(), v[2].to_i64()]
+    let full = Set.new<u64>()
+    let list: Vec<[i64; 3]> = []
+    for x in all {
+        let c = [0i64; 3]
+        for k in 0..3u64 { c[k] = (((x[k] - v[5 + k]) / v[8 + k] * v[k]).floor().max(0.0)).to_i64(); if c[k] >= n[k] { c[k] = n[k] - 1 } }
+        let _ = full.insert(key_of(c, n))
+        list.push(c)
+    }
+    let s = Surface.new()
+    for i in 0..all.len() { for f in 0..6u64 {
+        let (c, inside) = (list[i], true)
+        for k in 0..3u64 { c[k] = c[k] + SIDE[f][0][k].to_i64(); if c[k] < 0 || c[k] >= n[k] { inside = false } }
+        if inside && full.contains(key_of(c, n)) { continue }
+        let first = s.count()
+        for (x, y) in [(0.0f32 - 1.0, 0.0f32 - 1.0), (1.0, 0.0 - 1.0), (1.0, 1.0), (0.0 - 1.0, 1.0)] {
+            let at = [0.0f32; 3]
+            // from the corners of the grid, so that neighbours meet exactly
+            for k in 0..3u64 { let e = list[i][k].to_f32() + 0.5 + (SIDE[f][0][k] + SIDE[f][1][k] * x + SIDE[f][2][k] * y) * 0.5; at[k] = v[5 + k] + e / v[k] * v[8 + k] }
+            s.corner(at, SIDE[f][0], [all[i][3], all[i][4], 0.0, 0.0])
+        }
+        for k in [0u32, 1, 2, 0, 2, 3] { s.indices.push(first + k) }
+    } }
+    if s.indices.len() == 0 { .None } else { .Some(move s) }
+}
+/// All full cells from the pictures of a grid, as File.cells() gives them. None: the file doesn't have them inside
+fn File.full_cells(f: File, textures: Vec<std.json.Value>, atlas: u64, index: Option<u64>, v: [f32]) -> Option<Vec<[f32; 5]>> {
+    let .Some(p) = f.picture(textures, match index { .Some(i) => i, .None => atlas }) else { return .None }
+    let r: Vec<[f32; 5]> = []
+    let (nx, ny, nz) = (v[0].to_u64(), v[1].to_u64(), v[2].to_u64())
+    // a small file mustn't ask for billions of cells
+    if nx * ny * nz > p.rgba.len() * 32 { return .None }
+    let bits = v[13].to_u64()
+    for y in 0..ny { for z in 0..nz { for x in 0..nx {
+        let t = [0u64; 2]
+        if index is .Some(_) {
+            let i = x + (z + y * nz) * nx
+            let (w, b) = (p.word(bits, i / 32 * 2), (i % 32).to_u32())
+            if (w >> b & 1u32) == 0u32 { continue }
+            let at = p.word(bits, i / 32 * 2 + 1).to_u64() + std.u32.popcount(w & ((1u32 << b) - 1u32)).to_u64()
+            let wide = v[11].to_u64()
+            t = [at % wide, at / wide]
+        } else {
+            let n = v[3].to_u64()
+            t = [y % n * nx + x, y / n * nz + z]
+            if p.rgba[p.at(t[0], t[1]) + 3] <= 127u8 { continue }
+        }
+        r.push([v[5] + (x.to_f32() + 0.5) / v[0] * v[8], v[6] + (y.to_f32() + 0.5) / v[1] * v[9], v[7] + (z.to_f32() + 0.5) / v[2] * v[10], (t[0].to_f32() + 0.5) / v[11], (t[1].to_f32() + 0.5) / v[12]])
+    } } }
+    .Some(move r)
+}

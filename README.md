@@ -108,7 +108,7 @@ First visits end with the first picture, later loads with the full textures. [do
 - With WebGL 2, textures aren't compressed and take about four times the memory.
 - `KHR_materials_volume_scatter` doesn't work together with `KHR_materials_transmission`.
 - Voxels that move with bones show the mesh of the file. With `NEEDLE_deformation_rig`, only clips play.
-- Impostors don't cast shadows, and shadows don't follow vertices that a shader moves.
+- Impostors don't cast shadows in browsers, and shadows don't follow vertices that a shader moves.
 - Splats don't cast shadows, and always lie over glass.
 
 `model.notes` lists what a file asks for and doesn't get. A file that requires an unknown extension is refused, and the error names it.

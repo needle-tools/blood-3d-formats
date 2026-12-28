@@ -1,8 +1,9 @@
 /// A glTF file that gets new meshes and materials
 namespace blood_effects
 
-/// doc: its JSON, bins: its buffers. looks: shaders that its materials got, counted from 1. notes: what isn't shown as the file wants it
-pub struct File { doc: std.json.Value, bins: Vec<Vec<u8>>, looks: Vec<materialx.Graph> = [], notes: Vec<str> = [] }
+/// doc: its JSON, bins: its buffers. looks: shaders that its materials got, counted from 1. notes: what isn't shown as the file wants it. open_picture: reads a PNG or something
+/// else, for programs with rays: impostors then also get the surfaces that they stand for
+pub struct File { doc: std.json.Value, bins: Vec<Vec<u8>>, looks: Vec<materialx.Graph> = [], notes: Vec<str> = [], open_picture: Option<fn([u8], mut Picture) -> bool> = .None }
 
 fn item(v: std.json.Value, key: str, i: u64) -> Option<view std.json.Value> from { v } { match v.get_view(key) { .Some(x) => x.at_view(i), .None => .None } }
 fn length(v: std.json.Value, key: str) -> u64 { match v.get_view(key) { .Some(x) => x.len(), .None => 0 } }

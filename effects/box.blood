@@ -80,15 +80,31 @@ priv fn Sort.text(s: Sort) -> Text {
     let density = if s.blend && s.shown == BLENDED && s.steps < 32 { "select(${s.steps.to_f64() / 32.0},${s.steps.to_f64() / 16.0},v==0u)" } else if s.facing && s.steps == 16 { "select(2.,1.,z.ok>.5)" } else { "${s.steps.to_f64() / 8.0}" }
     // the picture that looks at the surface most directly shows it best. Another one only takes over where it has something nearer
     let keep = if s.facing && s.smooth == 0u32 { "let un=min(texel,(e.z+2./65535.)/max(abs(x.y),1e-10));if(z.ok<.5||t+un<close){close=t-un;z.uv=e.xy;z.f=f;}" } else { "z.uv=e.xy;z.f=f;" }
-    let find = if s.planes { PLANES.clone() } else { TRACE.replace("DENSITY", density).replace("KEEP", keep) }
+    // the processor has this one as a single step of its own, which reads all of it from the name
+    let how = (if density.starts_with("select(2") { 4u32 } else if density.starts_with("select") { 2u32 } else { 0u32 }) + (if keep.len() > 20 { 1u32 } else { 0u32 })
+    let name = if s.planes { "fb_find" } else { "march_box_${how}_${s.steps}" }
+    let find = if s.planes { PLANES.clone() } else { TRACE.replace("fb_find", name).replace("DENSITY", density).replace("KEEP", keep) }
     let look = LOOK.replace("COVER", if s.planes || s.blend { "o.a" } else { "min(o.a,b.a)" }).replace("NORMAL", if s.planes { "textureLoad(t1,vec2i(uv*num(p)),0).rg" } else { "textureSampleLevel(t1,s1,uv,0.).rg/c" }).replace("ALPHA", if s.planes { "b.a" } else { "b.a/c" })
     let mix = if s.smooth == 0u32 { "" } else { MIX.replace("WHERE", (if s.planes { WHERE_FLAT } else { WHERE_DEEP }).replace("ANGLE", if s.smooth == 2u32 { "l*l" } else { "abs(l)" })) }
     let open = "var a=saturate(s.c.a);${if s.fresnel { "a+=(1.-a)*pow(1.-saturate(abs(dot(w300,normalize(F.eye.xyz-w302)))),5.);" } else { "" }}"
     if s.shown == CUTOUT { open = "" } else if s.shown == BLENDED { open.push("w3=a;") } else { open.push("w3=select(0.,1.,fract(52.9829189*fract(dot(floor(i.pos.xy),vec2f(.06711056,.00583715))))<a);") }
     Text {
         vertex: CUBE.replace("STRIDE", "57"), helpers: NODE.clone(), reads: "$SIDES$find$look$mix",
-        pixel: FOUND.replace("SHOWN", if s.smooth == 0u32 { "fb_look(z.uv,z.f,p)" } else { "fb_mix(z,o,r,h,q,p)" }).replace("OPEN", open).replace("TURN", if s.planes { "" } else { "*select(1.,-1.,dot(n,ray)>0.)" }),
+        pixel: FOUND.replace("fb_find", name).replace("SHOWN", if s.smooth == 0u32 { "fb_look(z.uv,z.f,p)" } else { "fb_mix(z,o,r,h,q,p)" }).replace("OPEN", open).replace("TURN", if s.planes { "" } else { "*select(1.,-1.,dot(n,ray)>0.)" }),
         sets: [(0, 3), (3, 1), (4, 3), (8, 1), (9, 1), (11, 1), (materialx.NORMAL_WORD, 3), (materialx.PLACE_WORD, 3)], moves: false
+    }
+}
+
+/// The same colours on the surface itself. i.uv: the place in the pictures, the box and the side
+priv fn Sort.surface(s: Sort) -> Text {
+    let look = LOOK.replace("COVER", if s.planes || s.blend { "o.a" } else { "min(o.a,b.a)" }).replace("NORMAL", if s.planes { "textureLoad(t1,vec2i(uv*num(p)),0).rg" } else { "textureSampleLevel(t1,s1,uv,0.).rg/c" }).replace("ALPHA", if s.planes { "b.a" } else { "b.a/c" })
+    let open = "var a=saturate(s.c.a);${if s.fresnel { "a+=(1.-a)*pow(1.-saturate(abs(dot(w300,normalize(F.eye.xyz-i.world)))),5.);" } else { "" }}w3=a;"
+    if s.shown == CUTOUT { open = if s.planes { "w3=select(0.,1.,s.c.a>=num(p+2u)&&textureSampleLevel(t2,s2,i.uv.xy,0.).a>0.);" } else { "w3=1.;" } }
+    let turn = if s.planes { "" } else { "*select(1.,-1.,dot(s.n,fb_side(f).n)<0.)" }
+    Text {
+        helpers: NODE.clone(), reads: "$SIDES$look",
+        pixel: "let f=u32(i.uv.w+.5);let q=p+24u+u32(i.uv.z+.5)*57u;let s=fb_look(i.uv.xy,f,p);let A=mat3x3f(num3(q+6u),num3(q+9u),num3(q+12u));w300=fc_out(fc_node(i.id.z),A*s.n)$turn;w0=s.c.rgb;w4=s.e*num(p+3u);w11=s.o.x;w9=s.o.y;w8=s.o.z;$open\n",
+        sets: [(0, 3), (3, 1), (4, 3), (8, 1), (9, 1), (11, 1), (materialx.NORMAL_WORD, 3)], moves: false
     }
 }
 
@@ -144,9 +160,17 @@ fn File.boxes(mut f: File) {
             if maps.len() != 4 { known = .None }
             let .Some((numbers, how)) = move known else { f.notes.push("$BOX: a version or a mode that isn't known, so its plain mesh is shown"); continue }
             let slots = ",\"texture0\":{\"index\":${maps[0]},\"exact\":true},\"texture1\":{\"index\":${maps[1]},\"exact\":true},\"texture2\":{\"index\":${maps[2]},\"exact\":true},\"texture4\":{\"index\":${maps[3]}}"
+            let surface = f.boxes_surface(textures, maps, numbers, STRIDE, how.planes, how.shown != CUTOUT)
+            let stands = if surface is .Some(_) { "\"stands\":$WITHOUT_RAYS," } else { "" }
             let material = l.materials.len()
-            l.materials.push(parsed("{\"name\":\"box impostor\",\"alphaMode\":\"${if how.shown == BLENDED { "BLEND" } else { "MASK" }}\",\"pbrMetallicRoughness\":{},\"emissiveFactor\":[1,1,1],\"extensions\":{\"BRB_look\":{\"look\":${f.look(how.text().graph())},\"across\":4,\"numbers\":${numbers_of(numbers)}$slots}}}"))
+            l.materials.push(parsed("{\"name\":\"box impostor\",\"alphaMode\":\"${if how.shown == BLENDED { "BLEND" } else { "MASK" }}\",\"pbrMetallicRoughness\":{},\"emissiveFactor\":[1,1,1],\"extensions\":{\"BRB_look\":{$stands\"look\":${f.look(how.text().graph())},\"across\":4,\"numbers\":${numbers_of(numbers)}$slots}}}"))
             parts[k] = cubes(mut l, mut b, buffer, numbers, STRIDE, material)
+            if surface is .Some(s) {
+                let more = l.materials.len()
+                let kind = if how.shown != CUTOUT { "BLEND" } else if how.planes { "MASK" } else { "OPAQUE" }
+                l.materials.push(parsed("{\"name\":\"surface of a box impostor\",\"alphaMode\":\"$kind\",\"pbrMetallicRoughness\":{},\"emissiveFactor\":[1,1,1],\"extensions\":{\"BRB_look\":{\"stands\":$WITH_RAYS,\"look\":${f.look(how.surface().graph())},\"across\":4,\"numbers\":${numbers_of(numbers)}$slots}}}"))
+                parts.push(s.write(mut l, mut b, buffer, more))
+            }
             mine = true
         }
         // better levels of the mesh would take the place of the cubes

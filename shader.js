@@ -128,7 +128,8 @@ fn soft1(uv:vec2f,l:f32)->vec4f{let size=vec2f(textureDimensions(behind,i32(l)))
  let o=(vec4f(b.x-.5,b.x+1.5,b.y-.5,b.y+1.5)+vec4f(x.yw,y.yw)/s)/size.xxyy;let sx=s.x/(s.x+s.y);let sy=s.z/(s.z+s.w);
  return mix(mix(textureSampleLevel(behind,smooth_,o.yw,l),textureSampleLevel(behind,smooth_,o.xw,l),sx),mix(textureSampleLevel(behind,smooth_,o.yz,l),textureSampleLevel(behind,smooth_,o.xz,l),sx),sy);}
 fn soft(uv:vec2f,l:f32)->vec4f{return mix(soft1(uv,floor(l)),soft1(uv,ceil(l)),fract(l));}
-fn cloth(nv:f32,r:f32)->f32{let i=1./(r+.1);return saturate(exp((-1.9362+r*1.0678+r*r*.4573-i*.8469)*nv+(-.6014+r*.5538-r*r*.4670-i*.1255)));}
+// how much of even light sheen sends back, fitted to the glTF specification's formula. three.js has a simpler one, up to a third darker
+fn cloth(nv:f32,q:f32)->f32{let r=max(q,.1);let i=1./r;return min(exp((-.5622+.0247*r+.3958*r*r+.1388*i)+nv*((-1.7019+1.599*r-1.2899*r*r-1.3226*i)+nv*((4.1232-4.0049*r+1.4636*r*r+.3471*i)+nv*(-2.1262+3.9642*r-1.8304*r*r-1.0416*i)))),1.);}
 `:""}${every?`fn fresnel(f0:vec3f,f90:f32,x:f32)->vec3f{let k=exp2((-5.55473*x-6.98316)*x);return f0*(1.-k)+f90*k;}
 // a: roughness squared, along and across the brush
 fn gloss(n:vec3f,v:vec3f,l:vec3f,rough:f32,f:vec3f${brushed?",T:vec3f,B:vec3f,along:f32":""})->vec3f{let a=sq(max(rough,.045));let h=normalize(l+v);let nl=saturate(dot(n,l));let nv=saturate(dot(n,v));let nh=saturate(dot(n,h));
@@ -207,7 +208,9 @@ ${brushed?` // T: along the brush
   diffuse=diffuse*straight+(light(-n,1.)*ao*veil+light(n,1.)*ao*stain${cloudy?"+got":""})*(1.-plastic);}`:""}
  ${brushed?"var bent=n;if(brush>0.){bent=normalize(mix(normalize(cross(cross(B,v),B)),n,sq(sq(1.-brush*(1.-rough)))));}":""}var shine=mirror(v,${brushed?"bent":"n"},rough)*mix(plastic,scatter(${film?"f2":"base.rgb"},f90,d),metal);
 ${large?` let sheen=num3(m+28u)${has(12)?"*select(vec3f(1.),c12.rgb,(on&4096u)!=0u)":""};let most=max(max(sheen.r,sheen.g),sheen.b);var fuzz=vec3f(0.);
- if(most>0.){let k=cloth(nv,clamp(num(m+31u)${has(13)?"*select(1.,c13.a,(on&8192u)!=0u)":""},.0001,1.));fuzz=light(n,1.)*ao*sheen*k;diffuse*=1.-most*k;shine*=1.-most*k;}
+ if(most>0.){let woven=clamp(num(m+31u)${has(13)?"*select(1.,c13.a,(on&8192u)!=0u)":""},.0001,1.);let k=cloth(nv,woven);
+  // cloth throws light back, so the smoother it is, the more its light comes from the side of the eye
+  fuzz=light(normalize(n+(1.-woven)*(v-n*dot(n,v))),1.)*ao*sheen*k;diffuse*=1.-most*k;shine*=1.-most*k;}
 `:""}${retro?` // light that goes back to where it comes from is a reflection for an eye on the other side of the normal
  var turned=0.;let vr=reflect(-v,n);if((flags&4096u)!=0u){turned=saturate(num(m+222u)${has(19)?"*select(1.,c19.r,(on&524288u)!=0u)":""});let nr=${brushed?"select(n,normalize(mix(normalize(cross(cross(B,vr),B)),n,sq(sq(1.-brush*(1.-rough))))),brush>0.)":"n"};shine=mix(shine,mirror(vr,nr,rough)*mix(plastic,scatter(${film?"f2":"base.rgb"},f90,d),metal),turned);}
 `:""} shine*=bounce(hidden(ao,nv,rough),blended);

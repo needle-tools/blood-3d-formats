@@ -17,6 +17,8 @@ pub const SLOTS: u64 = 20
 pub const TEXTURES: u64 = 224
 /// Word of a material that says which shader of its own it has, from 1 on. After it: where the numbers of that start in the plan, and how many there are
 pub const LOOK: u64 = 244
+/// Word of a material that says when it is drawn: always (0), only with rays (1), or only without them (2). Impostors have one of each kind
+pub const STANDS: u64 = 248
 /// In place of a buffer: bytes that the host puts together, from sparse accessors.
 pub const VIRTUAL: u32 = 0xfffffffe
 /// In place of a number: there is none.

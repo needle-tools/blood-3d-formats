@@ -163,12 +163,20 @@ await test("Needle's impostors",async()=>{const r=await createRenderer(dev,{form
  // the same object in every layout, so the pictures are nearly the same
  const one=await look(await octahedral());for(const [n,o] of Object.entries({full:{mapping:"full",frames:6},compact:{compact:true},"without steps":{steps:0}})){const p=db(one,await look(await octahedral(o)));if(!(p>20))bad.push(n+": "+p+" dB")}
  await look(await octahedral({sdf:true}));await look(await octahedral({mapping:"single"}));await look(await octahedral({glow:true}));await look(await octahedral({compact:true,glow:true}));
- // boxes and voxels of the same object. Voxels without a wish of the file stay a mesh
+ need(!bad.length,bad.join("; "));r.dispose()});
+await test("Needle's boxes",async()=>{const r=await createRenderer(dev,{format}),bad=[],near=view.slice();near[14]=-4;await r.loadLighting(sky());const look=async(b,notes=0,o={})=>{const m=await r.load(b);await m.complete;if(m.notes.length!==notes)bad.push(m.notes.length+" notes: "+m.notes);const x=await shot(r,m,{view:near,eye:[0,0,4],...o});m.dispose();return x};
+ const one=await look(await octahedral());
+ // the same object once more, so the pictures are nearly the same
+ // a mode that isn't known
+ await look(await sides({raySteps:7}),1);
  for(const [n,o,least] of [["box",{},24],["box, planes",{depthMode:"projection"},12],["box, smooth",{interpolation:"smooth"},24],["box, dithered",{transparency:"dithered"},24],["box, blended",{alphaMode:"blend"},14]]){const p=db(one,await look(await sides(o)));if(!(p>least))bad.push(n+": "+p+" dB")}
+ need(!bad.length,bad.join("; "));r.dispose()});
+await test("Needle's voxels",async()=>{const r=await createRenderer(dev,{format}),bad=[],near=view.slice();near[14]=-4;await r.loadLighting(sky());const look=async(b,notes=0,o={})=>{const m=await r.load(b);await m.complete;if(m.notes.length!==notes)bad.push(m.notes.length+" notes: "+m.notes);const x=await shot(r,m,{view:near,eye:[0,0,4],...o});m.dispose();return x};
+ const one=await look(await octahedral());
+ // without a wish of the file they stay a mesh
  for(const mode of [undefined,"geometry","vertex-snap","raycast","screen-pixels"])for(const sparse of [true,false]){const p=db(one,await look(await voxels({sparse,display:mode&&{mode,pixelSize:2}})));if(!(p>14))bad.push(mode+": "+p+" dB")}
  await look(await voxels({shell:false,display:{mode:"raycast"}}));
- // a mode that isn't known
- await look(await sides({raySteps:7}),1);need(!bad.length,bad.join("; "));r.dispose()});
+ need(!bad.length,bad.join("; "));r.dispose()});
 // ---- NEEDLE_progressive
 const pictures=async(...s)=>Promise.all(s.map(async size=>({size,bytes:await file(size,size,PNG,1)}))),near=(z=3)=>({view:new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,-z,1]),eye:[0,0,z]});
 /** draws until no better level is on its way */
