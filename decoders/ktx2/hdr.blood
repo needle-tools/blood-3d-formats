@@ -1,0 +1,83 @@
+namespace brb_ktx2
+
+// Levels with HDR blocks: as other blocks or as pixels
+
+@inline(always)
+priv fn load_two(d: [u8], at: u64) -> Two { Two { lo: std.bytes.load_u64_le(d, at), hi: std.bytes.load_u64_le(d, at + 8) } }
+@inline(always)
+priv fn save_two(mut d: [u8], at: u64, b: Two) { std.bytes.store_u64_le_slice(mut d, at, b.lo); std.bytes.store_u64_le_slice(mut d, at + 8, b.hi) }
+
+/// `n` blocks of ASTC HDR as BC6H
+@overflow(wrap)
+pub fn astc_to_bc6h(src: [u8], n: u64, mut out: [u8], at: u64) { for i in 0..n { save_two(mut out, at + i * 16, astc_to_bc6h_block(load_two(src, i * 16))) } }
+
+/// The bits of half floats of all pixels of a block, by channel. kind: ASTC_HDR, BC6H or BC6H_SIGNED
+@inline(always)
+priv fn hdr_block(b: Two, kind: u32, mut out: [[i32; 16]; 4]) { if kind == ASTC_HDR { astc_pixels(b, mut out) } else { bc6h_pixels(b, kind == BC6H_SIGNED, mut out) } }
+
+/// The nearest color with a shared exponent, from half floats without a sign
+@inline(always)
+@overflow(wrap)
+priv fn rgb9e5(r: i32, g: i32, b: i32) -> u32 {
+    let most = std.num.max(r, std.num.max(g, b))
+    if most <= 0 { return 0 }
+    // halves as whole numbers of 2^-24: the exponent of the largest one decides
+    let e = std.num.max(most >> 10, 1) - 15 + 1
+    let v = [r, g, b]
+    for t in 0..2u64 {
+        // this many bits are cut off: 2^(e - 9) is one step
+        let o: u32 = ((e + 15).to_u32()) << 27
+        let over = false
+        for c in 0..3u64 {
+            let x = v[c]
+            let k = x >> 10
+            let m = if k == 0 { (x & 1023).to_u64() } else { ((x & 1023) | 1024).to_u64() << (k - 1).to_u64() }
+            let cut = (e + 15).to_u64()
+            let q = (m + (1u64 << (cut - 1))) >> cut
+            if q > 511 { over = true }
+            o = o | (std.num.min(q, 511u64).to_u32() << (c * 9).to_u32())
+        }
+        if !over || e == 16 { return o }
+        e += 1
+    }
+    0
+}
+/// Not negative, and neither infinite nor not a number
+@inline(always)
+priv fn light(h: u16) -> i32 { let x = h.to_i32(); if x > 0x7fff || x > 0x7c00 { 0 } else if x == 0x7c00 { 0x7bff } else { x } }
+/// n pixels of RGBA16F
+@overflow(wrap)
+priv fn floats_to_rgb9e5(src: [u8], n: u64, mut out: [u8], at: u64) {
+    for i in 0..n / 4 * 4 { if i * 8 + 8 <= src.len() { std.bytes.store_u32_le_slice(mut out, at + i * 4, rgb9e5(light(std.bytes.load_u16_le(src, i * 8)), light(std.bytes.load_u16_le(src, i * 8 + 2)), light(std.bytes.load_u16_le(src, i * 8 + 4)))) } }
+}
+
+/// A level of `faces` pictures with w x h pixels as something else. kind: what it is
+@overflow(wrap)
+priv fn hdr_level(src: [u8], kind: u32, w: u64, h: u64, faces: u64, to: u32, mut out: [u8], at: u64) {
+    let across = (w + 3) / 4
+    let down = (h + 3) / 4
+    let p = [[0i32; 16]; 4]
+    for f in 0..faces { for y in 0..down { for x in 0..across {
+        let n = (f * down + y) * across + x
+        if kind == RGBA16F {
+            for i in 0..16u64 {
+                // the last pixels fill what is left of the blocks at the edges
+                let q = ((f * h + std.num.min(y * 4 + (i >> 2), h - 1)) * w + std.num.min(x * 4 + (i & 3), w - 1)) * 8
+                for c in 0..3u64 { p[c][i] = light(std.bytes.load_u16_le(src, q + c * 2)) }
+            }
+        } else {
+            hdr_block(load_two(src, n * 16), kind, mut p)
+            if kind == BC6H_SIGNED && to != RGBA16F { for c in 0..3u64 { for i in 0..16u64 { if p[c][i] > 0x7fff { p[c][i] = 0 } } } }
+        }
+        if to == ASTC_HDR { save_two(mut out, at + n * 16, encoded_astc(p)) }
+        else if to == BC6H { save_two(mut out, at + n * 16, encoded6(cells6(p))) }
+        else {
+            let start = ((f * down + y) * 4 * across + x) * 4
+            for i in 0..16u64 {
+                let q = start + (i >> 2) * across * 4 + (i & 3)
+                if to == RGB9E5 { std.bytes.store_u32_le_slice(mut out, at + q * 4, rgb9e5(p[0][i], p[1][i], p[2][i])) }
+                else { std.bytes.store_u64_le_slice(mut out, at + q * 8, p[0][i].to_u64() | (p[1][i].to_u64() << 16) | (p[2][i].to_u64() << 32) | (p[3][i].to_u64() << 48)) }
+            }
+        }
+    } } }
+}

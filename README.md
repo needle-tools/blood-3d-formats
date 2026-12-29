@@ -72,7 +72,7 @@ Each folder also has a `cabi` package, which exports the same functions for C an
 
 - **Geometry:** all kinds of primitives, sparse and quantized data, instances, skins with up to eight joints per vertex, morph targets, Draco and meshopt compression, Gaussian splats.
 - **Materials:** metal and roughness, specular and glossiness, clear coat, sheen, transmission, volume, dispersion, iridescence, anisotropy, diffuse transmission, volume scattering, retroreflection and unlit.
-- **Textures:** JPEG, PNG, WebP and KTX2, compressed on the GPU with WebGPU. Lighting comes from `.hdr` and `.exr` files.
+- **Textures:** JPEG, PNG, WebP and KTX2, compressed on the GPU with WebGPU. Lighting comes from `.hdr` and `.exr` files, or from KTX2 files with a prefiltered environment.
 - **Animations:** nodes, skins and morph targets, and with `KHR_animation_pointer` also materials, lights, cameras and visibility.
 - **Effects:** flames, ice, outlines and nine more with `NEEDLE_hull_effect`, and impostors: octahedral (`NEEDLE_mesh_impostor`), boxes (`NEEDLE_box_impostor`) and voxels (`NEEDLE_pixel_impostor`).
 - **Scenes:** several models in one picture, clones, up to 16 lights with shadows, cameras, variants and scenes of a file.

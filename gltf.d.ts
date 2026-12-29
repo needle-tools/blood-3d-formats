@@ -127,7 +127,7 @@ export interface Renderer {
     scene?: string | number | null}): Promise<Model>;
   /** one model, or several in one picture */
   render(model: Model | Model[], options: RenderOptions): void;
-  /** light and reflections from a .hdr or .exr file, or the light that comes with the file of a model (see Model.hasLighting). Loading a model doesn't change the lighting by itself */
+  /** light and reflections from a .hdr or .exr file, a KTX2 file with a prefiltered environment, or the light that comes with the file of a model (see Model.hasLighting). Loading a model doesn't change the lighting by itself */
   loadLighting(source: string | URL | Bytes | Model, options?: {quick?: boolean}): Promise<void>;
   setLighting(environment: HDREnvironment | null): void;
   /** also disposes all models and the lighting */

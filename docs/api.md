@@ -88,7 +88,7 @@ After a lost device, `render()` does nothing. Create a new device and a new rend
 
 ## Lighting
 
-`renderer.loadLighting()` takes a `.hdr` or `.exr` file. Some models bring their own surroundings (`EXT_lights_image_based`). To use them, pass the model:
+`renderer.loadLighting()` takes a `.hdr` or `.exr` file, or a KTX2 file with an environment that is already prefiltered for three.js. Some models bring their own surroundings (`EXT_lights_image_based`). To use them, pass the model:
 
 ```js
 const model = await renderer.load("room.glb");

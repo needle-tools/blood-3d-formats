@@ -10,9 +10,10 @@ const FORMATS=g=>({"rgba8unorm":[g.RGBA8,g.RGBA,g.UNSIGNED_BYTE,4],"rgba8unorm-s
  "rgba16float":[g.RGBA16F,g.RGBA,g.HALF_FLOAT,8],"rgb9e5ufloat":[g.RGB9_E5,g.RGB,g.UNSIGNED_INT_5_9_9_9_REV,4],"r32float":[g.R32F,g.RED,g.FLOAT,4],"rgba32float":[g.RGBA32F,g.RGBA,g.FLOAT,16],"r32uint":[g.R32UI,g.RED_INTEGER,g.UNSIGNED_INT,4],
  "depth16unorm":[g.DEPTH_COMPONENT16],"depth24plus":[g.DEPTH_COMPONENT24],"depth32float":[g.DEPTH_COMPONENT32F]});
 // blocks of 4 x 4 pixels, for textures in KTX2 files. Their fourth word: bytes of a block
-function blocks(g,formats){const has={},add=(name,ext,list)=>{const x=g.getExtension(ext);if(x)for(const [f,k,n] of list)formats[f]=[x[k],0,0,n,true];has[name]=!!x};
+function blocks(g,formats){const has={},add=(name,ext,list)=>{const x=g.getExtension(ext);if(x)for(const [f,k,n] of list)formats[f]=[x[k],0,0,n,true];has[name]=!!x;return x};
+ add("bc6h","EXT_texture_compression_bptc",[["bc6h-rgb-ufloat","COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT_EXT",16]]);
  add("bc7","EXT_texture_compression_bptc",[["bc7-rgba-unorm","COMPRESSED_RGBA_BPTC_UNORM_EXT",16],["bc7-rgba-unorm-srgb","COMPRESSED_SRGB_ALPHA_BPTC_UNORM_EXT",16]]);
- add("astc","WEBGL_compressed_texture_astc",[["astc-4x4-unorm","COMPRESSED_RGBA_ASTC_4x4_KHR",16],["astc-4x4-unorm-srgb","COMPRESSED_SRGB8_ALPHA8_ASTC_4x4_KHR",16]]);
+ add("astc","WEBGL_compressed_texture_astc",[["astc-4x4-unorm","COMPRESSED_RGBA_ASTC_4x4_KHR",16],["astc-4x4-unorm-srgb","COMPRESSED_SRGB8_ALPHA8_ASTC_4x4_KHR",16]])?.getSupportedProfiles().includes("hdr")&&add("astcHdr","WEBGL_compressed_texture_astc",[["astc-4x4-hdr","COMPRESSED_RGBA_ASTC_4x4_KHR",16]]);
  add("etc2","WEBGL_compressed_texture_etc",[["etc2-rgb8unorm","COMPRESSED_RGB8_ETC2",8],["etc2-rgb8unorm-srgb","COMPRESSED_SRGB8_ETC2",8],["etc2-rgba8unorm","COMPRESSED_RGBA8_ETC2_EAC",16],["etc2-rgba8unorm-srgb","COMPRESSED_SRGB8_ALPHA8_ETC2_EAC",16]]);return has}
 const USAGE={INDEX:16,COPY_DST:8,UNIFORM:64,STORAGE:128,COPY_SRC:4,MAP_READ:1,MAP_WRITE:2,VERTEX:32},TEXTURE={COPY_SRC:1,COPY_DST:2,TEXTURE_BINDING:4,STORAGE_BINDING:8,RENDER_ATTACHMENT:16};
 const COMPARE=["never","less","equal","less-equal","greater","not-equal","greater-equal","always"],WRAP={"repeat":"REPEAT","clamp-to-edge":"CLAMP_TO_EDGE","mirror-repeat":"MIRRORED_REPEAT"};

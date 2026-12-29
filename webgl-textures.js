@@ -4,7 +4,7 @@
 import {createPool} from "./textures/pool.js";
 import {parsePng} from "./textures/png.js";
 import {imageSize,unturned} from "./textures/size.js";
-import {isKtx2,parseKtx2,ktx2Target,readKtx2} from "./textures/ktx2.js";
+import {isKtx2,parseKtx2,ktx2Target,readKtx2,environmentLayout,readEnvironment} from "./textures/ktx2.js";
 import {parseHdr} from "./textures/hdr-file.js";
 import {environment,directions,SAMPLES} from "./textures/env.js";
 
@@ -71,7 +71,7 @@ export async function textures(dev,{assets,workers,memory}={}){
    const n=size();used+=n;t.drop.push(()=>{used-=n});return{texture:t,width:t.width,height:t.height,path:"browser"}}finally{s.close?.()}})}
 
  /** Blocks with the levels of the file. One level alone would flicker from afar, so that becomes pixels, for which WebGL makes the others */
- async function ktx2(bytes,{srgb=false,alpha=true}={}){return turn(async()=>{over();const k=parseKtx2(bytes),lone=k.levels===1&&Math.max(k.W,k.H)>4;let to=lone&&k.kind>=5?null:ktx2Target(k,has);const {levels,alpha:a}=await readKtx2(pool,bytes,k,{to,srgb,alpha});over();
+ async function ktx2(bytes,{srgb=false,alpha=true,environment}={}){return turn(async()=>{over();const k=parseKtx2(bytes);if(environment)return prefiltered(bytes,k);if(k.hdr||k.faces>1)throw Error("HDR and cube maps in KTX2 files are only used as light with WebGL");const lone=k.levels===1&&Math.max(k.W,k.H)>4;let to=lone&&k.kind>=5?null:ktx2Target(k,has);const {levels,alpha:a}=await readKtx2(pool,bytes,k,{to,srgb,alpha});over();
   const format=(to?{bc7:"bc7-rgba-unorm",astc:"astc-4x4-unorm",etc2:a?"etc2-rgba8unorm":"etc2-rgb8unorm"}[to]:"rgba8unorm")+(srgb?"-srgb":""),[internal,gf,type,one]=formats[format];
   // leave out what is too large for the device or, when memory runs low, for the page
   const size=s=>levels.slice(s).reduce((n,l)=>n+l.data.length,0)*(lone&&!to?4/3:1);let skip=0;while(skip<levels.length-1&&(Math.max(levels[skip].width,levels[skip].height)>most||to&&((levels[skip].width|levels[skip].height)&3)===0&&used+size(skip)>room&&((levels[skip+1].width|levels[skip+1].height)&3)===0))skip++;
@@ -80,6 +80,10 @@ export async function textures(dev,{assets,workers,memory}={}){
   if(all>levels.length-skip)g.generateMipmap(g.TEXTURE_2D);const n=size(skip);used+=n;t.drop.push(()=>{used-=n});return{texture:t,width,height,path:"cpu"}})}
 
  // ---- light
+ async function prefiltered(bytes,k){if(!environmentLayout(k))throw Error("this KTX2 file isn't a prefiltered environment");const to=ktx2Target({...k,W:4,H:4},has),{levels,size}=await readEnvironment(pool,bytes,k,{layout:"flat",to});over();
+  const {width,height}=levels[0],format={bc6h:"bc6h-rgb-ufloat",astcHdr:"astc-4x4-hdr"}[to]??"rgb9e5ufloat",[internal,gf,type]=formats[format];if(height>most)throw Error("the light is larger than this GPU allows");const t=dev.createTexture({size:[width,height],format,mipLevelCount:levels.length,usage:6});edit(t);
+  levels.forEach(({data,width:w,height:h},l)=>to?g.compressedTexSubImage2D(g.TEXTURE_2D,l,0,0,w,h,internal,data):g.texSubImage2D(g.TEXTURE_2D,l,0,0,w,h,gf,type,new Uint32Array(data.buffer,data.byteOffset,data.length/4)));
+  return{width:k.W,height:k.H,hdr:true,path:"cpu",environment:{texture:t,size,levels:levels.length}}}
  const programs=new Map(),program=code=>{let p=programs.get(code);if(!p){const x=g.createProgram();for(const [t,c] of [[g.VERTEX_SHADER,SCREEN],[g.FRAGMENT_SHADER,code]]){const s=g.createShader(t);g.shaderSource(s,c);g.compileShader(s);g.attachShader(x,s);g.deleteShader(s)}g.linkProgram(x);programs.set(code,p={x,done:false})}return p};
  const parallel=g.getExtension("KHR_parallel_shader_compile"),ready=async code=>{const p=program(code);if(p.done)return p.x;while(parallel&&!g.isContextLost()&&!g.getProgramParameter(p.x,parallel.COMPLETION_STATUS_KHR))await new Promise(r=>setTimeout(r,3));over();if(!g.getProgramParameter(p.x,g.LINK_STATUS))throw Error("a shader doesn't compile: "+g.getAttachedShaders(p.x).map(s=>g.getShaderInfoLog(s)).join(" ")+g.getProgramInfoLog(p.x));p.done=true;return p.x};
  const {plan}=environment({dev:{limits:dev.limits,createSampler(){}},layout(){}});

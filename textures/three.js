@@ -4,7 +4,8 @@ import {Cache,CompressedCubeTexture,CompressedTexture,CubeReflectionMapping,Data
 import {createTextureLoader,requiredFeatures,requiredLimits,workerPool} from "./index.js";
 import {firstEncoder} from "./first.js";
 import {unturned} from "./size.js";
-import {parseKtx2,ktx2Target,readKtx2} from "./ktx2.js";
+import {isKtx2,parseKtx2,ktx2Target,readKtx2} from "./ktx2.js";
+import {hdrTexture} from "./ktx2-three.js";
 
 /** A texture of WebGPURenderer. Clones share the GPU texture; it is freed when all that were rendered are disposed, and can't be used again then. */
 export class GPUCompressedTexture extends ExternalTexture{
@@ -70,7 +71,7 @@ async function connect(renderer,options,pool){
  return{loader,device:dev,...E&&{compiling:()=>0,end:()=>E.dispose(),first:async(b,o)=>readBack(dev,(await E.load(b,o)).texture,FORMATS[format==="bc7"?"bc7":"astc4x4"],4,FirstTexture)},hdr,warmHdr:()=>hdr&&loader.warmupHdr({environment:true,blocks:true}),load:async(bytes,o)=>readBack(dev,(await loader.load(bytes,red?o:{...o,channels:4})).texture,f,block)}}
 // A KTX2 file whose blocks three.js takes as they are, for WebGL, for pages without WebGPU, and for pictures that are both colour and data. pool: for its worker.
 // null: the texture loader has to do more with it, if more() finds one
-async function ktx2(renderer,pool,bytes,{alpha,transfer},more){const k=parseKtx2(bytes);if(renderer.isWebGPURenderer)await renderer.init();
+async function ktx2(renderer,pool,bytes,{alpha,transfer},more){const k=parseKtx2(bytes);if(k.hdr||k.faces>1)throw Error("a glTF file can't use HDR pictures and cube maps");if(renderer.isWebGPURenderer)await renderer.init();
  const has={};for(const [f,feature,x] of [["bc7","bc","EXT_texture_compression_bptc"],["astc","astc","WEBGL_compressed_texture_astc"],["etc2","etc2","WEBGL_compressed_texture_etc"]])has[f]=renderer.isWebGPURenderer?!!renderer.hasFeature("texture-compression-"+feature):!!renderer.getContext().getExtension(x);
  const lone=k.levels===1&&Math.max(k.W,k.H)>4;let to=ktx2Target(k,has);
  // sides that aren't multiples of 4 stay as they are only without compression
@@ -87,26 +88,28 @@ function link(renderer,options){let all=links.get(renderer);if(!all)links.set(re
  const key=!options?[...all.keys()].at(-1)??"{}":Object.values(options).some(x=>typeof x==="function")?Symbol():JSON.stringify(options);let l=all.get(key);
  if(!l){let p,workers;const pool=()=>workers??=workerPool(options),open=()=>{const mine=p=connect(renderer,options??{},pool).then(g=>{g?.device.lost.then(()=>{if(p===mine&&!renderer.isWebGPURenderer)p=null});return g},e=>{console.warn("compressedTextures: off,",e.message??e);return null});return mine};
   l={users:0,pool,get:()=>p??open(),async close(){if(--l.users)return;all.delete(key);const g=await p;g?.end?.();g?.loader.dispose();workers?.dispose();if(!renderer.isWebGPURenderer)g?.device.destroy()}};all.set(key,l)}
- l.users++;let on=true;return{get:()=>on?l.get():Promise.resolve(null),pool:l.pool,on:()=>on,close:async()=>{if(on){on=false;await l.close()}}}}
+ l.users++;let on=true;return{renderer,get:()=>on?l.get():Promise.resolve(null),pool:l.pool,on:()=>on,close:async()=>{if(on){on=false;await l.close()}}}}
 
 /**
  * Takes the place of HDRLoader and EXRLoader: new CompressedHDRLoader(renderer).loadAsync("sky.hdr"). The texture is BC6H, ASTC HDR (WebGL) or, with WebGPU
  * on devices without BC6H, RGB9E5. Files and devices it can't handle go to the loaders of three.js. mips: off as in those, because they show a seam in
- * equirectangular images.
+ * equirectangular images. KTX2 files with HDR pictures or cube maps go to the GPU as they are, or with their blocks converted, also without WebGPU. They keep their own
+ * levels and orientation.
  */
 export class CompressedHDRLoader extends Loader{
  constructor(renderer,{manager,mips=false}={}){super(manager);this.mips=mips;this.link=link(renderer);this.link.get().then(g=>g?.warmHdr()).catch(()=>{})}
  load(url,onLoad,onProgress,onError){(async()=>{const full=LoaderUtils.resolveURL(url,this.path),bytes=await(await request(full,this)).arrayBuffer();return this.parse(bytes)})().then(onLoad,onError??(e=>console.error(e)))}
  /** frees workers and memory, unless a plugin of the same renderer still needs them. Later files go to the loaders of three.js */
  dispose(){return this.link.close()}
- /** ArrayBuffer of a .hdr or .exr file -> Promise<Texture> */
- parse(buffer){return this.read(buffer,false).then(x=>x[0])}
+ /** ArrayBuffer of a .hdr, .exr or .ktx2 file -> Promise<Texture> */
+ parse(buffer){const b=new Uint8Array(buffer);return isKtx2(b)?hdrTexture(this.link.renderer,this.link.pool(),b):this.read(buffer,false).then(x=>x[0])}
  /**
   * {background, environment} of a .hdr or .exr file: the picture, and a cube map for scene.environment that is already blurred for every roughness, which
   * three.js otherwise does in its first frame. Where the loader can't make one, environment is the picture as well.
+  * A prefiltered environment in a KTX2 file is both.
   */
  async loadEnvironmentAsync(url){const full=LoaderUtils.resolveURL(url,this.path);return this.parseEnvironment(await(await request(full,this)).arrayBuffer())}
- async parseEnvironment(buffer){const [background,cube]=await this.read(buffer,true);background.mapping=EquirectangularReflectionMapping;return{background,environment:cube??background}}
+ async parseEnvironment(buffer){if(isKtx2(new Uint8Array(buffer))){const t=await this.parse(buffer);return{background:t,environment:t}}const [background,cube]=await this.read(buffer,true);background.mapping=EquirectangularReflectionMapping;return{background,environment:cube??background}}
  async read(buffer,environment){const gpu=await this.link.get();let t,c;
   if(gpu?.hdr)try{t=await gpu.hdr(new Uint8Array(buffer),{mips:this.mips,flipY:true,environment});if(environment)[t,c]=t}catch(e){console.warn("CompressedHDRLoader: left to three.js,",e.message??e)}
   if(!t){const exr=new Uint8Array(buffer,0,1)[0]!==0x23,M=exr?await import("three/addons/loaders/EXRLoader.js"):await import("three/addons/loaders/HDRLoader.js"),d=new M[exr?"EXRLoader":"HDRLoader"]().parse(buffer);t=new DataTexture(d.data,d.width,d.height,d.format,d.type);t.flipY=!exr;t.generateMipmaps=this.mips;t.needsUpdate=true}

@@ -23,7 +23,7 @@ Code for special files is only downloaded when a file needs it.
 | `gltf.wasm` | 298 KB | 115 KB | Every file |
 | `draco.wasm` | 163 KB | 62 KB | Draco |
 | `meshopt.wasm` | 38 KB | 11 KB | meshopt |
-| `ktx2.wasm` | 327 KB | 105 KB | KTX2 |
+| `ktx2.wasm` | 451 KB | 150 KB | KTX2 |
 | `image-light.wasm` | 19 KB | 7 KB | Light that comes with a file |
 | `splats.wasm` | 18 KB | 8 KB | Gaussian splats |
 | `effects.wasm` | 458 KB | 186 KB | Effects and impostors |
@@ -32,7 +32,7 @@ Code for special files is only downloaded when a file needs it.
 
 - **Draco:** the decoder gives exactly the same values as Google's. It only reads triangles, not strips. Large models can block the page for a moment, see [measurements.md](measurements.md#unpacking-geometry).
 - **meshopt:** all modes and filters, written from the text of the extensions. If a file also has an uncompressed copy in a buffer of its own, that one isn't downloaded.
-- **KTX2:** UASTC becomes ASTC without loss, or BC7. ETC1S becomes ETC2 or BC7. If a texture also has an image of another kind, the KTX2 file is used.
+- **KTX2:** UASTC becomes ASTC without loss, or BC7. ETC1S becomes ETC2 or BC7. If a texture also has an image of another kind, the KTX2 file is used. HDR and cube maps only work for the lighting: UASTC HDR becomes BC6H, or stays as it is in WebGL where the device has ASTC HDR.
 
 ## Gaussian splats
 

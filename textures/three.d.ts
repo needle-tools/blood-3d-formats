@@ -15,14 +15,14 @@ export function compressedTextures(renderer: object, options?: TextureLoaderOpti
   /** resolves when all textures loaded so far have their final quality. Draw again then, unless you do so all the time */
   readonly complete: Promise<void>;
 };
-/** Takes the place of HDRLoader and EXRLoader; gives BC6H, ASTC HDR or RGB9E5 textures, and those of three.js where that isn't possible */
+/** Takes the place of HDRLoader and EXRLoader; gives BC6H, ASTC HDR or RGB9E5 textures, and those of three.js where that isn't possible. Also takes KTX2 files with HDR pictures, cube maps or prefiltered environments */
 export class CompressedHDRLoader extends Loader<Texture> {
   constructor(renderer: object, options?: {manager?: LoadingManager; mips?: boolean});
   load(url: string, onLoad: (texture: Texture) => void, onProgress?: (event: ProgressEvent) => void, onError?: (error: unknown) => void): void;
   parse(buffer: ArrayBuffer): Promise<Texture>;
   /** like dispose() of the plugin */
   dispose(): Promise<void>;
-  /** for scene.background and scene.environment. The environment is already blurred for every roughness, or the same texture as background where that isn't possible */
+  /** for scene.background and scene.environment. The environment is already blurred for every roughness, or the same texture as background where that isn't possible. A prefiltered environment in a KTX2 file is both */
   loadEnvironmentAsync(url: string): Promise<{background: Texture; environment: Texture}>;
   parseEnvironment(buffer: ArrayBuffer): Promise<{background: Texture; environment: Texture}>;
 }

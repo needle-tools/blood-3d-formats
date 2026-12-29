@@ -69,10 +69,10 @@ const ops={
  vp8(d){const n=d.z.length,p=load(d.z),W=d.mw*4,M=(W*d.mh+1)*4,m=room(mask,M),t=room(tabs,344064),c=room(aux,d.cap*4);let y0=0,e0=0;
   rows=(y,k)=>{if(y-y0<d.strip&&y<d.mh)return;const a=(y-y0)*W*4+4,b=(k-e0)*4,r=result({into:e0?null:d.into},a+b);r.set(u8(m+y0*W*4,a));r.set(u8(c+e0*4,b),a);postMessage({id:d.id,part:{from:y0,to:y,first:e0,mb:r.subarray(0,a),en:r.subarray(a),filter:new Uint32Array(e.memory.buffer,res,4)[2]}},[r.buffer]);y0=y;e0=k};
   try{if((e.brb_vp8(p,n+16,0,n,m,M/4,t,d.mw*12,c,d.cap,res,4)>>>0)===0xffffffff)throw Error("malformed VP8")}finally{rows=null}return[true]},
- // a KTX2 file -> its levels as blocks or pixels, one after the other. d.half: and level 1 as pixels, for files without it
+ // a KTX2 file -> its levels as blocks or pixels, one after the other. d.layout: a prefiltered environment in another layout. d.half: and level 1 as pixels, for files without it
  ktx2(d){if(!k2){k2=wasm(ktx2);k2.__wasm_call_ctors?.()}const n=d.z.length,mem=n=>{const p=k2.blood_alloc(n,16)>>>0;if(!p)throw Error("out of memory");return p},m=(p,n)=>new Uint8Array(k2.memory.buffer,p,n);
   const p=mem(n),got=[];try{m(p,n).set(d.z);const read=(size,f,into)=>{const q=mem(size);got.push([q,size]);const e=f(q);if(e)throw Error(e===1?"malformed KTX2":"this KTX2 file holds a format that isn't supported");const r=result({into},size);r.set(m(q,size));return r};
-   const b=read(d.size,q=>k2.brb_ktx2(p,n,0,d.to,d.flags,q,d.size),d.into),h=d.half&&read(d.half.size,q=>k2.brb_ktx2_half(p,n,d.flags&1,d.half.stride,q,d.half.size));return[{b,half:h},b.buffer,...h?[h.buffer]:[]]}
+   const b=read(d.size,q=>d.layout>=0?k2.brb_ktx2_environment(p,n,d.layout,d.to,q,d.size):k2.brb_ktx2(p,n,0,d.to,d.flags,q,d.size),d.into),h=d.half&&read(d.half.size,q=>k2.brb_ktx2_half(p,n,d.flags&1,d.half.stride,q,d.half.size));return[{b,half:h},b.buffer,...h?[h.buffer]:[]]}
   // after an error inside of the module its memory may be in any state
   catch(x){if(x instanceof WebAssembly.RuntimeError){k2=null;throw Error("malformed KTX2")}throw x}finally{if(k2){k2.blood_free(p,n);for(const [q,size] of got)k2.blood_free(q,size)}}},
  // WebP -> planar YUV (lossy, opaque) or RGBA

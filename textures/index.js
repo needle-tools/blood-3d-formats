@@ -7,7 +7,7 @@ import {parsePng,pngDecoder} from "./png.js";
 import {createPool} from "./pool.js";
 import {createInflater} from "./inflate.js";
 import {webpDecoder,parseWebp,arena} from "./webp.js";
-import {isKtx2,parseKtx2,ktx2Target,readKtx2} from "./ktx2.js";
+import {isKtx2,parseKtx2,ktx2Target,readKtx2,environmentLayout,readEnvironment} from "./ktx2.js";
 import {ASTC8} from "./astc8.js";
 import {redEncoder} from "./red.js";
 import {PAGES,PAGE,SLOT} from "./virtual.js";
@@ -270,7 +270,16 @@ export async function createTextureLoader(dev,{format,block="4x4",quality="best"
   const S=Math.max(64,Math.round(2**20/W/64)*64);x.strips=Math.ceil(H/S);x.fail=x.no;for(let y=0;y<H;y+=S)ready({kind:"strip",img:x,y,srgb:x.srgb,mips:x.mips,red:x.red,alpha:x.alpha,opaque:x.opaque,no:x.no,j:j(Math.min(S,H-y),y)},path).catch(x.no)}
  // KTX2: blocks from a worker, as the file has them or nearly so. Pixels only if the GPU has no format for them, or if mips are missing
  const has={bc7:format!=="astc"&&dev.features.has("texture-compression-bc"),astc:format!=="bc7"&&dev.features.has("texture-compression-astc"),etc2:format!=="bc7"&&dev.features.has("texture-compression-etc2")};
- async function ktx2(x,bytes){const k=parseKtx2(bytes),{W,H}=k,{srgb}=x,plain=(W|H)&3&&!x.tail&&(k.levels>1||!x.mips||Math.max(W,H)<4);let to=B8||x.tail?null:ktx2Target(k,has),half=0,p;
+ // HDR pictures and cube maps, all in the worker. WebGPU has no ASTC HDR. {float: true} is an environment without compression
+ async function light(x,bytes,k,{mips,environment}){const {W,H,faces,hdr}=k,bc6h=dev.features.has("texture-compression-bc"),{srgb}=x,layout=environmentLayout(k),flat=!!environment?.flat;
+  if(environment&&!layout)throw Error("this KTX2 file isn't a prefiltered environment");if(flat&&(H>W?H/4:W)*7.5>dev.limits.maxTextureDimension2D)throw Error("this environment is too large for the GPU as one texture");
+  let to=environment?.float?"float":ktx2Target(k,{...has,bc6h},true),r;const other=environment&&(flat||layout==="atlas");
+  decoding++;try{r=await(other?readEnvironment(pool,bytes,k,{layout:flat?"flat":"cube",to,own:x.own}):readKtx2(pool,bytes,k,{to,srgb,alpha:!x.opaque,mips,own:x.own}))}finally{decoding--;kick()}
+  const format=hdr?to==="float"?"rgba16float":to?r.signed?"bc6h-rgb-float":"bc6h-rgb-ufloat":"rgb9e5ufloat":(to?{bc7:"bc7-rgba-unorm",astc:"astc-4x4-unorm",etc2:r.alpha?"etc2-rgba8unorm":"etc2-rgb8unorm"}[to]:"rgba8unorm")+(srgb?"-srgb":""),blocks=to&&to!=="float",n=other&&flat?1:other?6:faces,{width:w,height:h}=r.levels[0];
+  checked(()=>{const texture=dev.createTexture({size:blocks?[w+3&~3,h+3&~3,n]:[w,h,n],mipLevelCount:r.levels.length,format,usage:TEX.sampled|TEX.dst|TEX.src});
+   r.levels.forEach(({data,width,height,row},mipLevel)=>dev.queue.writeTexture({texture,mipLevel},data,{bytesPerRow:row,rowsPerImage:data.length/row/n},[blocks?width+3&~3:width,blocks?height+3&~3:height,n]));pool.recycle(r.buffer);
+   x.ok({width:W,height:H,format,path:"cpu",...hdr&&{hdr:true},...environment?{environment:{texture,size:other?r.size:W,levels:r.levels.length}}:{texture,faces}})},()=>[x])}
+ async function ktx2(x,bytes){const k=parseKtx2(bytes);if(k.hdr||k.faces>1||x.light?.environment){if(x.tail)throw Error("only single pictures without HDR can be loaded in parts");return light(x,bytes,k,x.light)}const {W,H}=k,{srgb}=x,plain=(W|H)&3&&!x.tail&&(k.levels>1||!x.mips||Math.max(W,H)<4);let to=B8||x.tail?null:ktx2Target(k,has),half=0,p;
   // a file with one level: the encoder makes the others from half the pixels
   if(to&&x.mips&&k.levels===1&&Math.max(W,H)>4){if(ktx2Target(k,{[fmt]:true})===fmt){to=fmt;p=plan(W,H,true);half=p.lv[1].stride;encPipe(k.alpha&&!x.opaque?4:3).catch(()=>{});mipPipe().catch(()=>{})}else to=null}
   decoding++;let r;try{r=await readKtx2(pool,bytes,k,{to,srgb,alpha:!x.opaque,mips:x.mips,half,own:x.own})}finally{decoding--;kick()}
@@ -321,7 +330,7 @@ export async function createTextureLoader(dev,{format,block="4x4",quality="best"
   /** source: JPEG, PNG, WebP or KTX2 file as bytes, Blob, Response or URL. srgb: true for baseColor/emissive, false for normal/ORM. Do not change bytes before it resolves.
    *  alpha: false if nobody reads the alpha channel. The texture is then opaque, and its colours come out better.
    *  transfer: true gives the bytes away, which saves a copy. They have to be a whole ArrayBuffer, which is empty afterwards. */
-  async load(source,{mimeType,srgb=false,mips=true,transfer=!(source instanceof ArrayBuffer||ArrayBuffer.isView(source)),flipY,blocks,environment,channels=4,alpha=true}={}){const bytes=source instanceof Uint8Array?source:await bytesOf(source),own=transfer&&bytes.length===bytes.buffer.byteLength,mime=sniff(bytes)??mimeType;if(!mime)return Promise.reject(Error("unknown image type"));if(isHdr(mime))return request(x=>hdr().then(h=>h.load(bytes,{mips,flipY,blocks,environment})).then(x.ok,x.no));const size=fits(bytes,mime);return request(x=>{const y={...x,srgb,mips,own,red:channels===1&&!srgb&&!!redFormat,opaque:!alpha};return(size?onBrowser(y,bytes,mime,size):start(y,bytes,mime)).catch(x.no)})},
+  async load(source,{mimeType,srgb=false,mips=true,transfer=!(source instanceof ArrayBuffer||ArrayBuffer.isView(source)),flipY,blocks,environment,channels=4,alpha=true}={}){const bytes=source instanceof Uint8Array?source:await bytesOf(source),own=transfer&&bytes.length===bytes.buffer.byteLength,mime=sniff(bytes)??mimeType;if(!mime)return Promise.reject(Error("unknown image type"));if(isHdr(mime))return request(x=>hdr().then(h=>h.load(bytes,{mips,flipY,blocks,environment})).then(x.ok,x.no));const size=fits(bytes,mime);return request(x=>{const y={...x,srgb,mips,own,light:{mips,environment},red:channels===1&&!srgb&&!!redFormat,opaque:!alpha};return(size?onBrowser(y,bytes,mime,size):start(y,bytes,mime)).catch(x.no)})},
   /** A first look without any shader: a small version of an image as rgba8unorm with mipmaps, made by the workers, while load() still waits for its
    *  shaders. A quarter of the width and height, or all of it below 1024 pixels. {texture, width, height} */
   async small(source,{srgb=false}={}){const bytes=source instanceof Uint8Array?source:await bytesOf(source),mime=sniff(bytes);let r,w,h;

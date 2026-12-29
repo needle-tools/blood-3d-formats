@@ -16,11 +16,12 @@ export interface TextureLoaderOptions {
   /** more options for tuning: see API.md */
   [option: string]: unknown;
 }
-export type HDRFormat = "bc6h-rgb-ufloat" | "rgb9e5ufloat" | "astc-4x4-hdr";
+/** bc6h-rgb-float and rgba16float only come from KTX2 files */
+export type HDRFormat = "bc6h-rgb-ufloat" | "bc6h-rgb-float" | "rgb9e5ufloat" | "rgba16float" | "astc-4x4-hdr";
 export type ImageSource = string | URL | Response | Blob | ArrayBuffer | ArrayBufferView;
-export interface LoadedTexture {texture: GPUTexture; width: number; height: number; path: "gpu" | "cpu+gpu" | "cpu" | "browser"}
+export interface LoadedTexture {texture: GPUTexture; width: number; height: number; path: "gpu" | "cpu+gpu" | "cpu" | "browser"; /** KTX2 files with HDR or cube maps: 6 for a cube map, whose texture has six layers */ faces?: number; format?: GPUTextureFormat; hdr?: true}
 /** Radiance .hdr and OpenEXR files. ASTC HDR blocks come only as levels: WebGPU has no texture format for them, WebGL has */
-export interface LoadedHDR {texture?: GPUTexture; levels?: {data: Uint8Array; width: number; height: number}[]; width: number; height: number; format: HDRFormat; hdr: true; path: "cpu+gpu"; environment?: HDREnvironment}
+export interface LoadedHDR {texture?: GPUTexture; levels?: {data: Uint8Array; width: number; height: number}[]; width: number; height: number; format: HDRFormat; hdr: true; path: "cpu+gpu" | "cpu"; environment?: HDREnvironment}
 /** cube map, blurred for a roughness of 1-sqrt(1-l/(levels-1)) in level l. faces: the levels of each face, with blocks: true */
 export interface HDREnvironment {texture?: GPUTexture; faces?: {data: Uint8Array; width: number; height: number}[][]; size: number; levels: number}
 export interface TextureLoader {
@@ -28,8 +29,8 @@ export interface TextureLoader {
   readonly block: "4x4" | "8x8";
   /** srgb: true for colours, false (default) for normals, roughness and other data. channels: 1 if only red is used, which takes half the memory. alpha: false if the alpha channel is not used: the texture is then opaque, with better colours */
   load(source: ImageSource, options?: {srgb?: boolean; channels?: 1 | 4; alpha?: boolean; mips?: boolean; mimeType?: string; transfer?: boolean}): Promise<LoadedTexture>;
-  /** the same for .hdr and .exr files. flipY: first row at the bottom. blocks: compressed levels in memory, for WebGL, instead of a texture. environment: also a cube map for lighting */
-  load(source: ImageSource, options: {mips?: boolean; flipY?: boolean; blocks?: boolean; environment?: boolean}): Promise<LoadedHDR>;
+  /** the same for .hdr and .exr files. flipY: first row at the bottom. blocks: compressed levels in memory, for WebGL, instead of a texture. environment: also a cube map for lighting. A KTX2 file that is a prefiltered environment gives only that, without texture; {flat: true}: its faces below each other in one 2D texture, {flat: true, float: true}: without compression */
+  load(source: ImageSource, options: {mips?: boolean; flipY?: boolean; blocks?: boolean; environment?: boolean | {flat?: boolean; float?: boolean}}): Promise<LoadedHDR>;
   info(bytes: Uint8Array): {mime: string | null; width: number; height: number};
   warmup(): Promise<void>;
   /** the same for .hdr and .exr files, with the options they will be loaded with */

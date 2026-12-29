@@ -10,16 +10,27 @@ pub const ETC2: u32 = 3
 pub const ETC2_ALPHA: u32 = 4
 pub const UASTC: u32 = 5
 pub const ETC1S: u32 = 6
+/// ASTC blocks with HDR colors, and BC6H with and without negative numbers
+pub const ASTC_HDR: u32 = 7
+pub const BC6H: u32 = 8
+pub const BC6H_SIGNED: u32 = 9
+
+/// Pixels: half floats for red, green, blue and alpha, and nine bits for each color with an exponent for all
+pub const RGBA16F: u32 = 10
+pub const RGB9E5: u32 = 11
 
 /// Results of `ktx2_levels`
 pub const GOOD: u32 = 0
 pub const DAMAGED: u32 = 1
-/// An array, a cube, a volume, a film, another format, or one that can't become what was asked for
+/// An array, a volume, a film, another format, or one that can't become what was asked for
 pub const UNKNOWN: u32 = 2
 
-/// second: ONE, ALPHA or GREEN, what the second picture of ETC1S is. alpha: whether there is any. srgb: as the file says, which glTF overrules
+/// faces: 6 for a cube map. Each level has them one after the other: +x, -x, +y, -y, +z, -z. second: ONE, ALPHA or GREEN, what the second picture of ETC1S is. alpha: whether there is any. srgb: as the file says, which glTF overrules
 @derive(Copy)
-pub struct Ktx2 { width: u64, height: u64, levels: u64, kind: u32, second: u32, alpha: bool, srgb: bool, scheme: u64 }
+pub struct Ktx2 { width: u64, height: u64, levels: u64, kind: u32, second: u32, alpha: bool, srgb: bool, scheme: u64, faces: u64 = 1 }
+pub const NO_KTX2: Ktx2 = Ktx2 { width: 0, height: 0, levels: 0, kind: 0, second: 0, alpha: false, srgb: false, scheme: 0, faces: 1 }
+/// Whether the colors are light without an upper limit
+pub fn Ktx2.hdr(k: Ktx2) -> bool { k.kind >= ASTC_HDR }
 
 @inline(always)
 priv fn word(d: [u8], at: u64) -> u64 { std.bytes.load_u32_le(d, at).to_u64() }
@@ -39,8 +50,9 @@ pub fn ktx2_info(d: [u8], mut r: Ktx2) -> u32 {
     r.levels = word(d, 40)
     r.scheme = word(d, 44)
     if r.levels == 0 { r.levels = 1 }
-    if word(d, 28) > 0 || word(d, 32) > 1 || word(d, 36) != 1 || r.scheme > 3 { return UNKNOWN }
-    if r.width == 0 || r.height == 0 || r.width > 16384 || r.height > 16384 || r.levels > 15 { return DAMAGED }
+    r.faces = word(d, 36)
+    if word(d, 28) > 0 || word(d, 32) > 1 || (r.faces != 1 && r.faces != 6) || r.scheme > 3 { return UNKNOWN }
+    if r.width == 0 || r.height == 0 || r.width > 16384 || r.height > 16384 || r.levels > 15 || (r.faces == 6 && r.width != r.height) { return DAMAGED }
     if (if r.width > r.height { r.width } else { r.height }) >> (r.levels - 1) == 0 { return DAMAGED }
     let at = word(d, 48)
     let long = word(d, 52)
@@ -64,31 +76,35 @@ pub fn ktx2_info(d: [u8], mut r: Ktx2) -> u32 {
     if r.scheme == 1 { return UNKNOWN }
     if format == 37 || format == 43 { r.kind = RGBA8; r.alpha = true } else if format == 145 || format == 146 { r.kind = BC7; r.alpha = true }
     else if format == 157 || format == 158 { r.kind = ASTC; r.alpha = true } else if format == 147 || format == 148 { r.kind = ETC2 }
-    else if format == 151 || format == 152 { r.kind = ETC2_ALPHA; r.alpha = true } else { return UNKNOWN }
+    else if format == 151 || format == 152 { r.kind = ETC2_ALPHA; r.alpha = true }
+    // UASTC HDR is ASTC as it stands, only with fewer kinds of blocks
+    else if format == 1000066000 { r.kind = ASTC_HDR } else if format == 143 { r.kind = BC6H } else if format == 144 { r.kind = BC6H_SIGNED } else if format == 97 { r.kind = RGBA16F } else { return UNKNOWN }
     GOOD
 }
 
-/// Bytes of a level as `to`. In RGBA8 its sides are rounded up to multiples of 4, except where the file itself holds RGBA8
+/// Bytes of a level as `to`, with all faces. As pixels its sides are rounded up to multiples of 4, except where the file itself holds pixels
 @overflow(wrap)
 pub fn ktx2_level_size(k: Ktx2, level: u64, to: u32) -> u64 {
     let w = side(k.width, level)
     let h = side(k.height, level)
-    if k.kind == RGBA8 { return w * h * 4 }
-    let n = (w + 3) / 4 * ((h + 3) / 4)
-    if to == RGBA8 { n * 64 } else if to == ETC2 && !k.alpha { n * 8 } else { n * 16 }
+    if k.kind == RGBA8 { return w * h * k.faces * 4 }
+    if k.kind == RGBA16F && to >= RGBA16F { return w * h * k.faces * (if to == RGBA16F { 8 } else { 4 }) }
+    let n = (w + 3) / 4 * ((h + 3) / 4) * k.faces
+    if to == RGBA16F { n * 128 } else if to == RGBA8 || to == RGB9E5 { n * 64 } else if to == ETC2 && !k.alpha { n * 8 } else { n * 16 }
 }
 @inline(always)
 priv fn side(v: u64, level: u64) -> u64 { if (v >> level) == 0 { 1 } else { v >> level } }
 
 /// `many` levels from `first` on, or all there are if that is fewer, one after the other, as `to`: RGBA8, BC7, ASTC (from UASTC) or ETC2 (from ETC1S, with alpha where the file has it).
+/// HDR becomes ASTC_HDR, BC6H, RGBA16F or RGB9E5, without alpha except in the first and third.
 /// srgb: how the texture is used. alpha: false if nobody reads it, then ETC1S leaves it out and ETC2 takes half the memory
 @overflow(wrap)
 pub fn ktx2_levels(d: [u8], first: u64, many: u64, to: u32, srgb: bool, alpha: bool, mut out: [u8]) -> u32 {
-    let k = Ktx2 { width: 0, height: 0, levels: 0, kind: 0, second: 0, alpha: false, srgb: false, scheme: 0 }
+    let k = NO_KTX2
     let state = ktx2_info(d, mut k)
     if state != GOOD { return state }
     if first >= k.levels || 80 + k.levels * 24 > d.len() { return DAMAGED }
-    if (if k.kind == UASTC { to > ASTC } else if k.kind == ETC1S { to == ASTC || to > ETC2 || (to != RGBA8 && k.second == GREEN) } else if k.kind == ETC2_ALPHA { to != ETC2 } else { to != k.kind }) { return UNKNOWN }
+    if (if k.hdr() { to < ASTC_HDR || to > RGB9E5 || (to == BC6H_SIGNED && k.kind != BC6H_SIGNED) } else if k.kind == UASTC { to > ASTC } else if k.kind == ETC1S { to == ASTC || to > ETC2 || (to != RGBA8 && k.second == GREEN) } else if k.kind == ETC2_ALPHA { to != ETC2 } else { to != k.kind }) { return UNKNOWN }
     if !alpha && k.kind == ETC1S && k.second == ALPHA { k.second = ONE; k.alpha = false }
     let end = if many < k.levels - first { first + many } else { k.levels }
     let need: u64 = 0
@@ -100,7 +116,7 @@ pub fn ktx2_levels(d: [u8], first: u64, many: u64, to: u32, srgb: bool, alpha: b
     let at: u64 = 0
     for l in first..end {
         let size = ktx2_level_size(k, l, to)
-        let blocks = if k.kind == UASTC { ktx2_level_size(k, l, BC7) } else { size }
+        let blocks = if k.kind == UASTC { ktx2_level_size(k, l, BC7) } else if k.hdr() { ktx2_level_size(k, l, k.kind) } else { size }
         let from = std.bytes.load_u64_le(d, 80 + l * 24)
         let data = match piece(d, from, std.bytes.load_u64_le(d, 88 + l * 24)) { .Some(x) => x, .None => { return DAMAGED } }
         if k.scheme == 0 {
@@ -128,6 +144,12 @@ priv fn unpacked_level(data: [u8], scheme: u64, size: u64, mut scratch: std.comp
 
 @overflow(wrap)
 priv fn level(data: [u8], k: Ktx2, l: u64, to: u32, srgb: bool, size: u64, mut out: [u8], at: u64) {
+    if k.hdr() && to != k.kind {
+        let w = side(k.width, l)
+        let h = side(k.height, l)
+        if k.kind == ASTC_HDR && to == BC6H { astc_to_bc6h(data, size / 16, mut out, at) } else if k.kind == RGBA16F && to == RGB9E5 { floats_to_rgb9e5(data, size / 8, mut out, at) } else { hdr_level(data, k.kind, w, h, k.faces, to, mut out, at) }
+        return
+    }
     if k.kind != UASTC { let _ = std.slice.copy_from(mut out[at..at + size], data[0..size]); return }
     let across = (side(k.width, l) + 3) / 4
     if to == ASTC { uastc_to_astc(data, 0, size / 16, mut out, at) } else if to == BC7 { uastc_to_bc7(data, 0, size / 16, srgb, k.alpha, mut out, at) }
@@ -138,7 +160,7 @@ priv fn level(data: [u8], k: Ktx2, l: u64, to: u32, srgb: bool, size: u64, mut o
 priv fn etc1s_levels(d: [u8], k: Ktx2, first: u64, end: u64, to: u32, mut out: [u8]) -> bool {
     let start = std.bytes.load_u64_le(d, 64)
     let all = match piece(d, start, std.bytes.load_u64_le(d, 72)) { .Some(x) => x, .None => { return false } }
-    let head = 20 + k.levels * 20
+    let head = 20 + k.levels * k.faces * 20
     if all.len() < head { return false }
     let colors = word(all, 4)
     let patterns = word(all, 8)
@@ -156,20 +178,22 @@ priv fn etc1s_levels(d: [u8], k: Ktx2, first: u64, end: u64, to: u32, mut out: [
         let down = (side(k.height, l) + 3) / 4
         let n = across * down
         let data = match piece(d, std.bytes.load_u64_le(d, 80 + l * 24), std.bytes.load_u64_le(d, 88 + l * 24)) { .Some(x) => x, .None => { return false } }
-        let i = 20 + l * 20
-        // pictures that build upon the one before are only in films
-        if (word(all, i) & 2) != 0 { return false }
-        let one = match piece(data, word(all, i + 4), word(all, i + 8)) { .Some(x) => x, .None => { return false } }
-        if !read_blocks(one, book, across, down, mut blocks) { return false }
-        if k.second != ONE {
-            let two = match piece(data, word(all, i + 12), word(all, i + 16)) { .Some(x) => x, .None => { return false } }
-            if !read_blocks(two, book, across, down, mut other) { return false }
-        }
         let o = if k.second == ONE { 0 } else { n }
-        if to == RGBA8 { etc1s_to_rgba(book, blocks[0..n], other[0..o], k.second, across, down, mut out, at) }
-        else if to == BC7 { etc1s_to_bc7(book, blocks[0..n], other[0..o], k.second, mut out, at) }
-        else { etc1s_to_etc2(book, blocks[0..n], other[0..o], k.second, mut out, at) }
-        at += ktx2_level_size(k, l, to)
+        for f in 0..k.faces {
+            let i = 20 + (l * k.faces + f) * 20
+            // pictures that build upon the one before are only in films
+            if (word(all, i) & 2) != 0 { return false }
+            let one = match piece(data, word(all, i + 4), word(all, i + 8)) { .Some(x) => x, .None => { return false } }
+            if !read_blocks(one, book, across, down, mut blocks) { return false }
+            if k.second != ONE {
+                let two = match piece(data, word(all, i + 12), word(all, i + 16)) { .Some(x) => x, .None => { return false } }
+                if !read_blocks(two, book, across, down, mut other) { return false }
+            }
+            if to == RGBA8 { etc1s_to_rgba(book, blocks[0..n], other[0..o], k.second, across, down, mut out, at) }
+            else if to == BC7 { etc1s_to_bc7(book, blocks[0..n], other[0..o], k.second, mut out, at) }
+            else { etc1s_to_etc2(book, blocks[0..n], other[0..o], k.second, mut out, at) }
+            at += ktx2_level_size(k, l, to) / k.faces
+        }
     }
     true
 }
@@ -178,10 +202,10 @@ priv fn etc1s_levels(d: [u8], k: Ktx2, first: u64, end: u64, to: u32, mut out: [
 /// blocks of four rows of four pixels, `stride` blocks from one row of blocks to the next, as the encoders for the GPU want it
 @overflow(wrap)
 pub fn ktx2_half(d: [u8], srgb: bool, stride: u64, plain: bool, mut out: [u8]) -> u32 {
-    let k = Ktx2 { width: 0, height: 0, levels: 0, kind: 0, second: 0, alpha: false, srgb: false, scheme: 0 }
+    let k = NO_KTX2
     let state = ktx2_info(d, mut k)
     if state != GOOD { return state }
-    if k.levels != 1 || k.kind == RGBA8 || (k.width & 3) != 0 || (k.height & 3) != 0 { return UNKNOWN }
+    if k.levels != 1 || k.kind == RGBA8 || k.hdr() || k.faces != 1 || (k.width & 3) != 0 || (k.height & 3) != 0 { return UNKNOWN }
     let w = side(k.width, 1)
     let h = side(k.height, 1)
     if stride < (w + 3) / 4 || out.len() < stride * ((h + 3) / 4) * 64 { return DAMAGED }
@@ -218,3 +242,6 @@ pub fn ktx2_half(d: [u8], srgb: bool, stride: u64, plain: bool, mut out: [u8]) -
 pub fn half(src: [u8], srgb: u32, stride: u32, mut out: [u8]) -> u32 { ktx2_half(src, srgb != 0, stride.to_u64(), false, mut out) }
 @export("brb_ktx2")
 pub fn ktx2(src: [u8], first: u32, to: u32, flags: u32, mut out: [u8]) -> u32 { ktx2_levels(src, first.to_u64(), 16, to, (flags & 1) != 0, (flags & 2) == 0, mut out) }
+/// `ktx2_environment`
+@export("brb_ktx2_environment")
+pub fn environment_entry(d: [u8], layout: u32, to: u32, mut out: [u8]) -> u32 { ktx2_environment(d, layout, to, mut out) }

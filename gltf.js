@@ -281,10 +281,13 @@ const lit=lights?(await lightCode).createLights(dev,{group:ls,one:ld,build,forma
   else for(const x of blended){draw(q,[x],"back");draw(q,[x])}
   q.end();if(dots.length&&!see)splats();q=enc.beginRenderPass({colorAttachments:[{view:target.createView(),loadOp:"clear",storeOp:"store"}]});if(dots.length)dotting.finish(q,t.done);else{q.setPipeline(out);q.setBindGroup(0,t.out)}q.draw(3);q.end();dev.queue.submit([enc.finish()]);for(const m of all){m.drawn?.();m.inner.detail.watch?.(m,clip,w,h)}}
  return{device:dev,backend:dev.backend??"webgpu",loader,load,render,
-  /** light and reflections from a .hdr or .exr file, or from a model whose file has light. Call it right away: its shaders compile while the file is on its way */
+  /** light and reflections from a .hdr or .exr file, a prefiltered environment in a .ktx2 file, or from a model whose file has light. Call it right away: its shaders compile while the file is on its way */
   async loadLighting(source,{quick=!warm}={}){
    if(source?.inner){if(!source.hasLighting)throw Error("the file of this model has no light");busy++;try{const e=await source.inner.light();if(gone)return e.texture.destroy();return this.setLighting(e)}finally{busy--;soon()}}
-   const e={flat:true,float:quick};busy++;try{loader.warmupHdr({environment:e}).catch(()=>{});if(typeof source==="string"||source instanceof URL){const r=await fetch(source);if(!r.ok)throw Error(source+": HTTP "+r.status);source=new Uint8Array(await r.arrayBuffer())}
+   const e={flat:true,float:quick};busy++;try{if(!(typeof source==="string"||source instanceof URL)||!/\.ktx2([?#]|$)/i.test(source))loader.warmupHdr({environment:e}).catch(()=>{});if(typeof source==="string"||source instanceof URL){const r=await fetch(source);if(!r.ok)throw Error(source+": HTTP "+r.status);source=new Uint8Array(await r.arrayBuffer())}
+   if(!ArrayBuffer.isView(source))source=new Uint8Array(source instanceof ArrayBuffer?source:await source.arrayBuffer());
+   // blocks that are ready
+   if(source[0]===0xab)e.float=quick=false;
    const {environment,texture}=await loader.load(source,{environment:e});texture?.destroy();this.setLighting(environment);
    // uncompressed first, which takes fewer shaders but eight times the memory
    if(quick)(async()=>{while(!warm&&!gone)await new Promise(r=>setTimeout(r,200));if(gone||lighting.of!==environment)return;const {environment:c,texture}=await loader.load(source,{environment:{flat:true}});texture?.destroy();if(gone||lighting.of!==environment)return c.texture.destroy();this.setLighting(c);environment.texture.destroy()})().catch(()=>{})}finally{busy--;soon()}},
