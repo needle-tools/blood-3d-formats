@@ -3,7 +3,7 @@ import type {GLTF, GLTFLoader, GLTFLoaderPlugin, GLTFParser} from "three/addons/
 import type {TextureLoader, TextureLoaderOptions} from "./index.js";
 /** Plugin for `GLTFLoader.register()`. renderer: a WebGPURenderer or WebGLRenderer */
 export function compressedTextures(renderer: object, options?: TextureLoaderOptions & {
-  /** for the first model of a page. By default its textures are compressed by a small encoder first, and better after the first picture. false: only once, which takes longer. true: large textures start at a quarter of their size, WebGPURenderer only. Safari always works as with false */
+  /** The first textures of a page are compressed by a small encoder, and better after the first picture. false: only once, which takes longer, and is always so in Safari. Default true */
   quick?: boolean;
 }): ((parser: GLTFParser) => GLTFLoaderPlugin) & {
   /** like loader.loadAsync(url), but works on the textures of a .glb while it is still downloading */

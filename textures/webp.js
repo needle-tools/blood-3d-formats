@@ -115,9 +115,10 @@ fn block(g0:vec2u,z:u32){let g=min(g0,(vec2u(p.w,p.h)-1u)>>vec2u(2u));let m=imag
  // beyond the edge the last pixel is repeated
  let e=p.w-1u-g.x*4u;let f=p.h-1u-g.y*4u;for(var r=0u;r<4u;r++){if(e<3u){q[r]=select(q[r],vec4u(q[r][e]),vec4u(0,1,2,3)>vec4u(e));}if(g0.x>g.x){q[r]=q[r].wwww;}}
  for(var r=1u;r<4u;r++){if(r>f){q[r]=q[f];}}if(g0.y>g.y){let l=q[3];q=array<vec4u,4>(l,l,l,l);}}`)}`;
-/** Storage shared by the images of the wave; offsets and sizes in words */
-export function arena(dev,size){let b,free=[];return{get buffer(){return b},
- take(n){n=n+3&~3;if(!b||(n*4>b.size&&free.length===1&&free[0][1]*4===b.size)){b?.destroy();size=Math.max(size,n*4);b=dev.createBuffer({size,usage:128|8|4});b.used=size;free=[[0,size/4]]}const i=free.findIndex(f=>f[1]>=n);if(i<0)return -1;const at=free[i][0];free[i][0]+=n;free[i][1]-=n;if(!free[i][1])free.splice(i,1);return at},
+/** Storage shared by the images of the wave, at most `most` bytes unless one image needs more; offsets and sizes in words */
+export function arena(dev,label,most){let b,free=[];return{get buffer(){return b},
+ /** all: words that the images still to come need together */
+ take(n,all){n=n+3&~3;const need=Math.max(n*4,most/8,Math.min(most,all*4+255&~255));if(!b||(need>b.size&&free.length===1&&free[0][1]*4===b.size)){b?.destroy();const size=need;b=dev.createBuffer({label,size,usage:128|8|4});b.used=size;free=[[0,size/4]]}const i=free.findIndex(f=>f[1]>=n);if(i<0)return -1;const at=free[i][0];free[i][0]+=n;free[i][1]-=n;if(!free[i][1])free.splice(i,1);return at},
  give(at,n){n=n+3&~3;free.push([at,n]);free.sort((a,b)=>a[0]-b[0]);for(let i=free.length-1;i>0;i--)if(free[i-1][0]+free[i-1][1]===free[i][0]){free[i-1][1]+=free[i][1];free.splice(i,1)}},
  drop(){b?.destroy();b=null;free=[]}}}
 /** The "VP8 " chunk of a WebP file without alpha or animation, else null */

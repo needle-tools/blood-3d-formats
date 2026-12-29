@@ -30,11 +30,12 @@ export const AT={part:499,quint:531,q160:656,w12:912,w24:924,set:948,q96:950,q48
 export const encoderTables=(fmt,both=false,hard=.5)=>new Uint32Array([...A192,...TRIT,...(fmt==="bc7"?PART:[...APART,...QUINT,...A160,...WEIGHTS(2),...WEIGHTS(3),+both,...new Uint32Array(new Float32Array([hard]).buffer),...TRITS(5),...TRITS(4)])]);
 // Always 16, but the compiler doesn't know, so it can't unroll the loops that use it. That would double the time it needs, and gain nothing in rare or short ones
 const N16="var<private> N16:u32;\n";
+const BITS=`fn bits(t:u32)->vec4<H>{return select(vec4<H>(0),vec4<H>(1),(vec4u(t)&vec4u(1,2,4,8))!=vec4u(0));}
+`;
 export const HELP=`var<private> bw:array<u32,5>;
 fn put(v:u32,p:u32){let s=p&31u;bw[p>>5u]|=v<<s;if(s>0u){bw[(p>>5u)+1u]|=v>>(32u-s);}}
 // estimate of the variance not explained by a line through the mean: trace minus Frobenius norm, scaled first because the squares overflow f16. s: sum, m: xx yy zz, o: xy xz yz
-fn bits(t:u32)->vec4<H>{return select(vec4<H>(0),vec4<H>(1),(vec4u(t)&vec4u(1,2,4,8))!=vec4u(0));}
-fn sq(m:mat4x3<H>)->mat4x3<H>{return mat4x3<H>(m[0]*m[0],m[1]*m[1],m[2]*m[2],m[3]*m[3]);}
+${BITS}fn sq(m:mat4x3<H>)->mat4x3<H>{return mat4x3<H>(m[0]*m[0],m[1]*m[1],m[2]*m[2],m[3]*m[3]);}
 fn cr(m:mat4x3<H>)->mat4x3<H>{return mat4x3<H>(m[0].xxy*m[0].yzz,m[1].xxy*m[1].yzz,m[2].xxy*m[2].yzz,m[3].xxy*m[3].yzz);}
 fn rest(s:V,m0:V,o0:V,n:H)->H{let i=H(1)/n;let m=max(m0-s*s*i,V());let o=o0-vec3<H>(s.x*s.y,s.x*s.z,s.y*s.z)*i;let t=m.x+m.y+m.z;let q=H(1)/max(t,H(.001));let u=m*q;let v=o*q;return t-t*sqrt(dot(u,u)+H(2)*dot(v,v));}
 // main axis of a covariance matrix
@@ -217,15 +218,20 @@ struct Ends4{a:vec4f,b:vec4f,p:vec4f,q:vec4f};
 // 5 bits and one that all channels of an endpoint share
 fn q6(e:vec4f,p:f32)->vec4f{return clamp(round((e*(63./255.)-p)*.5),vec4f(0),vec4f(31))*2.+p;}
 fn wide6(v:vec4f)->vec4f{return v*4.+floor(v*(1./16.));}
-fn ends4(o0:vec4f,o1:vec4f,k:vec3f)->Ends4{var r:Ends4;var be=1e30;for(var i=0;i<4;i++){let s=f32(i&1);let t=f32(i>>1);if(!(keeps(o0.w,s)&&keeps(o1.w,t))){continue;}let p=q6(o0,s);let q=q6(o1,t);let P=wide6(p);let Q=wide6(q);
-  let d=near(o0,o1,P,wide6(clamp(p+select(vec4f(-2.),vec4f(2.),o0>P),vec4f(s),vec4f(62.+s))),Q,wide6(clamp(q+select(vec4f(-2.),vec4f(2.),o1>Q),vec4f(t),vec4f(62.+t))),k);if(d.e<be){be=d.e;r=Ends4(d.a,d.b,floor(d.a*.25),floor(d.b*.25));}}return r;}
-fn first4(a:vec4f,b:vec4f)->Ends4{return ends4(a,b,vec3f(1,0,1));}
+// the two values next to e, as decoded, whose lowest bit is p
+struct Next6{a:vec4f,b:vec4f};
+fn next6(e:vec4f,p:f32)->Next6{let q=q6(e,p);let a=wide6(q);return Next6(a,wide6(clamp(q+select(vec4f(-2.),vec4f(2.),e>a),vec4f(p),vec4f(62.+p))));}
+fn ends4(o0:vec4f,o1:vec4f,k:vec3f)->Ends4{let p0=next6(o0,0.);let p1=next6(o0,1.);let q0=next6(o1,0.);let q1=next6(o1,1.);var A=vec4f(0);var B=vec4f(0);var be=1e30;
+ for(var i=0u;i<4u;i++){let s=(i&1u)==1u;let t=i>1u;if(keeps(o0.w,f32(i&1u))&&keeps(o1.w,f32(i>>1u))){let d=near(o0,o1,select(p0.a,p1.a,s),select(p0.b,p1.b,s),select(q0.a,q1.a,t),select(q0.b,q1.b,t),k);if(d.e<be){be=d.e;A=d.a;B=d.b;}}}return Ends4(A,B,floor(A*.25),floor(B*.25));}
+// each endpoint for itself
+fn one6(e:vec4f)->vec4f{var r=vec4f(0);var be=1e30;for(var i=0u;i<2u;i++){let p=f32(i);if(keeps(e.w,p)){let n=next6(e,p);let v=select(n.a,n.b,abs(n.b-e)<abs(n.a-e));let d=dot(v-e,v-e);if(d<be){be=d;r=v;}}}return r;}
+fn first4(a0:vec4f,b0:vec4f)->Ends4{let a=one6(a0);let b=one6(b0);return Ends4(a,b,floor(a*.25),floor(b*.25));}
 // 7 bits, and 8 for the channel with weights of its own
 fn q7(e:vec4f,one:vec4f)->vec4f{let c=clamp(e,vec4f(0),vec4f(255));let v=round(c*(127./255.));return select(v*2.+floor(v*(1./64.)),round(c),one>vec4f(.5));}
 fn plane(a:vec4f,one:vec4f)->vec4f{return q7(a,one);}
 fn pairP(o0:vec4f,o1:vec4f,k:vec3f,one:vec4f)->Pair{let g=select(vec4f(2.),vec4f(.8),one>vec4f(.5));let p=q7(o0,one);let q=q7(o1,one);return near(o0,o1,p,q7(o0+select(-g,g,o0>p),one),q,q7(o1+select(-g,g,o1>q),one),k);}
 `};
-const ALPHA2=(fmt,get)=>LEVELS[fmt]+`
+const ALPHA2=(fmt,get)=>LEVELS[fmt]+BITS+`
 fn axis4(M:mat4x4f)->vec4f{var ax=M[0];var md=M[0].x;if(M[1].y>md){md=M[1].y;ax=M[1];}if(M[2].z>md){md=M[2].z;ax=M[2];}if(M[3].w>md){ax=M[3];}
  for(var k=0;k<4;k++){let a=abs(ax);ax=M*(ax/max(max(max(a.x,a.y),max(a.z,a.w)),1e-3));}let l=dot(ax,ax);return select(vec4f(.5),ax*inverseSqrt(max(l,1e-20)),l>1e-6);}
 struct F4{e:vec2f,p:u32,q:u32};
@@ -238,6 +244,8 @@ fn fitP(a:vec4f,b:vec4f,mean:vec4f,w:u32,one:vec4f)->F4{let g=V(a*(16./255.)-mea
 fn twice(m:u32)->u32{var x=(m|(m<<8u))&0xff00ffu;x=(x|(x<<4u))&0xf0f0f0fu;x=(x|(x<<2u))&0x33333333u;x=(x|(x<<1u))&0x55555555u;return x*3u;}
 // variance that a line leaves: trace minus Frobenius norm of the covariance. s: sum, m: squares, u: xy xz xw, v: yz yw zw
 fn left(s:vec4f,m0:vec4f,u0:vec3f,v0:vec3f,n:f32)->f32{let i=1./n;let m=max(m0-s*s*i,vec4f(0));let u=u0-s.x*s.yzw*i;let v=v0-s.yyz*s.zww*i;return dot(m,vec4f(1))-sqrt(dot(m,m)+2.*(dot(u,u)+dot(v,v)));}
+// their covariance, times n
+fn spread(s:vec4f,m0:vec4f,u0:vec3f,v0:vec3f,n:f32)->mat4x4f{let i=1./n;let m=m0-s*s*i;let u=u0-s.x*s.yzw*i;let v=v0-s.yyz*s.zww*i;return mat4x4f(vec4f(m.x,u),vec4f(u.x,m.y,v.x,v.y),vec4f(u.y,v.x,m.z,v.z),vec4f(u.z,v.y,v.z,m.w));}
 fn alpha2(w:u32,e6:f32)->bool{let S=255./16.;var mh=V();for(var k=0u;k<N16;k++){mh+=${get};}mh*=H(1./16.);let mean=vec4f(mh);
  var C:array<vec4f,16>;var s=vec4f(0);var m=vec4f(0);var u=vec3f(0);var v=vec3f(0);for(var k=0u;k<N16;k++){let c=vec4f(${get}-mh);C[k]=c;s+=c;m+=c*c;u+=c.x*c.yzw;v+=c.yyz*c.zww;}
  var won=false;var best=e6;
@@ -260,15 +268,26 @@ fn alpha2(w:u32,e6:f32)->bool{let S=255./16.;var mh=V();for(var k=0u;k<N16;k++){
     let A=vec3u(a.xyz)>>vec3u(1);let B=vec3u(b.xyz)>>vec3u(1);bw=array<u32,5>(0x20u|(((c+1u)&3u)<<6u),0u,0u,0u,0u);for(var i=0u;i<3u;i++){put(A[i]|(B[i]<<7u),8u+14u*i);}put(u32(a8)|(u32(b8)<<8u),50u);
     put((f.p&1u)|((f.p>>2u)<<1u),66u);put((f.q&1u)|((f.q>>2u)<<1u),97u);`}}}}
  // from here on: two regions
- var be=1e9;var bp=0u;for(var p=0u;p<${fmt==="astc"?SEEDS.length:64}u;p++){let t=tb[${AT.part}u+p]&0xffffu;var x=vec4f(0);var y=vec4f(0);var z=vec3f(0);var q=vec3f(0);for(var k=0u;k<N16;k++){if(((t>>k)&1u)!=0u){let c=C[k];x+=c;y+=c*c;z+=c.x*c.yzw;q+=c.yyz*c.zww;}}
-  let n=f32(countOneBits(t));let e=left(x,y,z,q,n)+left(s-x,m-y,u-z,v-q,16.-n);if(e<be){be=e;bp=t|(p<<16u);}}
+ let M0=spread(s,m,u,v,16.);let main=axis4(M0);let l1=main*dot(main,M0*main);let side=axis4(M0-mat4x4f(l1*main.x,l1*main.y,l1*main.z,l1*main.w));
+ let unit=4./sqrt(max(dot(m,vec4f(1)),1e-5));let hv=main*unit;let hw=side*unit;var ce=array<H,6>(H(-1e4),H(-1e4),H(-1e4),H(-1e4),H(-1e4),H(-1e4));var cp=array<u32,6>();{var plane:array<vec4<H>,16>;var all=vec4<H>();
+ for(var k=0u;k<16u;k++){let x=dot(C[k],hv);let y=dot(C[k],hw);let q=vec4<H>(vec4f(x,y,x*x-y*y,2.*x*y));plane[k]=q;all+=q;}
+ // as for opaque blocks, see ranked(), but alpha needs six candidates: with three, sharp labels lost up to 1.3 dB
+ let G0=mat4x4<H>(plane[0],plane[1],plane[2],plane[3]);let G1=mat4x4<H>(plane[4],plane[5],plane[6],plane[7]);let G2=mat4x4<H>(plane[8],plane[9],plane[10],plane[11]);let G3=mat4x4<H>(plane[12],plane[13],plane[14],plane[15]);let whole=all.zw;
+ for(var p=0u;p<${fmt==="astc"?SEEDS.length:64}u;p++){let t=tb[${AT.part}u+p]&0xffffu;let q=G0*bits(t)+G1*bits(t>>4u)+G2*bits(t>>8u)+G3*bits(t>>12u);let n=H(countOneBits(t));let r=H(1)/(n*(H(16)-n));let i1=(H(16)-n)*r;let i0=n*r;
+  let xx=q.x*q.x;let yy=q.y*q.y;let c=vec2<H>(xx-yy,H(2)*q.x*q.y);var e=(xx+yy)*(r*H(16))+length(q.zw-c*i1)+length(whole-q.zw-c*i0);var j=p;for(var i=0u;i<6u;i++){if(e>ce[i]){let a=ce[i];let b=cp[i];ce[i]=e;cp[i]=j;e=a;j=b;}}}}
+ var be=1e9;var bp=0u;var s1=vec4f(0);var m1=vec4f(0);var u1=vec3f(0);var v1=vec3f(0);
+ for(var i=0u;i<6u;i++){let p=cp[i];let t=tb[${AT.part}u+p]&0xffffu;var x=vec4f(0);var y=vec4f(0);var z=vec3f(0);var q=vec3f(0);for(var k=0u;k<16u;k++){let c=select(vec4f(0),C[k],((t>>k)&1u)!=0u);x+=c;y+=c*c;z+=c.x*c.yzw;q+=c.yyz*c.zww;}
+  let n=f32(countOneBits(t));let e=left(x,y,z,q,n)+left(s-x,m-y,u-z,v-q,16.-n);if(e<be){be=e;bp=t|(p<<16u);s1=x;m1=y;u1=z;v1=q;}}
  if(be>=best){return won;}let mask=bp&0xffffu;let seed=tb[${AT.part}u+(bp>>16u)]>>16u;
- var E:array<Ends4,2>;for(var i=0u;i<2u;i++){let ms=select(mask^0xffffu,mask,i==1u);let n=1./f32(countOneBits(ms));var c0=vec4f(0);for(var k=0u;k<N16;k++){if(((ms>>k)&1u)!=0u){c0+=C[k]*n;}}
-  var M=mat4x4f();for(var k=0u;k<N16;k++){if(((ms>>k)&1u)!=0u){let d=C[k]-c0;M[0]+=d*d.x;M[1]+=d*d.y;M[2]+=d*d.z;M[3]+=d*d.w;}}let ax=axis4(M);
-  var lo=100.;var hi=-100.;for(var k=0u;k<N16;k++){if(((ms>>k)&1u)!=0u){let t=dot(C[k]-c0,ax);lo=min(lo,t);hi=max(hi,t);}}E[i]=first4((mean+c0+ax*lo)*S,(mean+c0+ax*hi)*S);}
+ // everything for region 0 and 1 side by side
+ let n1=f32(countOneBits(mask));let n0=16.-n1;let c1=s1/n1;let c0=(s-s1)/n0;let ax1=axis4(spread(s1,m1,u1,v1,n1));let ax0=axis4(spread(s-s1,m-m1,u-u1,v-v1,n0));
+ var l0=100.;var g0=-100.;var lo1=100.;var g1=-100.;for(var k=0u;k<16u;k++){let b=((mask>>k)&1u)!=0u;let t=dot(C[k]-select(c0,c1,b),select(ax0,ax1,b));if(b){lo1=min(lo1,t);g1=max(g1,t);}else{l0=min(l0,t);g0=max(g0,t);}}
+ var T=array<vec4f,4>(mean+c0+ax0*l0,mean+c0+ax0*g0,mean+c1+ax1*lo1,mean+c1+ax1*g1);var E:array<Ends4,2>;for(var i=0u;i<2u;i++){E[i]=first4(T[2u*i]*S,T[2u*i+1u]*S);}
  var r=fitR(E[0],E[1],mean,w,mask);var G=E;
- for(var i=0u;i<2u;i++){let ms=select(mask^0xffffu,mask,i==1u);var K=vec3f(0);var x0=vec4f(0);var x1=vec4f(0);for(var k=0u;k<N16;k++){if(((ms>>k)&1u)!=0u){let t=floor(f32((r.p>>(2u*k))&3u)*21.4+.4)*(1./64.);let j=1.-t;K+=vec3f(j*j,j*t,t*t);x0+=C[k]*j;x1+=C[k]*t;}}
-  let d=K.x*K.z-K.y*K.y;if(d>.01){G[i]=ends4((mean+(K.z*x0-K.y*x1)/d)*S,(mean+(K.x*x1-K.y*x0)/d)*S,K);}}
+ var K0=vec3f(0);var K1=vec3f(0);var a0=vec4f(0);var b0=vec4f(0);var a1=vec4f(0);var b1=vec4f(0);
+ for(var k=0u;k<16u;k++){let t=floor(f32((r.p>>(2u*k))&3u)*21.4+.4)*(1./64.);let j=1.-t;let q=vec3f(j*j,j*t,t*t);let c=C[k];if(((mask>>k)&1u)!=0u){K1+=q;a1+=c*j;b1+=c*t;}else{K0+=q;a0+=c*j;b0+=c*t;}}
+ let d0=K0.x*K0.z-K0.y*K0.y;let d1=K1.x*K1.z-K1.y*K1.y;T=array<vec4f,4>(mean+(K0.z*a0-K0.y*b0)/d0,mean+(K0.x*b0-K0.y*a0)/d0,mean+(K1.z*a1-K1.y*b1)/d1,mean+(K1.x*b1-K1.y*a1)/d1);
+ for(var i=0u;i<2u;i++){if(select(d0,d1,i==1u)>.01){G[i]=ends4(T[2u*i]*S,T[2u*i+1u]*S,select(K0,K1,i==1u));}}
  let r2=fitR(G[0],G[1],mean,w,mask);var u2=0u;if(r2.e.x<r.e.x){E[0]=G[0];u2|=mask^0xffffu;}if(r2.e.y<r.e.y){E[1]=G[1];u2|=mask;}let e=min(r.e,r2.e);if(e.x+e.y>=best){return won;}
  let t2=twice(u2);var ix=(r2.p&t2)|(r.p&~t2);${fmt==="astc"?`bw=array<u32,5>(0x18000842u|(seed<<13u),0u,0u,0u,0u);
  // the order of the stored colours tells whether they are contracted

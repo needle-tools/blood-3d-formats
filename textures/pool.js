@@ -7,7 +7,7 @@ export const open=(url,own)=>{const page=globalThis.location?.origin;if(!/^http/
 // One worker pool for all serial decoding. Waiting jobs run most expensive first, so no big one is left for the end.
 // base: folder with worker.js and the .wasm files, for bundlers that leave them behind
 export function createPool({workers=defaultWorkers(),base}={}){
- let most=workers,pool=[],wasm,id=0;const more=new Map(),extra={};const spare=[];const idle=[],waiting=[],calls=new Map();
+ let most=workers,pool=[],wasm,id=0,gone=false;const more=new Map(),extra={};const spare=[];const idle=[],waiting=[],calls=new Map();
  // the URLs are written out in full, so that bundlers find the files
  const compile=async url=>{const r=await fetch(url);if(!r.ok)throw Error(url+": HTTP "+r.status);return WebAssembly.compile(await r.arrayBuffer())};
  // creates workers until there are n. Each gets its first job once its code has arrived: the last one can be seconds behind the first
@@ -15,7 +15,7 @@ export function createPool({workers=defaultWorkers(),base}={}){
  const create=()=>{const u=base&&new URL("worker.js",base),w=base?open(u,()=>new Worker(u,{type:"module"})):open(new URL("./worker.js",import.meta.url),()=>new Worker(new URL("./worker.js",import.meta.url),{type:"module"}));
   w.onmessage=({data:d})=>{const c=calls.get(d.id);if(d.part)return c?.part(d.part);calls.delete(d.id);d.error?c.no(Object.assign(Error(d.error),{back:d.back})):c.ok(d.r)};w.onerror=x=>{if(!w.ready)w.broken=Error(x.message||"worker blocked or not found");for(const [k,c] of calls)if(c.w===w){calls.delete(k);c.no(Error(x.message||"worker failed"))}};
   // if all fail, the last one is handed out too, and fails its jobs
-  w.up=wasm.then(module=>call(w,{op:"init",module})).catch(e=>{w.broken=e}).then(()=>{w.ready=true;
+  w.up=wasm.then(module=>call(w,{op:"init",module})).catch(e=>{w.broken=e}).then(()=>{w.ready=true;if(gone)return;
    // memory for one more can be missing, for example with many pages open. The others do its work then
    if(w.broken&&pool.some(x=>x!==w&&!x.broken)){pool.splice(pool.indexOf(w),1);most=pool.length;w.terminate();return}for(const [op,module] of more)w.postMessage({op,module});give(w)});return w};
  // what only some files need is loaded with the first of them
@@ -31,4 +31,4 @@ export function createPool({workers=defaultWorkers(),base}={}){
  return{memory,recycle:b=>{if(b.byteLength&&spare.length<64&&!spare.includes(b))spare.push(b)},trim:()=>{spare.length=0},all:()=>start().then(()=>Promise.all(pool.map(w=>w.up))),start,startWebp,startKtx2,call,lease,give,workers,free:()=>Math.max(0,idle.length-waiting.length),
   /** m: message, or a function that makes [message, transfers] when a worker is free. Errors carry the message's file buffer as `back` */
   async run(m,t,cost,part){const late=typeof m==="function";await(late||m.op==="webp"?startWebp():m.op==="ktx2"?startKtx2():start(m.op==="rgbe"?1:workers));const w=await lease(cost);try{if(late)[m,t]=m();const into=m.hint&&memory(m.hint);return await call(w,{...m,into},into?[...t,into]:t,part)}finally{give(w)}},
-  dispose(){ch.port1.close();pool.forEach(w=>w.terminate());for(const c of calls.values())c.no(Error("disposed"));calls.clear()}}}
+  dispose(){gone=true;ch.port1.close();pool.forEach(w=>w.terminate());for(const c of calls.values())c.no(Error("disposed"));calls.clear()}}}

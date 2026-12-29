@@ -1,5 +1,5 @@
 // Serial decoding off the main thread. decoders/*.blood: inflate and JPEG entropy decoding; libwebp for WebP. One job at a time.
-let e,w,webp,ktx2,k2,rows,src={p:0,n:0},out={p:0,n:0},res,hist,to={p:0,n:0},aux={p:0,n:0},mask={p:0,n:0},bs={p:0,n:0},tabs={p:0,n:0},planes={p:0,n:0},files=new Map(),units=0;
+let e,w,webp,ktx2,k2,rows,src={p:0,n:0},out={p:0,n:0},res,to={p:0,n:0},aux={p:0,n:0},mask={p:0,n:0},bs={p:0,n:0},tabs={p:0,n:0},planes={p:0,n:0},files=new Map();
 const u8=(p,n)=>new Uint8Array(e.memory.buffer,p,n);
 const room=(b,n)=>{if(b.n<n){if(b.p)e.blood_free(b.p,b.n);n+=n>>2;b.n=n;b.p=e.blood_alloc(n,16)>>>0;if(!b.p){b.n=0;throw Error("out of memory")}}return b.p};
 // result memory comes from the main thread, which hands back what it has uploaded: fresh pages are slow
@@ -10,13 +10,13 @@ const join=(z,cuts,n)=>{const p=room(src,n+16),m=u8(p,n+16);let at=0;for(let i=0
 const wasm=m=>{const imp={};for(const i of WebAssembly.Module.imports(m))(imp[i.module]??={})[i.name]=i.name==="brb_rows"?(y,k)=>rows?.(y,k>>>0):()=>0;return new WebAssembly.Instance(m,imp).exports};
 const close=k=>{const f=files.get(k);if(f){e.blood_free(f.src,f.n+16);e.blood_free(f.index,f.words*4);files.delete(k)}};
 const ops={
- init(d){e=wasm(d.module);e.__wasm_call_ctors?.();res=e.blood_alloc(16,16)>>>0;hist=e.blood_alloc(32768,16)>>>0;return[true]},
+ init(d){e=wasm(d.module);e.__wasm_call_ctors?.();res=e.blood_alloc(16,16)>>>0;return[true]},
  webpInit(d){webp=d.module},
  ktx2Init(d){ktx2=d.module},
- // a whole zlib stream -> filtered scanlines, or with d.w, d.h, d.bpp plain rows of pixels. Those come in pieces that fit the CPU cache:
+ // a whole zlib stream -> rows of pixels without filters. They come in pieces that fit the CPU cache:
  // with many workers memory is the bottleneck, and this way it is written only once. d.pack: as packed blocks, see decoders/pack.blood:
  // offsets, heads and data one after the other.
- inflate(d){const n=d.cuts?d.bytes:d.z.length,p=d.cuts?join(d.z,d.cuts,n):load(d.z);if(!d.bpp){const o=room(out,d.size+64);if((e.brb_inflate(p,n+16,n,o,d.size+64,d.size)>>>0)!==d.size)throw Error("malformed PNG");const r=result(d,d.size+3&~3);r.set(u8(o,d.size));return[r,r.buffer]}
+ inflate(d){const n=d.cuts?d.bytes:d.z.length,p=d.cuts?join(d.z,d.cuts,n):load(d.z);
   // d.strip: hand over every so many rows as soon as they are done, so that the GPU works meanwhile
   const N=d.bpp,row=d.w*N,W=230400+(row+1)*5,win=room(out,W),X=W+row+16,rows=room(to,X),t=room(tabs,344064),S=Math.min(d.strip||d.h,d.h),bw=d.w>>2,G=bw+7>>3,a=d.pack?room(aux,X*2):0,sent=[];u8(t,64).fill(0);
   let r,O,H,at,y0=0,f=0,left;const open=()=>{left=Math.min(S,d.h-y0);O=d.pack?G*(left>>2)*4:0;H=d.pack?bw*(left>>2)*(N-2)*4:0;at=0;f=0;r=result({into:d.into?.pop?.()??(d.into?.pop?undefined:d.into)},O+H+row*left+3&~3)};open();
@@ -27,11 +27,6 @@ const ops={
      r.set(u8(a,o),(f>>2)*G*4);r.set(u8(a+o,h),O+(f>>2)*bw*(N-2)*4);r.set(u8(a+q,c*4),O+H+at*4);at+=c}
     i+=m;f+=m;if(f===left){const z=d.pack?r.subarray(0,O+H+at*4):r;if(!d.strip)return[z,r.buffer];postMessage({id:d.id,part:{y:y0,rows:left,b:z}},[r.buffer]);y0+=left;if(y0<d.h)open()}}}
   if(y0<d.h)throw Error("malformed PNG");return[true]},
- // part of one, started blind; stays here until it is resolved
- part(d){const n=d.z.length,p=load(d.z),cap=65536+d.cap*2+128,o=room(out,cap);if(e.brb_inflate_part(p,n+16,n,d.first,d.known,d.stop,o,cap,res,4)>>>0)throw Error("no block found");
-  const [k,start,end,ended]=new Uint32Array(e.memory.buffer,res,4);units=k;const tail=u8(o+k*2,65536).slice();return[{units:k,start,end,ended,tail},tail.buffer]},
- // `pre` bytes of history go in front so the piece starts on a multiple of 4
- resolve(d){const n=units,o=room(to,n+16);u8(hist,32768).set(d.history);if(e.brb_resolve(out.p+65536,n*2,n,hist,32768,o,n+16)>>>0)throw Error("resolve");const len=d.last?(d.pre+n+3)&~3:(d.pre+n)&~3,r=new Uint8Array(len);r.set(d.history.subarray(32768-d.pre));r.set(u8(o,Math.min(n,len-d.pre)),d.pre);return[r,r.buffer]},
  // JPEG (progressive, restart markers) -> nonzero coefficients per block
  jpeg(d){const n=d.z.length,N=d.blocks,cap=Math.min(N*64,n*4+N)+64,p=load(d.z),C=d.row,c=room(out,C*128),m=room(mask,C*8),t=room(tabs,868352),q=room(aux,cap*4),b=room(bs,N*4+4);const k=e.brb_jpeg(p,n+16,n,c,C*64,m,C,t,217088,q,cap,b,N+1)>>>0;if(k===0xffffffff)throw Error("malformed JPEG");
   const at=k*4+15&~15,r=result(d,at+N*4+4);r.set(u8(q,k*4));r.set(u8(b,N*4+4),at);return[{en:r.subarray(0,k*4),bs:r.subarray(at)},r.buffer]},

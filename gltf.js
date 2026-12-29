@@ -57,7 +57,7 @@ async function onCanvas(canvas,{webgl=false,...options}={}){
  *  lights: render() takes lights and draws shadows. */
 export async function createRenderer(dev,{format="bgra8unorm",exposure=1,toneMapping="aces",samples=4,textures={},lights=false}={}){
  if(dev.getContext)return onCanvas(dev,arguments[1]);
- const lightCode=lights?import("./light.js"):null;lightCode?.catch(()=>{});const loader=await(dev.createTextureLoader??createTextureLoader)(dev,textures),B=dev.usage?.buffer??globalThis.GPUBufferUsage,X=dev.usage?.texture??globalThis.GPUTextureUsage;
+ const lightCode=lights?import("./light.js"):null;lightCode?.catch(()=>{});const loader=await(dev.createTextureLoader??createTextureLoader)(dev,{quick:false,...textures}),B=dev.usage?.buffer??globalThis.GPUBufferUsage,X=dev.usage?.texture??globalThis.GPUTextureUsage;
  const folder=textures.assets&&new URL(String(textures.assets).replace(/\/?$/,"/"),globalThis.document?.baseURI??globalThis.location?.href);start(folder).catch(()=>{});
  const both=3,buffer=(binding,visibility,type)=>({binding,visibility,buffer:{type}}),image=(binding,viewDimension="2d")=>({binding,visibility:2,texture:{viewDimension}}),sampler=binding=>({binding,visibility:2,sampler:{}});
  const entriesOf=new WeakMap(),layout=entries=>{const l=dev.createBindGroupLayout({entries});entriesOf.set(l,entries);return l},lf=layout([buffer(0,both,"uniform"),buffer(1,both,"read-only-storage"),buffer(2,1,"read-only-storage"),image(3),sampler(4),image(5),{binding:6,visibility:2,buffer:{type:"uniform",hasDynamicOffset:true}}]);

@@ -2,16 +2,17 @@ namespace brb_decoders
 
 /// Inflate (RFC 1950/1951), tuned for PNG scanlines: up to three literals per table lookup.
 ///
-/// Table entries: bits 0-23 payload, 24-27 code length, 28-29 literal count, 30-31 kind.
-/// Kinds: 0 literals (first byte lowest), 1 length or distance (base | extra bits << 16),
-/// 2 longer code (payload = offset of its 8 or 32 entries), 3 end of block or invalid.
+/// Table entries: bits 0-5 how many bits to skip, lowest because the next lookup waits for them, 6-7 number of literals.
+/// With literals, bits 8-31 are their bytes, the first one lowest. Without, bits 30-31 are the kind:
+/// 1 length or distance (8-22 base, 23-26 length of the code; bits 0-5 also count the extra bits),
+/// 2 longer code (8-29 offset of its 8 or 32 entries), 3 end of block, or invalid with bit 8.
 priv const LIT_BITS: u64 = 12
 priv const DIST_BITS: u64 = 10
 priv const LIT_MASK: u64 = 4095
 priv const DIST_MASK: u64 = 1023
 priv const FAILED: u32 = 0xffffffff
 priv const NONE: u64 = 0xffffffffffffffff
-priv const INVALID: u32 = 0xc0000001
+priv const INVALID: u32 = 0xc0000100
 priv const END: u32 = 0xc0000000
 
 priv const LEN_BASE: [u16; 32] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258, 0, 0, 0]
@@ -48,17 +49,17 @@ priv fn reversed(code: u32, len: u32) -> u64 {
 }
 
 @overflow(wrap)
-priv fn symbol_entry(s: u32, dist: bool) -> u32 {
+priv fn symbol_entry(s: u32, l: u32, dist: bool) -> u32 {
     let i = s.to_u64()
     if dist {
-        if s > 29 { return INVALID }
+        if s > 29 { return INVALID | l }
         let extra: u32 = if s < 4 { 0 } else { (s >> 1) - 1 }
-        return (1u32 << 30) | DIST_BASE[i].to_u32() | (extra << 16)
+        return (1u32 << 30) | (DIST_BASE[i].to_u32() << 8) | (l << 23) | (l + extra)
     }
-    if s < 256 { return s | (1u32 << 28) }
-    if s == 256 { return END }
-    if s > 285 { return INVALID }
-    (1u32 << 30) | LEN_BASE[i - 257].to_u32() | (LEN_EXTRA[i - 257].to_u32() << 16)
+    if s < 256 { return (s << 8) | 64 | l }
+    if s == 256 { return END | l }
+    if s > 285 { return INVALID | l }
+    (1u32 << 30) | (LEN_BASE[i - 257].to_u32() << 8) | (l << 23) | (l + LEN_EXTRA[i - 257].to_u32())
 }
 
 /// Build a decoding table. False when the code is over-subscribed, or incomplete with more than one symbol.
@@ -86,7 +87,7 @@ priv fn build(lengths: [u8], mut table: [u32], bits: u64, dist: bool) -> bool {
         if l == 0 { continue }
         let r = reversed(next[l], l.to_u32())
         next[l] += 1
-        let e = symbol_entry(s.to_u32(), dist) | (l.to_u32() << 24)
+        let e = symbol_entry(s.to_u32(), l.to_u32(), dist)
         if l <= bits {
             let step: u64 = 1 << l
             let i = r
@@ -94,11 +95,11 @@ priv fn build(lengths: [u8], mut table: [u32], bits: u64, dist: bool) -> bool {
         } else {
             let head = r & (size - 1)
             if (table[head] >> 30) != 2 {
-                table[head] = (2u32 << 30) | free.to_u32()
+                table[head] = (2u32 << 30) | (free.to_u32() << 8)
                 for i in 0..(1u64 << sub) { table[free + i] = INVALID }
                 free += 1 << sub
             }
-            let at = (table[head] & 0xffffff).to_u64()
+            let at = ((table[head] >> 8) & 0x3fffff).to_u64()
             let i = r >> bits
             while i < (1u64 << sub) { table[at + i] = e; i += 1u64 << (l - bits) }
         }
@@ -110,20 +111,20 @@ priv fn build(lengths: [u8], mut table: [u32], bits: u64, dist: bool) -> bool {
         while i > 0 {
             i -= 1
             let a = table[i]
-            if (a >> 30) != 0 { continue }
-            let la = ((a >> 24) & 15).to_u64()
+            if (a & 192) == 0 { continue }
+            let la = (a & 63).to_u64()
             let b = table[i >> la]
-            if i >> la == i || (b >> 30) != 0 { continue }
-            let first = b & 0xff
+            if i >> la == i || (b & 192) == 0 { continue }
             // `b` was visited later or not at all (i >> la < i), so it is still single.
-            let lb = ((b >> 24) & 15).to_u64()
+            let lb = (b & 63).to_u64()
             if la + lb > bits { continue }
+            let two = (a & 0xff00) | ((b & 0xff00) << 8)
             let c = table[i >> (la + lb)]
-            let lc = ((c >> 24) & 15).to_u64()
-            if i >> (la + lb) < i && (c >> 30) == 0 && la + lb + lc <= bits {
-                table[i] = (a & 0xff) | (first << 8) | ((c & 0xff) << 16) | ((la + lb + lc).to_u32() << 24) | (3u32 << 28)
+            let lc = (c & 63).to_u64()
+            if i >> (la + lb) < i && (c & 192) != 0 && la + lb + lc <= bits {
+                table[i] = two | ((c & 0xff00) << 16) | 192 | (la + lb + lc).to_u32()
             } else {
-                table[i] = (a & 0xff) | (first << 8) | ((la + lb).to_u32() << 24) | (2u32 << 28)
+                table[i] = two | 128 | (la + lb).to_u32()
             }
         }
     }
@@ -238,10 +239,10 @@ priv fn copy(mut out: [u8], to_unit: u64, back: u64, units: u64, wide: bool) {
 @overflow(wrap)
 priv fn literals(mut out: [u8], op: u64, e: u32, wide: bool) {
     if wide {
-        let v = std.simd.u32x4.from_array([(e & 255) | ((e & 0xff00) << 8), (e >> 16) & 255, 0, 0])
+        let v = std.simd.u32x4.from_array([((e >> 8) & 255) | (e & 0xff0000), e >> 24, 0, 0])
         std.simd.u32x4.store(v, mut out, op * 2)
     } else {
-        std.simd.u32x4.store(std.simd.u32x4.splat(e), mut out, op)
+        std.simd.u32x4.store(std.simd.u32x4.splat(e >> 8), mut out, op)
     }
 }
 
@@ -306,26 +307,33 @@ priv fn decode(src: [u8], n: u64, mut a: At, stop: u64, mut out: [u8], from: u64
                 if ip > n + 8 { return NONE }
                 acc |= std.bytes.load_u64_le(src, ip) << have; ip += (63 - have) >> 3; have |= 56
                 let e = lit[acc & LIT_MASK]
-                // Up to three lookups of at most 12 bits fit before the next refill, then a copy needs 48.
-                if (e >> 30) == 0 {
+                // Up to four lookups of at most 12 bits fit before the next refill, then a copy needs 48.
+                if (e & 192) != 0 {
                     literals(mut out, op, e, wide)
-                    op += ((e >> 28) & 3).to_u64()
-                    let l = ((e >> 24) & 15).to_u64()
+                    op += ((e >> 6) & 3).to_u64()
+                    let l = (e & 63).to_u64()
                     acc = acc >> l; have -= l
                     e = lit[acc & LIT_MASK]
-                    if (e >> 30) == 0 {
+                    if (e & 192) != 0 {
                         literals(mut out, op, e, wide)
-                        op += ((e >> 28) & 3).to_u64()
-                        let l = ((e >> 24) & 15).to_u64()
+                        op += ((e >> 6) & 3).to_u64()
+                        let l = (e & 63).to_u64()
                         acc = acc >> l; have -= l
                         e = lit[acc & LIT_MASK]
-                        if (e >> 30) == 0 {
+                        if (e & 192) != 0 {
                             literals(mut out, op, e, wide)
-                            op += ((e >> 28) & 3).to_u64()
-                            let l = ((e >> 24) & 15).to_u64()
+                            op += ((e >> 6) & 3).to_u64()
+                            let l = (e & 63).to_u64()
                             acc = acc >> l; have -= l
-                            if op > limit { return NONE }
-                            continue
+                            e = lit[acc & LIT_MASK]
+                            if (e & 192) != 0 {
+                                literals(mut out, op, e, wide)
+                                op += ((e >> 6) & 3).to_u64()
+                                let l = (e & 63).to_u64()
+                                acc = acc >> l; have -= l
+                                if op > limit { return NONE }
+                                continue
+                            }
                         }
                     }
                     if have < 48 {
@@ -334,34 +342,30 @@ priv fn decode(src: [u8], n: u64, mut a: At, stop: u64, mut out: [u8], from: u64
                     }
                 }
                 if (e >> 30) == 2 {
-                    e = lit[(e & 0xffffff).to_u64() + ((acc >> LIT_BITS) & 7)]
-                    if (e >> 30) == 0 {
+                    e = lit[((e >> 8) & 0x3fffff).to_u64() + ((acc >> LIT_BITS) & 7)]
+                    if (e & 192) != 0 {
                         literals(mut out, op, e, wide)
-                        op += 1
-                        let l = ((e >> 24) & 15).to_u64()
+                        op += ((e >> 6) & 3).to_u64()
+                        let l = (e & 63).to_u64()
                         acc = acc >> l; have -= l
                         if op > limit { return NONE }
                         continue
                     }
                 }
-                let l = ((e >> 24) & 15).to_u64()
+                let l = (e & 63).to_u64()
                 if (e >> 30) == 3 {
-                    if (e & 1) != 0 { return NONE }
+                    if (e & 256) != 0 { return NONE }
                     acc = acc >> l; have -= l
                     break
                 }
+                let len = ((e >> 8) & 0x7fff).to_u64() + ((acc & ((1u64 << l) - 1)) >> ((e >> 23) & 15).to_u64())
                 acc = acc >> l; have -= l
-                let x = ((e >> 16) & 255).to_u64()
-                let len = (e & 0xffff).to_u64() + (acc & ((1u64 << x) - 1))
-                acc = acc >> x; have -= x
                 let d = dist[acc & DIST_MASK]
-                if (d >> 30) == 2 { d = dist[(d & 0xffffff).to_u64() + ((acc >> DIST_BITS) & 31)] }
+                if (d >> 30) == 2 { d = dist[((d >> 8) & 0x3fffff).to_u64() + ((acc >> DIST_BITS) & 31)] }
                 if (d >> 30) != 1 { return NONE }
-                let l = ((d >> 24) & 15).to_u64()
+                let l = (d & 63).to_u64()
+                let back = ((d >> 8) & 0x7fff).to_u64() + ((acc & ((1u64 << l) - 1)) >> ((d >> 23) & 15).to_u64())
                 acc = acc >> l; have -= l
-                let x = ((d >> 16) & 255).to_u64()
-                let back = (d & 0xffff).to_u64() + (acc & ((1u64 << x) - 1))
-                acc = acc >> x; have -= x
                 if back > op || op + len > limit { return NONE }
                 copy(mut out, op, back, len, wide)
                 op += len

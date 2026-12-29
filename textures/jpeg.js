@@ -41,8 +41,9 @@ function table(huff){let key="";for(const h of [0x00,0x10,0x01,0x11])key+=huff[h
 const SEG=256,NS=4,K=SEG*NS,ROUNDS=80; // a round with an empty list costs about 0.015 ms
 // Repair rounds an image gets. Dense files take longer to fall back into step; the few that are still not done go again with RETRY.
 export const RETRY=1000;const rounds=j=>j.rounds??=j.size>j.blocks*8?2*ROUNDS:ROUNDS;
-// im: 16 words per image (end bit, first chunk, start of its coefficients, -, table offsets 4x2, table ids 3, -), then 192 quantisation factors (f32)
-// per image, then the image of every chunk
+// im: 16 words per image, then 192 quantisation factors (f32) per image. The words for the Huffman stages: end bit, first chunk, first image of its part, most
+// coefficients of the part, table offsets 4x2, table ids 3, -, and behind the factors the image of every chunk. For the stages after them: -, -, where its
+// coefficients begin, where its tokens begin
 const PS=`struct P{nsub:u32,mw:u32,mh:u32,n:u32,groups:u32,cap:u32};
 @group(0) @binding(0) var<uniform> P_:P;`;
 const common=(NB,NY)=>PS+`
@@ -93,12 +94,11 @@ fn addn(a:vec4i,b:vec4i)->vec4i{let l=(a.y+b.y)&0xffff;let h=((a.y>>16u)+(b.y>>1
 @group(0) @binding(3) var<storage,read_write> st:array<u32>;
 @group(0) @binding(4) var<storage,read_write> used:array<u32>;
 @group(0) @binding(5) var<storage,read_write> bad:array<atomic<u32>>;
-@group(0) @binding(6) var<storage,read_write> bs:array<u32>;
-@group(0) @binding(7) var<storage,read> im:array<u32>;
+@group(0) @binding(6) var<storage,read> im:array<u32>;
 @compute @workgroup_size(1) fn a(@builtin(global_invocation_id) g:vec3u){var s=vec4i(0);for(var k=0u;k<256u;k++){let i=g.x*256u+k;if(i>=P_.nsub){break;}let q=im[P_.n*208u+i];if(i!=im[q*16u+1u]&&st[i*4u-1u]!=used[i]){atomicAdd(&bad[4u+q],1u);}let j=i*4u;let v=addn(addn(cn[j],cn[j+1u]),addn(cn[j+2u],cn[j+3u]));cn[j]=s;s=addn(s,v);}tot[g.x]=s;}
 @compute @workgroup_size(1) fn b(){var s=vec4i(0);for(var k=0u;k<P_.groups;k++){let v=tot[k];tot[k]=s;s=addn(s,v);}tot[P_.groups]=s;}
 fn at(k:u32)->vec4i{if(k>=P_.n){return tot[P_.groups];}let c=im[k*16u+1u];return addn(cn[c*4u],tot[c>>8u]);}
-@compute @workgroup_size(16) fn c(@builtin(global_invocation_id) g:vec3u){let k=g.x;if(k>=P_.n){return;}let lo=at(k);let hi=at(k+1u);let B=P_.mw*P_.mh*${NB}u;tot[P_.groups+1u+k]=lo;bs[k*(B+1u)+B]=u32(hi.z);atomicStore(&bad[4u+P_.n+k],u32(hi.w-lo.w));if(u32(hi.z)>P_.cap){atomicAdd(&bad[4u+k],1u);}}
+@compute @workgroup_size(16) fn c(@builtin(global_invocation_id) g:vec3u){let k=g.x;if(k>=P_.n){return;}let lo=at(k);let hi=at(k+1u);tot[P_.groups+1u+k]=lo;atomicStore(&bad[4u+P_.n+k],u32(hi.w-lo.w));if(u32(hi.z-at(im[k*16u+2u]).z)>im[k*16u+3u]){atomicAdd(&bad[4u+k],1u);}}
 `;
 const WRITE=(NB,NY)=>common(NB,NY)+`
 @group(0) @binding(3) var<storage,read> used:array<u32>;
@@ -106,12 +106,13 @@ const WRITE=(NB,NY)=>common(NB,NY)+`
 @group(0) @binding(5) var<storage,read> tot:array<vec4i>;
 @group(0) @binding(6) var<storage,read_write> en:array<u32>;
 @group(0) @binding(7) var<storage,read_write> bs:array<u32>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g:vec3u){let i=g.x;if(i>=P_.nsub){return;}setup(i);let k0=I/16u;
+@group(0) @binding(9) var<uniform> part:vec4u; // its chunks, from and to
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g:vec3u){let i=part.x+g.x;if(i>=part.y){return;}setup(i);let k0=I/16u;let k1=im[I+2u];let cap=im[I+3u];
  let zo=0u;let s0=used[i];var p=i*K+(s0&31u);var b=(s0>>5u)&15u;var z=s0>>9u;let end=min((i+1u)*K,im[I]);seek(p);
- let n=addn(cn[i*NS],tot[i>>8u]);let n0=tot[P_.groups+1u+k0];let B=P_.mw*P_.mh*${NB}u;var dc=vec3i(n.x-n0.x,(n.y&0xffff)-(n0.y&0xffff),(n.y>>16u)-(n0.y>>16u));var q=u32(n.z);var bl=u32(n.w-n0.w)+k0*(B+1u);let maxb=k0*(B+1u)+B;
+ let n=addn(cn[i*NS],tot[i>>8u]);let n0=tot[P_.groups+1u+k0];let B=P_.mw*P_.mh*${NB}u;var dc=vec3i(n.x-n0.x,(n.y&0xffff)-(n0.y&0xffff),(n.y>>16u)-(n0.y>>16u));var q=u32(n.z-tot[P_.groups+1u+k1].z);let b0=(k0-k1)*(B+1u);var bl=u32(n.w-n0.w)+b0;let maxb=b0+B;
  while(p<end&&bl<maxb){let w=peek(p);let e=sym(TD[b]+u32(z>0u),w);let l=e>>8u;let s=e&255u;
-  if(z==0u){let v=ext(w,l,s);var a=0;if(b<${NY}u){dc.x+=v;a=dc.x;}else if(b==${NY}u){dc.y+=v;a=dc.y;}else{dc.z+=v;a=dc.z;}bs[bl]=q;en[min(q,P_.cap)]=(b<<6u)|(u32(a)<<16u);q+=1u;p+=l+s;z=1u;}
-  else{let k=s&15u;z+=s>>4u;if(k>0u&&z<64u){en[min(q,P_.cap)]=lut[zo+z]|(b<<6u)|(u32(ext(w,l,k))<<16u);q+=1u;}z+=1u;p+=l+k;if(s==0u||z>=64u){z=0u;b=select(b+1u,0u,b==${NB-1}u);bl+=1u;
+  if(z==0u){let v=ext(w,l,s);var a=0;if(b<${NY}u){dc.x+=v;a=dc.x;}else if(b==${NY}u){dc.y+=v;a=dc.y;}else{dc.z+=v;a=dc.z;}bs[bl]=q;en[min(q,cap)]=(b<<6u)|(u32(a)<<16u);q+=1u;p+=l+s;z=1u;}
+  else{let k=s&15u;z+=s>>4u;if(k>0u&&z<64u){en[min(q,cap)]=lut[zo+z]|(b<<6u)|(u32(ext(w,l,k))<<16u);q+=1u;}z+=1u;p+=l+k;if(s==0u||z>=64u){z=0u;b=select(b+1u,0u,b==${NB-1}u);bl+=1u;
    // the padding bits behind the last block were counted as symbols, but nothing is written for them
    if(bl==maxb){bs[maxb]=q;}}}}}
 `;
@@ -143,6 +144,8 @@ const IDCT=`fn idct(x:array<f32,8>)->mat2x4f{let r=0.70710678;let e0=(x[0]+x[4])
   x[1]*0.55557023-x[3]*0.98078528+x[5]*0.19509032+x[7]*0.83146961,x[1]*0.19509032-x[3]*0.55557023+x[5]*0.83146961-x[7]*0.98078528);
  return mat2x4f(.5*(a+b),.5*(a-b).wzyx);}
 `;
+// Chroma is only kept for the rows of MCUs that a band of pixels needs. For the stages after the Huffman decoding, nsub is the first of these rows, and cap how
+// many there are
 const CHROMA=(NB,NY)=>PS+`
 @group(0) @binding(1) var<storage,read> en:array<u32>;
 @group(0) @binding(5) var<storage,read> bs:array<u32>;
@@ -152,16 +155,16 @@ var<workgroup> m:array<f32,512>;
 ${IDCT}@compute @workgroup_size(64) fn main(@builtin(workgroup_id) gr:vec3u,@builtin(local_invocation_index) l0:u32){
  // MCUs side by side, 16 threads for each
  let z=gr.z;let e0=im[z*16u+2u];let qz=P_.n*16u+z*192u+64u;var v:array<f32,8>;let li=l0&15u;let ln=li&7u;let mc=l0>>4u;
- for(var r=0u;r<1u;r++){let x=gr.x*4u+mc+r*4u;let o=(mc+r*4u)*128u;let blk=z*(P_.mw*P_.mh*${NB}u+1u)+(gr.y*P_.mw+x)*${NB}u+${NY}u;if(x<P_.mw){
+ for(var r=0u;r<1u;r++){let x=gr.x*4u+mc+r*4u;let o=(mc+r*4u)*128u;let blk=z*(P_.mw*P_.mh*${NB}u+1u)+((gr.y+P_.nsub)*P_.mw+x)*${NB}u+${NY}u;if(x<P_.mw){
   let q0=e0+bs[blk];let q1=min(e0+bs[blk+2u],q0+512u);for(var q=q0+li;q<q1;q+=16u){let e=en[q];let n=e&63u;let k=((((e>>6u)&7u)-${NY}u)&1u)*64u+n;m[o+k]=f32(bitcast<i32>(e)>>16u)*bitcast<f32>(im[qz+k]);}}}workgroupBarrier();
  for(var r=0u;r<1u;r++){let c=(mc+r*4u)*128u+(li>>3u)*64u+ln;for(var k=0u;k<8u;k++){v[k]=m[c+k*8u];}let y=idct(v);for(var k=0u;k<4u;k++){m[c+k*8u]=y[0][k];m[c+k*8u+32u]=y[1][k];}}workgroupBarrier();
- for(var r=0u;r<1u;r++){let x=gr.x*4u+mc+r*4u;let c=(mc+r*4u)*128u+(li>>3u)*64u+ln*8u;for(var k=0u;k<8u;k++){v[k]=m[c+k];}let y=idct(v);if(x<P_.mw){let i=(((z*P_.mh+gr.y)*8u+ln)*P_.mw+x)*4u+(li>>3u);
+ for(var r=0u;r<1u;r++){let x=gr.x*4u+mc+r*4u;let c=(mc+r*4u)*128u+(li>>3u)*64u+ln*8u;for(var k=0u;k<8u;k++){v[k]=m[c+k];}let y=idct(v);if(x<P_.mw){let i=(((z*P_.cap+gr.y)*8u+ln)*P_.mw+x)*4u+(li>>3u);
   ch[i]=pack4x8unorm((y[0]+128.)/255.);ch[i+2u]=pack4x8unorm((y[1]+128.)/255.);}}}
 `;
 
 // chroma for 8 pixels from (x, y) on, x divisible by 8: Cb and Cr minus 128. Twice as large along an axis: weights 3/4 and 1/4, the edge is repeated
 const UPSAMPLE=(hx,vy)=>`struct Row{b:vec4f,r:vec4f,${hx===2?"e:vec4f":"b2:vec4f,r2:vec4f"}};
-fn row(z:u32,w:u32,y:u32)->Row{let i=(z*P_.mh*8u+y)*P_.mw*2u+w;let c=ch[i];let b=unpack4x8unorm(c.x);let r=unpack4x8unorm(c.y);
+fn row(z:u32,w:u32,y:u32)->Row{let i=((z*P_.cap-P_.nsub)*8u+y)*P_.mw*2u+w;let c=ch[i];let b=unpack4x8unorm(c.x);let r=unpack4x8unorm(c.y);
  ${hx===2?"var e=vec4f(b.x,b.w,r.x,r.w);if(w>0u){let l=ch[i-1u]>>vec2u(24u);e.x=f32(l.x)/255.;e.z=f32(l.y)/255.;}if(w+1u<P_.mw*2u){let n=ch[i+1u]&vec2u(255u);e.y=f32(n.x)/255.;e.w=f32(n.y)/255.;}return Row(b,r,e);":"let d=ch[i+1u];return Row(b,r,unpack4x8unorm(d.x),unpack4x8unorm(d.y));"}}
 struct Eight{b0:vec4f,b1:vec4f,r0:vec4f,r1:vec4f};
 fn eight(z:u32,x:u32,y:u32)->Eight{${vy===2?`let h=y>>1u;let p=row(z,x>>${hx===2?3:2}u,h);let q=row(z,x>>${hx===2?3:2}u,select(max(h,1u)-1u,min(h+1u,P_.mh*8u-1u),(y&1u)==1u));`:`let p=row(z,x>>${hx===2?3:2}u,y);`}
@@ -198,33 +201,45 @@ fn rgb(y:vec4f,b:vec4f,r:vec4f)->vec4u{let R=vec4u(clamp(y+1.402*r,vec4f(0),vec4
 `};
 export function jpegDecoder(ctx){
  const {dev,buf,bg,layout,pipe}=ctx,U="uniform",R1="read-only-storage",S="storage";
- const ls=layout([U,R1,R1,S,S,S,S,null,R1]),lk=layout([S,S]),lc=layout([U,S,S,S,S,S,S,R1]),lw=layout([U,R1,R1,R1,R1,R1,S,S,R1]),lh=layout([U,R1,null,S,R1,R1]),lp=layout([U,R1,R1,S,R1,R1,U]),lx=layout([U,R1,R1,S,S]);
- const cache=new Map(),once=(k,f)=>{let p=cache.get(k);if(!p)cache.set(k,p=f());return p};
+ const ls=layout([U,R1,R1,S,S,S,S,null,R1]),lk=layout([S,S]),lc=layout([U,S,S,S,S,S,R1]),lw=layout([U,R1,R1,R1,R1,R1,S,S,R1,U]),lh=layout([U,R1,null,S,R1,R1]),lp=layout([U,R1,R1,S,R1,R1,U]),lx=layout([U,R1,R1,S,S]);
+ const able=new Set(),cache=new Map(),once=(k,f)=>{let p=cache.get(k);if(!p)cache.set(k,p=f());return p};
  /** entropy: also the Huffman stages */
  const pipes=async(j,entropy)=>{const NY=j.hx*j.vy,NB=j.grey?1:NY+2,base=[j.hx,j.vy,j.grey].join();const [h,cp,pp,xp]=await Promise.all([
    entropy?once("h"+base,()=>Promise.all([pipe(SYNC(NB,NY),["first","again","listed"],ls),pipe(STEP,["main"],lk),pipe(SCAN(NB),["a","b","c"],lc),pipe(WRITE(NB,NY),["main"],lw)]).then(x=>x.flat())):null,
-   j.grey?null:once("c"+base,()=>pipe(CHROMA(NB,NY),["main"],lh).then(x=>x[0])),once("p"+base,()=>pipe(PIXELS(j.hx,j.vy,j.grey),["main"],lp).then(x=>x[0])),j.by?once("x",()=>pipe(EXPAND,["main"],lx).then(x=>x[0])):null]);return{h,cp,pp,xp}};
+   j.grey?null:once("c"+base,()=>pipe(CHROMA(NB,NY),["main"],lh).then(x=>x[0])),once("p"+base,()=>pipe(PIXELS(j.hx,j.vy,j.grey),["main"],lp).then(x=>x[0])),j.by?once("x",()=>pipe(EXPAND,["main"],lx).then(x=>x[0])):null]);if(h)able.add(base);return{h,cp,pp,xp}};
+ // chunks of a file, and its coefficients: how many, or how many the GPU may find
+ const chunks=x=>Math.ceil(x.size/128),cap=x=>x.by?x.entries:x.en?x.en.length/4:chunks(x)*32*EN;
  return{pipes,
-  /** items: parseJpeg() results of one size and layout, all baseline or all with coefficients (`en`, `bs`). Records everything up to the
-   *  chroma planes. Returns pixels(), see make() in index.js, and what to read back. */
-  record(items,{h,cp,pp,xp},pass,upload){const j=items[0],N=items.length,{mw,mh,blocks:B}=j,Q=dev.queue,gpu=!j.en,compact=!!j.by;const im=new Uint32Array(N*16);let nsub=0,bytes=0,luts=[ZL],lutAt=ZL.length,seen=new Map(),bits=0,ens=0;const at=[];
-   if(gpu)items.forEach((x,i)=>{const t=table(x.huff);if(!seen.has(t)){seen.set(t,lutAt);luts.push(t.lut);lutAt+=t.lut.length}const lo=seen.get(t);at.push(nsub*128);im[i*16+1]=nsub;t.meta.forEach((v,k)=>im[i*16+4+k]=k&1?v:v+lo);im.set(x.tid,i*16+12);x.n0=nsub;nsub+=Math.ceil(x.size/128)});
-   else items.forEach((x,i)=>{im[i*16+2]=ens;if(compact){at.push(bytes);im[i*16+3]=bytes/4;bytes+=x.by.length;ens+=x.entries}else{at.push(ens*4);ens+=x.en.length/4}});
-   const SB=gpu&&buf("S",nsub*128+16);
-   if(gpu)items.forEach((x,i)=>{const u=wasmUnstuff(x.d,x.scan,x.size);im[i*16]=(at[i]+u.len)*8;Q.writeBuffer(SB,at[i],u.data)});
-   const all=new Uint32Array(N*208+(compact?64:nsub)),q=new Float32Array(all.buffer,N*64,N*192);all.set(im);items.forEach((x,i)=>x.q.forEach((t,k)=>q.set(t,i*192+k*64)));if(gpu)items.forEach((x,i)=>all.fill(i,N*208+x.n0,N*208+x.n0+Math.ceil(x.size/128)));
-   if(compact)all.set(ZZ,N*208);const groups=compact?B+63>>6:Math.ceil(nsub/256),PB=buf("P",32,U),IM=buf("im",all.byteLength),cap=Math.ceil(nsub*128*EN/4),en=buf("en",gpu?cap*4+16:ens*4+16),bs=buf("bs",N*(B+1)*4);
-   Q.writeBuffer(PB,0,new Uint32Array([nsub,mw,mh,N,groups,cap,B,j.NB]));Q.writeBuffer(IM,0,all);
-   const ch=buf("chroma",j.grey?16:mw*mh*128*N);let bad=null;
-   if(gpu){const LU=buf("L",lutAt*4),st=buf("st",nsub*4*NS),us=buf("us",nsub*4),cn=buf("cn",nsub*16*NS),tt=buf("tt",(groups+1+N)*16),args=buf("args",16,"indirect"),n=Math.ceil(nsub/64);bad=buf("bad",16+8*N);
+  /** true once the GPU could read such files right away */
+  readable:j=>able.has([j.hx,j.vy,j.grey].join()),
+  /** bytes that the coefficients of an image need */
+  room:x=>cap(x)*4,
+  /** items: parseJpeg() results of one size and layout, all baseline or all with coefficients (`en`, `bs`). parts: [[first, count], ...], see submit() in
+   *  index.js. Records the Huffman decoding of all of them. Returns what to read back, and part(), which records everything of a part up to the chroma planes */
+  record(items,{h,cp,pp,xp},pass,parts){const j=items[0],N=items.length,{mw,mh,blocks:B}=j,Q=dev.queue,gpu=!j.en,compact=!!j.by,most=f=>Math.max(...parts.map(([z,n])=>items.slice(z,z+n).reduce((s,x)=>s+f(x),0)));
+   const EB=most(cap)*4+16,TB=compact&&most(x=>x.by.length),M=most(()=>1);let bad=null,write;
+   if(gpu){const im=new Uint32Array(N*16),luts=[ZL],seen=new Map();let nsub=0,lutAt=ZL.length;
+    for(const [z,n] of parts){const own=items.slice(z,z+n),most=own.reduce((s,x)=>s+cap(x),0);own.forEach((x,i)=>{const t=table(x.huff),at=(z+i)*16;if(!seen.has(t)){seen.set(t,lutAt);luts.push(t.lut);lutAt+=t.lut.length}const lo=seen.get(t);im.set([0,nsub,z,most],at);t.meta.forEach((v,k)=>im[at+4+k]=k&1?v:v+lo);im.set(x.tid,at+12);x.n0=nsub;nsub+=chunks(x)})}
+    const SB=buf("S",nsub*128+16);items.forEach((x,i)=>{const u=wasmUnstuff(x.d,x.scan,x.size);im[i*16]=(x.n0*128+u.len)*8;Q.writeBuffer(SB,x.n0*128,u.data)});
+    const all=new Uint32Array(N*208+nsub);all.set(im);items.forEach((x,i)=>all.fill(i,N*208+x.n0,N*208+x.n0+chunks(x)));
+    const groups=Math.ceil(nsub/256),PB=buf("P",32,U),IM=buf("im",all.byteLength);Q.writeBuffer(PB,0,new Uint32Array([nsub,mw,mh,N,groups,0,B,j.NB]));Q.writeBuffer(IM,0,all);
+    const LU=buf("L",lutAt*4),st=buf("st",nsub*4*NS),us=buf("us",nsub*4),cn=buf("cn",nsub*16*NS),tt=buf("tt",(groups+1+N)*16),args=buf("args",16,"indirect"),n=Math.ceil(nsub/64);bad=buf("bad",16+8*N);
     let a=0;for(const l of luts){Q.writeBuffer(LU,a*4,l);a+=l.length}Q.writeBuffer(bad,0,new Uint32Array(4+2*N));
     const [first,again,listed,step,sa,sb,sc,wr]=h,p=pass("sync"),wl=buf("wl",16+nsub*8),sg=bg(ls,PB,SB,LU,st,us,cn,wl,null,IM),kg=bg(lk,wl,args);Q.writeBuffer(wl,0,new Uint32Array([1,0,0,0]));
     p.setBindGroup(0,sg);p.setPipeline(first);p.dispatchWorkgroups(n);p.setPipeline(again);p.dispatchWorkgroups(n);
     for(let r=Math.max(...items.map(rounds));r>0;r--){p.setPipeline(step);p.setBindGroup(0,kg);p.dispatchWorkgroups(1);p.setPipeline(listed);p.setBindGroup(0,sg);p.dispatchWorkgroupsIndirect(args,0)}
-    p.setBindGroup(0,bg(lc,PB,cn,tt,st,us,bad,bs,IM));p.setPipeline(sa);p.dispatchWorkgroups(groups);p.setPipeline(sb);p.dispatchWorkgroups(1);p.setPipeline(sc);p.dispatchWorkgroups(Math.ceil(N/16));
-    const w=pass("write");w.setPipeline(wr);w.setBindGroup(0,bg(lw,PB,SB,LU,us,cn,tt,en,bs,IM));w.dispatchWorkgroups(n)}
-   else if(compact){const tk=buf("tokens",bytes);items.forEach((x,i)=>{upload(tk,at[i],x.by);x.by=null});const p=pass("expand");p.setPipeline(xp);p.setBindGroup(0,bg(lx,PB,tk,IM,en,bs));p.dispatchWorkgroups(groups,N)}
-   else items.forEach((x,i)=>{upload(en,at[i],x.en);upload(bs,i*(B+1)*4,x.bs);x.en=x.bs=null});
-   if(!j.grey){const p=pass("chroma");p.setPipeline(cp);p.setBindGroup(0,bg(lh,PB,en,null,ch,IM,bs));p.dispatchWorkgroups(Math.ceil(mw/4),mh,N)}
-   return{ten:true,both:true,back:gpu&&{buffer:bad,size:16+8*N,good:(v,i)=>v[4+i]===0&&v[4+N+i]>=B},
-    pixels(pass,{b,u,y0,h,last}){const p=pass("pixels"),v=8*j.vy;p.setPipeline(pp);p.setBindGroup(0,bg(lp,PB,en,ch,b,bs,IM,u));p.dispatchWorkgroups(Math.ceil(mw*j.hx*j.vy/8/R),(last?mh:(y0+h)/v)-y0/v,N)}}}}}
+    p.setBindGroup(0,bg(lc,PB,cn,tt,st,us,bad,IM));p.setPipeline(sa);p.dispatchWorkgroups(groups);p.setPipeline(sb);p.dispatchWorkgroups(1);p.setPipeline(sc);p.dispatchWorkgroups(Math.ceil(N/16));
+    write=(pass,[z,n],en,bs)=>{const u=buf("part",16,U),from=items[z].n0,to=items[z+n]?.n0??nsub,w=pass("write");Q.writeBuffer(u,0,new Uint32Array([from,to,0,0]));w.setPipeline(wr);w.setBindGroup(0,bg(lw,PB,SB,LU,us,cn,tt,en,bs,IM,u));w.dispatchWorkgroups(Math.ceil((to-from)/64))}}
+   return{back:gpu&&{buffer:bad,size:16+8*N,good:(v,i)=>v[4+i]===0&&v[4+N+i]>=B},
+    /** Returns pixels(), see make() in index.js */
+    part(k,pass,upload){const [z,n]=parts[k],own=items.slice(z,z+n),all=new Uint32Array(n*208+(compact?64:0)),q=new Float32Array(all.buffer,n*64,n*192),at=[],groups=compact?B+63>>6:0;let ens=0,bytes=0;
+     own.forEach((x,i)=>{x.q.forEach((t,k)=>q.set(t,i*192+k*64));if(gpu)return;all[i*16+2]=ens;all[i*16+3]=bytes/4;at.push(compact?bytes:ens*4);ens+=cap(x);if(compact)bytes+=x.by.length});if(compact)all.set(ZZ,n*208);
+     // P: first for all rows, then for each band
+     const PB=buf("partP",256*258,U),IM=buf("partIm",all.byteLength),en=buf("en",EB),bs=buf("bs",M*(B+1)*4),P=(k,from,rows)=>{Q.writeBuffer(PB,k*256,new Uint32Array([from,mw,mh,n,groups,rows,B,j.NB]));return{buffer:PB,offset:k*256,size:32}},all_=P(0,0,mh);let bands=0;Q.writeBuffer(IM,0,all);
+     if(gpu)write(pass,parts[k],en,bs);
+     else if(compact){const tk=buf("tokens",TB);own.forEach((x,i)=>{upload(tk,at[i],x.by);x.by=null});const p=pass("expand");p.setPipeline(xp);p.setBindGroup(0,bg(lx,all_,tk,IM,en,bs));p.dispatchWorkgroups(groups,n)}
+     else own.forEach((x,i)=>{upload(en,at[i],x.en);upload(bs,i*(B+1)*4,x.bs);x.en=x.bs=null});
+     return{ten:true,both:true,pixels(pass,{b,u,y0,h,last}){const v=8*j.vy,first=y0/v,end=last?mh:(y0+h)/v;let I=all_,ch;
+      // chroma is interpolated between rows, so also the ones next to the band are needed
+      if(j.grey)ch=buf("chroma",16);else{const from=Math.max(0,first-1),rows=Math.min(mh,end+1)-from;ch=buf("chroma",mw*128*Math.min(mh,h/v+3)*M);I=P(++bands,from,rows);const p=pass("chroma");p.setPipeline(cp);p.setBindGroup(0,bg(lh,I,en,null,ch,IM,bs));p.dispatchWorkgroups(Math.ceil(mw/4),rows,n)}
+      const p=pass("pixels");p.setPipeline(pp);p.setBindGroup(0,bg(lp,I,en,ch,b,bs,IM,u));p.dispatchWorkgroups(Math.ceil(mw*j.hx*j.vy/8/R),end-first,n)}}}}}}}
