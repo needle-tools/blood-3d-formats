@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-29 – Lamps on a Pixel 7a
+
+### Fixed
+
+- Lamps no longer look black on a Pixel 7a (Mali-G710) with WebGPU. Its graphics driver compiles one of our shaders wrongly, so we now write it differently.
+
 ## 2026-12-28 – Better meshes while you look, and extensions of your own
 
 ### Added

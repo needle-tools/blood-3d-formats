@@ -97,6 +97,7 @@ const SPREAD=`
   if((flags&512u)!=0u){let part=(ior-1.)*.025*num(m+217u);let size=length(ray);let blur=log2(F.size.x)*rough*clamp(ior*2.-2.,0.,1.);
    let r1=refract(-v,n,1./max(ior-part,1.));let c1_=F.clip*vec4f(i.world+normalize(r1)*size,1.);through.r=soft(vec2f(c1_.x/c1_.w*.5+.5,.5-c1_.y/c1_.w*.5),blur).r;
    let r2=refract(-v,n,1./(ior+part));let c2_=F.clip*vec4f(i.world+normalize(r2)*size,1.);through.b=soft(vec2f(c2_.x/c2_.w*.5+.5,.5-c2_.y/c2_.w*.5),blur).b;}`;
+// sun() asks for a shadow (l.d.y) before it calls lit(): without that, the driver of Mali-G710 (r54p3) made every lamp black in the short shaders, with Chrome and with wgpu
 /** fix: only with slim. What is the same for all pixels, so that nobody has to ask: flags of the material, its textures, flags of the draw, orm: occlusion is in the same image as roughness.
  *  translucent: diffuse transmission, spread: dispersion, dull: specular glossiness, cloudy: light is scattered inside, retro: light goes back to where it comes from, all five only with large. soak: only the light that gets into cloudy materials, for a texture that is blurred then.
  *  slots: bits of the textures the shader reads. large: with the extensions. uvs, tangents: as for the vertices. lamps: the file has lights. brushed: anisotropy, film: iridescence, both only with large. scene: with the lights of the app */
@@ -141,7 +142,7 @@ fn arrive(kind:u32,color:vec3f,at:vec3f,range:f32,dir:vec3f,angles:vec2f,p:vec3f
  let to=at-p;let d=length(to);let l=to/max(d,1e-9);r.color/=max(d*d,.01);if(range>0.){r.color*=sq(saturate(1.-sq(sq(d/range))));}
  if(kind==2u){r.color*=smoothstep(angles.x,angles.y,dot(l,r.l));}r.l=l;return r;}
 ${lamps?`fn lamp(k:u32,p:vec3f)->Ray{let q=F.more.x+k*16u;return arrive(plan[q],num3(q+1u),num3(q+4u),num(q+7u),num3(q+8u),vec2f(num(q+11u),num(q+12u)),p);}
-`:""}${scene?`fn sun(k:u32,p:vec3f,n:vec3f${deep?",deep:f32":""})->Ray{let l=Z.lamps[k];var r=arrive(u32(l.a.w),l.a.rgb,l.b.xyz,l.b.w,l.c.xyz,vec2f(l.c.w,l.d.x),p);if(dot(n,r.l)>0.&&any(r.color>vec3f(0.))){r.color*=lit(k,p,n);}${deep?"else if(deep>=0.&&any(r.color>vec3f(0.))){r.color*=lit(k,p+r.l*deep,-n);}":""}return r;}
+`:""}${scene?`fn sun(k:u32,p:vec3f,n:vec3f${deep?",deep:f32":""})->Ray{let l=Z.lamps[k];var r=arrive(u32(l.a.w),l.a.rgb,l.b.xyz,l.b.w,l.c.xyz,vec2f(l.c.w,l.d.x),p);if(l.d.y>=0.&&dot(n,r.l)>0.&&any(r.color>vec3f(0.))){r.color*=lit(k,p,n);}${deep?"else if(l.d.y>=0.&&deep>=0.&&any(r.color>vec3f(0.))){r.color*=lit(k,p+r.l*deep,-n);}":""}return r;}
 `:""}`:""}${film?`// Belcour and Barla, "A Practical Extension to Microfacet Theory for the Modeling of Varying Iridescence", as in the glTF specification and three.js
 fn schlick(f0:vec3f,x:f32)->vec3f{let k=exp2((-5.55473*x-6.98316)*x);return f0*(1.-k)+k;}
 fn waves(path_:f32,shift:vec3f)->vec3f{let p=path_*6.2831853e-9;let e=exp(-p*p*vec3f(4.3278e9,9.3046e9,6.6121e9));let c=cos(vec3f(1.6810e6,1.7953e6,2.2084e6)*p+shift);

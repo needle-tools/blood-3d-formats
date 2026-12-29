@@ -1,7 +1,9 @@
 // three.js: a GLTFLoader plugin that compresses JPEG, PNG and WebP textures on the GPU while loading, and reads those in KTX2 files.
 //   new GLTFLoader().register(compressedTextures(renderer))
-import {Cache,CompressedCubeTexture,CompressedTexture,CubeReflectionMapping,DataTexture,ExternalTexture,LinearFilter,LinearMipmapLinearFilter,LinearSRGBColorSpace,Loader,LoaderUtils,EquirectangularReflectionMapping,RED_RGTC1_Format,REVISION,RGB_BPTC_UNSIGNED_Format,RGBA_ASTC_4x4_Format,RGBA_ASTC_8x8_Format,RGBA_BPTC_Format,RGBA_ETC2_EAC_Format,RGB_ETC2_Format,Texture} from "three";
+import {Cache,CompressedCubeTexture,CompressedTexture,CubeReflectionMapping,DataTexture,ExternalTexture,LinearFilter,LinearMipmapLinearFilter,LinearSRGBColorSpace,Loader,LoaderUtils,EquirectangularReflectionMapping,R11_EAC_Format,RED_RGTC1_Format,RGB_BPTC_UNSIGNED_Format,RGBA_ASTC_4x4_Format,RGBA_ASTC_8x8_Format,RGBA_BPTC_Format,RGBA_ETC2_EAC_Format,RGB_ETC2_Format,Texture} from "three";
 import {createTextureLoader,requiredFeatures,requiredLimits,workerPool} from "./index.js";
+import {firstEncoder} from "./first.js";
+import {unturned} from "./size.js";
 import {parseKtx2,ktx2Target,readKtx2} from "./ktx2.js";
 
 /** A texture of WebGPURenderer. Clones share the GPU texture; it is freed when all that were rendered are disposed, and can't be used again then. */
@@ -11,22 +13,29 @@ export class GPUCompressedTexture extends ExternalTexture{
  get sourceTexture(){this.shared?.users.add(this);this.shared?.shown?.();return this.shared?.gpu??null}
  set sourceTexture(_){}
  copy(from){Texture.prototype.copy.call(this,from);this.shared=from.shared;return this}
- dispose(){super.dispose();const {users,gpu}=this.shared;if(users.delete(this)&&!users.size){this.shared.gone=true;gpu.destroy()}}
+ dispose(){super.dispose();const {users,gpu}=this.shared;if(users.delete(this)&&!users.size){this.shared.gone=true;this.shared.shown?.();gpu.destroy()}}
  /** another GPU texture in place of the present one, for all clones. three.js takes it with the next frame */
  replace(gpu){const {shared}=this;if(shared.gone)return gpu.destroy();const old=shared.gpu,users=[...shared.users];shared.gpu=gpu;
   // three.js only accepts a new one after it has let go of the old one
   for(const t of users){Texture.prototype.dispose.call(t);t.needsUpdate=true}old.destroy()}
 }
 
-const R11_EAC=37488; // R11_EAC_Format of three.js, which older versions don't have
+/** The same for WebGL, where three.js uploads the blocks */
+class FirstTexture extends CompressedTexture{
+ constructor(...a){super(...a);this.shared={users:new Set([this])};this.onUpdate=()=>this.shared.shown?.()}
+ copy(from){super.copy(from);this.shared=from.shared;this.shared.users.add(this);return this}
+ // the garbage collector may have textures that nobody uses any more once the better blocks are there
+ replace({mipmaps,format}){const {shared}=this;for(const t of shared.users){t.dispose();t.mipmaps=mipmaps;t.format=format;t.needsUpdate=true}shared.users=new Set()}
+}
+
 // WebGL has no access to WebGPU textures: the blocks take a detour through memory and become an ordinary CompressedTexture
-async function readBack(dev,tex,format,B){
- const red={"bc4-r-unorm":RED_RGTC1_Format,"eac-r11unorm":R11_EAC}[tex.format],S=red?8:16;
+async function readBack(dev,tex,format,B,Type=CompressedTexture){
+ const red={"bc4-r-unorm":RED_RGTC1_Format,"eac-r11unorm":R11_EAC_Format}[tex.format],S=red?8:16;
  const levels=[];let size=0;for(let l=0;l<tex.mipLevelCount;l++){const width=Math.max(1,tex.width>>l),height=Math.max(1,tex.height>>l),w=Math.ceil(width/B),h=Math.ceil(height/B),row=w*S+255&~255;levels.push({width,height,w,h,row,at:size});size+=row*h}
  const b=dev.createBuffer({size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ}),e=dev.createCommandEncoder();
  levels.forEach((l,i)=>e.copyTextureToBuffer({texture:tex,mipLevel:i},{buffer:b,offset:l.at,bytesPerRow:l.row},[l.w*B,l.h*B]));dev.queue.submit([e.finish()]);tex.destroy();await b.mapAsync(GPUMapMode.READ);
  const all=new Uint8Array(b.getMappedRange()),mips=levels.map(({width,height,w,h,row,at})=>{const n=w*S,data=new Uint8Array(n*h);if(n===row)data.set(all.subarray(at,at+n*h));else for(let y=0;y<h;y++)data.set(all.subarray(at+y*row,at+y*row+n),y*n);return{data,width,height}});
- b.destroy();const t=new CompressedTexture(mips,mips[0].width,mips[0].height,red??format);t.needsUpdate=true;return t}
+ b.destroy();const t=new Type(mips,mips[0].width,mips[0].height,red??format);t.needsUpdate=true;return t}
 
 // Counts the shaders that three.js is compiling on this device
 const watched=new WeakMap();
@@ -34,6 +43,7 @@ function watch(dev){if(watched.has(dev))return watched.get(dev);let n=0;const re
  dev.createRenderPipelineAsync=async d=>{n++;try{return await real(d)}finally{n--}};const count=()=>n;watched.set(dev,count);return count}
 
 const APPLE=/^Apple/.test(globalThis.navigator?.vendor??"");
+const PHONE=/Android|Mobile/.test(globalThis.navigator?.userAgent??"");
 const early=l=>{if(!APPLE)return l.warmup().catch(()=>{});l.internals.pool.start().catch(()=>{});return l.prepare().catch(()=>{})};
 const FORMATS={bc7:RGBA_BPTC_Format,astc4x4:RGBA_ASTC_4x4_Format,astc8x8:RGBA_ASTC_8x8_Format};
 /** {load(bytes, {srgb}): Promise<Texture>, loader}, or null where the browser or the GPU can't do it */
@@ -42,10 +52,11 @@ async function connect(renderer,options,pool){
  if(renderer.isWebGPURenderer){await renderer.init();const {backend}=renderer;
   if(backend.isWebGPUBackend){const f=backend.device.features;if(!f.has("texture-compression-bc")&&!f.has("texture-compression-astc"))return null;
    // Safari's GPU process crashed in about every second first visit with quick when another page with a large model had just been left, see MEASUREMENTS.md
-   const loader=await createTextureLoader(backend.device,{...options,pool:pool()}),quick=options.quick&&!APPLE,compiling=quick&&watch(backend.device);
+   const loader=await createTextureLoader(backend.device,{...options,pool:pool()}),quick=options.quick&&!APPLE,soon=!APPLE&&options.quick!==false,compiling=soon&&watch(backend.device);
    const small=async(bytes,o)=>{const {width,height}=loader.info(bytes);return new GPUCompressedTexture((await loader.small(bytes,o)).texture,width,height)};
+   const E=soon&&!quick&&firstEncoder(backend.device,loader.format),first=E&&(async(b,o)=>{const {texture,width,height}=await E.load(b,o);return new GPUCompressedTexture(texture,width,height)});
    const load=async(bytes,o)=>{const {texture,width,height,environment:q}=await loader.load(bytes,o),t=new GPUCompressedTexture(texture,width,height);
-    if(q){const c=new GPUCompressedTexture(q.texture,q.size,q.size);c.isCubeTexture=true;c.mapping=CubeReflectionMapping;for(let l=0;l<q.levels;l++)c.mipmaps.push({width:q.size>>l,height:q.size>>l});return[t,c]}return t};return{loader,load,...quick&&{small,compiling},device:backend.device,hdr:load,warmHdr:()=>loader.warmupHdr({environment:CUBES})}}}
+    if(q){const c=new GPUCompressedTexture(q.texture,q.size,q.size);c.isCubeTexture=true;c.mapping=CubeReflectionMapping;for(let l=0;l<q.levels;l++)c.mipmaps.push({width:q.size>>l,height:q.size>>l});return[t,c]}return t};return{loader,load,...soon&&{small:quick&&small,first,end:()=>E&&E.dispose(),compiling},device:backend.device,hdr:load,warmHdr:()=>loader.warmupHdr({environment:true})}}}
  const gl=renderer.getContext(),adapter=await navigator.gpu.requestAdapter();if(!adapter)return null;
  const can=(f,x)=>adapter.features.has("texture-compression-"+f)&&gl.getExtension(x),bc=can("bc","EXT_texture_compression_bptc"),astc=can("astc","WEBGL_compressed_texture_astc");
  const format=options.format??(options.block==="8x8"||!bc?"astc":"bc7");if(!(format==="bc7"?bc:astc))return null;
@@ -54,8 +65,9 @@ async function connect(renderer,options,pool){
  // ASTC HDR: WebGPU makes the blocks but can't use them, WebGL can, where the GPU has the HDR profile
  const hdr=format!=="bc7"&&!gl.getExtension("WEBGL_compressed_texture_astc").getSupportedProfiles().includes("hdr")?null:async(bytes,o)=>{const {levels,environment:q}=await loader.load(bytes,{...o,blocks:true}),F=format==="bc7"?RGB_BPTC_UNSIGNED_Format:RGBA_ASTC_4x4_Format,t=new CompressedTexture(levels,levels[0].width,levels[0].height,F);t.needsUpdate=true;
   if(q){const c=new CompressedCubeTexture(q.faces.map(m=>({width:q.size,height:q.size,mipmaps:m})),F);c.needsUpdate=true;return[t,c]}return t};
- const red=gl.getExtension(format==="bc7"?"EXT_texture_compression_rgtc":"WEBGL_compressed_texture_etc")&&(format==="bc7"||parseInt(REVISION)>=182);
- return{loader,device:dev,hdr,warmHdr:()=>hdr&&loader.warmupHdr({environment:CUBES,blocks:true}),load:async(bytes,o)=>readBack(dev,(await loader.load(bytes,red?o:{...o,channels:4})).texture,f,block)}}
+ const red=gl.getExtension(format==="bc7"?"EXT_texture_compression_rgtc":"WEBGL_compressed_texture_etc");
+ const E=!APPLE&&options.quick!==false&&firstEncoder(dev,format);
+ return{loader,device:dev,...E&&{compiling:()=>0,end:()=>E.dispose(),first:async(b,o)=>readBack(dev,(await E.load(b,o)).texture,FORMATS[format==="bc7"?"bc7":"astc4x4"],4,FirstTexture)},hdr,warmHdr:()=>hdr&&loader.warmupHdr({environment:true,blocks:true}),load:async(bytes,o)=>readBack(dev,(await loader.load(bytes,red?o:{...o,channels:4})).texture,f,block)}}
 // A KTX2 file whose blocks three.js takes as they are, for WebGL, for pages without WebGPU, and for pictures that are both colour and data. pool: for its worker.
 // null: the texture loader has to do more with it, if more() finds one
 async function ktx2(renderer,pool,bytes,{alpha,transfer},more){const k=parseKtx2(bytes);if(renderer.isWebGPURenderer)await renderer.init();
@@ -74,10 +86,8 @@ const links=new WeakMap();
 function link(renderer,options){let all=links.get(renderer);if(!all)links.set(renderer,all=new Map());
  const key=!options?[...all.keys()].at(-1)??"{}":Object.values(options).some(x=>typeof x==="function")?Symbol():JSON.stringify(options);let l=all.get(key);
  if(!l){let p,workers;const pool=()=>workers??=workerPool(options),open=()=>{const mine=p=connect(renderer,options??{},pool).then(g=>{g?.device.lost.then(()=>{if(p===mine&&!renderer.isWebGPURenderer)p=null});return g},e=>{console.warn("compressedTextures: off,",e.message??e);return null});return mine};
-  l={users:0,pool,get:()=>p??open(),async close(){if(--l.users)return;all.delete(key);const g=await p;g?.loader.dispose();workers?.dispose();if(!renderer.isWebGPURenderer)g?.device.destroy()}};all.set(key,l)}
+  l={users:0,pool,get:()=>p??open(),async close(){if(--l.users)return;all.delete(key);const g=await p;g?.end?.();g?.loader.dispose();workers?.dispose();if(!renderer.isWebGPURenderer)g?.device.destroy()}};all.set(key,l)}
  l.users++;let on=true;return{get:()=>on?l.get():Promise.resolve(null),pool:l.pool,on:()=>on,close:async()=>{if(on){on=false;await l.close()}}}}
-// only since r187 three.js takes cube maps that are already blurred
-const CUBES=parseInt(REVISION)>=187;
 
 /**
  * Takes the place of HDRLoader and EXRLoader: new CompressedHDRLoader(renderer).loadAsync("sky.hdr"). The texture is BC6H, ASTC HDR (WebGL) or, with WebGPU
@@ -93,10 +103,10 @@ export class CompressedHDRLoader extends Loader{
  parse(buffer){return this.read(buffer,false).then(x=>x[0])}
  /**
   * {background, environment} of a .hdr or .exr file: the picture, and a cube map for scene.environment that is already blurred for every roughness, which
-  * three.js otherwise does in its first frame. Before r187 three.js can't use such a cube map, and environment is the picture as well.
+  * three.js otherwise does in its first frame. Where the loader can't make one, environment is the picture as well.
   */
  async loadEnvironmentAsync(url){const full=LoaderUtils.resolveURL(url,this.path);return this.parseEnvironment(await(await request(full,this)).arrayBuffer())}
- async parseEnvironment(buffer){const [background,cube]=await this.read(buffer,CUBES);background.mapping=EquirectangularReflectionMapping;return{background,environment:cube??background}}
+ async parseEnvironment(buffer){const [background,cube]=await this.read(buffer,true);background.mapping=EquirectangularReflectionMapping;return{background,environment:cube??background}}
  async read(buffer,environment){const gpu=await this.link.get();let t,c;
   if(gpu?.hdr)try{t=await gpu.hdr(new Uint8Array(buffer),{mips:this.mips,flipY:true,environment});if(environment)[t,c]=t}catch(e){console.warn("CompressedHDRLoader: left to three.js,",e.message??e)}
   if(!t){const exr=new Uint8Array(buffer,0,1)[0]!==0x23,M=exr?await import("three/addons/loaders/EXRLoader.js"):await import("three/addons/loaders/HDRLoader.js"),d=new M[exr?"EXRLoader":"HDRLoader"]().parse(buffer);t=new DataTexture(d.data,d.width,d.height,d.format,d.type);t.flipY=!exr;t.generateMipmaps=this.mips;t.needsUpdate=true}
@@ -119,28 +129,30 @@ function uses(json){const colour=new Set(),data=new Set(),more=new Set(),alpha=n
 
 /**
  * Plugin for GLTFLoader.register(). renderer: WebGPURenderer or WebGLRenderer. options: those of createTextureLoader().
- * quick: true speeds up the first visit (WebGPU only): textures of 1024 pixels and more appear in a quarter of their size until the shaders for compressing them
- * are there. Off by default, because the full textures can take longer with it. Safari ignores it: its GPU process often crashed with it on an iPad.
+ * The first model of a page doesn't wait for the shaders of the loader: a small encoder compresses its textures, and the loader does it better after the first picture.
+ * quick: false waits instead, as Safari always does. true (WebGPU only) starts with textures in a quarter of their size.
  * KTX2 textures need neither a KTX2Loader nor WebGPU. Anything else it can't handle (AVIF, images under 64 pixels, no WebGPU) is left to three.js.
  */
 export function compressedTextures(renderer,options={}){
- const conn=link(renderer,options),ready=conn.get();let warm=false,busy=0,warming,complete=Promise.resolve();
- // with quick, the shaders of the loader would only hold up the first picture, so they come after it, or now if nothing gets loaded
- const soon=g=>{if(!warming&&!busy)warming=Promise.resolve(early(g.loader)).then(()=>{warm=true})};
- ready.then(g=>{if(!g)return;if(options.quick&&g.small){g.loader.internals.pool.start().catch(()=>{});setTimeout(()=>soon(g),50)}else early(g.loader)});
- // the full texture, once the small one has been drawn. If nobody draws, after three seconds
+ const conn=link(renderer,options),ready=conn.get();let warm=false,busy=0,over=false,warming,complete=Promise.resolve();
+ // the shaders of the loader would only hold up the first picture, so they come after it, or now if nothing gets loaded
+ const soon=g=>{if(!warming&&!busy&&!over)warming=Promise.resolve(early(g.loader)).then(()=>{warm=true})};
+ ready.then(g=>{if(!g)return;if(g.compiling){if(g.small)g.loader.internals.pool.start().catch(()=>{});if(g.small||!PHONE)setTimeout(()=>soon(g),g.small?50:1500)}else early(g.loader)});
+ // the better texture, once the first one has been drawn. If nobody draws, after three seconds. A few at a time, so that few exist twice
+ let going=0;const line=[],go=()=>{while(going<4&&line.length){going++;line.shift()()}};
  async function finish(gpu,t,bytes,o){const {shared}=t,wait=ms=>new Promise(r=>setTimeout(r,ms));
   try{await Promise.race([new Promise(r=>{shared.shown=r}),wait(3000)]);delete shared.shown;do await wait(16);while(gpu.compiling());await gpu.device.queue.onSubmittedWorkDone();if(shared.gone)return;
-   t.replace((await gpu.loader.load(bytes,o)).texture)}finally{busy--;soon(gpu)}}
+   await new Promise(r=>{line.push(r);go()});try{if(shared.gone)return;if(gpu.first&&!t.isExternalTexture)t.replace(await gpu.load(bytes,o));else t.replace((await gpu.loader.load(bytes,o)).texture)}finally{going--;go()}}finally{busy--;soon(gpu)}}
  let begun=null;
  async function make(json,index,use,read){const basis=use.basis.has(index),mine=basis&&(!renderer.isWebGPURenderer||mixed(use,index));
   // what WebGL can use as it is doesn't have to wait for a WebGPU device
-  let gpu=mine?null:await conn.get();if(!gpu&&!basis||!conn.on())return null;const def=json.images[index];
+  let gpu=mine?null:await conn.get();if(!gpu&&!basis||over)return null;const def=json.images[index];
   try{const [bytes,transfer]=await read(def),{mime,width,height}=gpu?gpu.loader.info(bytes):{mime:"image/ktx2"};if(!basis&&(!mime||Math.max(width,height)<64))return null;
    const o={srgb:use.colour.has(index),channels:use.data.has(index)&&!use.more.has(index)?1:4,alpha:use.alpha.has(index)||!(use.colour.has(index)||use.data.has(index)),transfer};let t;
    if(basis)t=await ktx2(renderer,conn.pool(),bytes,o,async()=>mixed(use,index)?null:gpu??=await conn.get())??await gpu.load(bytes,o);
-   else if(options.quick&&gpu.small&&!warm){busy++;try{t=await gpu.small(bytes,o)}catch(e){busy--;soon(gpu);throw e}const all=complete,mine=finish(gpu,t,bytes,o).catch(e=>console.warn("compressedTextures: stays small,",e.message??e));complete=all.then(()=>mine)}
-   else t=await gpu.load(bytes,o);Object.assign(t.userData,def.extras,{mimeType:mime});return t}
+   else if(gpu.compiling&&!warm&&(gpu.small||width*height<=2**24)){busy++;try{t=await(gpu.small?gpu.small(bytes,o):gpu.first(new Blob([unturned(bytes,mime)],{type:mime}),{...o,size:[width,height]}))}catch(e){busy--;soon(gpu);if(gpu.small)throw e}}
+   if(!t)t=await gpu.load(bytes,o);else if(t.shared&&!basis){const all=complete,mine=finish(gpu,t,bytes,o).catch(e=>console.warn("compressedTextures: isn't compressed any better,",e.message??e));complete=all.then(()=>mine)}
+   Object.assign(t.userData,def.extras,{mimeType:mime});return t}
   catch(e){console.warn(basis?"compressedTextures: a KTX2 texture can't be read,":"compressedTextures: left to three.js,",def.uri??def.name??index,e.message??e);return null}}
  // images used both as colour and as data are left to three.js, which can view one texture both ways
  const mixed=(use,i)=>use.colour.has(i)&&use.data.has(i),stock=(use,i)=>mixed(use,i)&&!use.basis.has(i);
@@ -179,9 +191,9 @@ export function compressedTextures(renderer,options={}){
    todo?.forEach(t=>t.fail(Error("file ends early")));
    return await new Promise((ok,no)=>{begun=own;try{loader.parse(n===all.length?all.buffer:all.buffer.slice(0,n),path,ok,no)}finally{begun=null}})
   }catch(e){manager.itemError(url);throw e}finally{manager.itemEnd(url)}};
- /** with quick: resolves when all textures loaded so far are there in full. Draw again then, unless you draw all the time */
+ /** resolves when all textures loaded so far have their final quality. Draw again then, unless you draw all the time */
  Object.defineProperty(plugin,"complete",{get:()=>complete});
- /** frees the workers and the memory for loading once no other plugin or HDR loader of this renderer needs them. Loaded textures stay. Later models are left to three.js */
- plugin.dispose=()=>conn.close();
+ /** frees the workers and the memory for loading once no other plugin or HDR loader of this renderer needs them. Loaded textures stay, and those that still get better do so first. Later models are left to three.js */
+ plugin.dispose=async()=>{over=true;await complete;await conn.close()};
  /** resolves to the texture loader, or null if textures are left to three.js */
  plugin.ready=ready.then(x=>x?.loader??null);return plugin}

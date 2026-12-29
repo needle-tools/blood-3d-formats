@@ -30,10 +30,11 @@ const ENC=(fmt,f16,n,fine,two)=>half(f16)+LEVEL+`
 @group(0) @binding(1) var<storage,read> t:array<vec4u>;
 @group(0) @binding(2) var<storage,read_write> o:array<vec4u>;
 @group(0) @binding(3) var<storage,read> tb:array<u32>;
-var<private> pc:array<vec${n}<H>,16>;
-${FOUR}${encoder(fmt,n,"pc[k]",two?"split":fine)}${two?later(4):""}
+// the pixels wait as they came: unpacked, they would take registers that phones don't have
+var<private> pc:array<u32,16>;fn px_(k:u32)->vec${n}<H>{return vec${n}<H>(${n===3?"rgb10":"unpack4x8unorm"}(pc[k])*16.);}
+${FOUR}${encoder(fmt,n,"px_(k)",two?"split":fine)}${two?later(4):""}
 ${WALK}${n===4?"var mn=1.;":""}
- ${[0,1,2,3].map(r=>`{let v=four(g.z*l.size+l.at,l.row,l.w,l.h,g.x,g.y*4u+${r}u);${[0,1,2,3].map(c=>`let p${c}=${n===3?"rgb10":"unpack4x8unorm"}(v[${c}]);pc[${r*4+c}]=V(p${c}*16.);`).join("")}${n===4?"mn=min(mn,min(min(p0.a,p1.a),min(p2.a,p3.a)));":""}}`).join("\n ")}
+ ${[0,1,2,3].map(r=>`{let v=four(g.z*l.size+l.at,l.row,l.w,l.h,g.x,g.y*4u+${r}u);${[0,1,2,3].map(c=>`${n===4?`let p${c}=unpack4x8unorm(v[${c}]);`:""}pc[${r*4+c}]=v[${c}];`).join("")}${n===4?"mn=min(mn,min(min(p0.a,p1.a),min(p2.a,p3.a)));":""}}`).join("\n ")}
  ${n===4?"opaque=mn>.998;":""}emit(g.z*l.image+l.base+g.y*l.stride+g.x,0u);${two?"later(g.x|(g.y<<16u),g.z|(l.level<<8u));":""}}`;
 // the hard blocks of all levels
 const ENC2=(fmt,f16,flat)=>half(f16)+LEVEL+`
@@ -41,7 +42,7 @@ const ENC2=(fmt,f16,flat)=>half(f16)+LEVEL+`
 @group(0) @binding(1) var<storage,read> t:array<vec4u>;
 @group(0) @binding(2) var<storage,read_write> o:array<vec4u>;
 @group(0) @binding(3) var<storage,read> tb:array<u32>;
-${FOUR}${second(fmt,4,[0,1,2,3].map(r=>`{let q=four(z*l[v].size+l[v].at,l[v].row,l[v].w,l[v].h,g.x,g.y*4u+${r}u);${[0,1,2,3].map(c=>`pc[${r*4+c}]=V(rgb10(q[${c}])*16.);`).join("")}}`).join(""),"z*l[v].image+l[v].base+g.y*l[v].stride+g.x",flat)}`;
+${FOUR}${second(fmt,4,[0,1,2,3].map(r=>`{let q=four(z*l[v].size+l[v].at,l[v].row,l[v].w,l[v].h,g.x,g.y*4u+${r}u);${[0,1,2,3].map(c=>`pc[${r*4+c}]=q[${c}];`).join("")}}`).join(""),"z*l[v].image+l[v].base+g.y*l[v].stride+g.x",flat)}`;
 
 // only the red channel, in blocks of 8 bytes
 const ENCR=format=>{const {code,scale}=redEncoder(format);return LEVEL+`
@@ -100,6 +101,7 @@ export async function createTextureLoader(dev,{format,block="4x4",quality="best"
  // on NVIDIA half floats make the encoders slower, and a quarter slower to compile
  const f16=dev.features.has("shader-f16")&&!/nvidia/i.test(dev.adapterInfo?.vendor??""),B8=block==="8x8",fmt=format??(B8?"astc":dev.features.has("texture-compression-bc")?"bc7":dev.features.has("texture-compression-astc")?"astc":null);
  if(block!=="4x4"&&!(B8&&fmt==="astc"))throw Error("block has to be \"4x4\", or \"8x8\" with ASTC");
+ if(format&&format!=="bc7"&&format!=="astc")throw Error("format has to be \"bc7\" or \"astc\"");
  if(!fmt||!dev.features.has(fmt==="bc7"?"texture-compression-bc":"texture-compression-astc"))throw Error("device needs texture-compression-bc or texture-compression-astc");
  // for textures of which only red is used; with 8x8 blocks, ASTC takes even less
  const redFormat=B8?null:fmt==="bc7"?"bc4-r-unorm":dev.features.has("texture-compression-etc2")?"eac-r11unorm":null;
@@ -134,9 +136,9 @@ export async function createTextureLoader(dev,{format,block="4x4",quality="best"
   encPipe=(n,red)=>red?once("red",()=>pipe(ENCR(redFormat),["main"],le)):once(B8?"e8":"e"+n,()=>Promise.all((B8?[ENC8(f16,+fine),fine&&ENC8(f16,2)]:[ENC(fmt,f16,n,fine,two),two&&ENC2(fmt,f16,/apple/i.test(dev.adapterInfo?.vendor??""))]).map((c,i,{1:c2})=>c&&once(c,()=>pipe(c,["main"],i?le2:c2?le1:le)))).then(x=>x.flat()));
  // Large uploads. Chromium: through mapped buffers that are used again, one copy less than writeBuffer. Safari: writeBuffer is faster.
  const staged=!!globalThis.navigator?.userAgentData,stage=[];
- const uploader=e=>{const used=[];let s,at=0;return{put(b,to,x){const n=x.byteLength;if(!staged)dev.queue.writeBuffer(b,to,x);else{if(!s||at+n>s.size){const k=stage.findIndex(y=>y.size>=n);s=k<0?dev.createBuffer({size:Math.max(n,2**24),usage:BUF.src|2,mappedAtCreation:true}):stage.splice(k,1)[0];s.view??=new Uint8Array(s.getMappedRange());used.push(s);at=0}s.view.set(x,at);e.copyBufferToBuffer(s,at,b,to,n);at+=n+15&~15}pool.recycle(x.buffer)},
+ const uploader=e=>{const used=[];let s,at=0;return{put(b,to,x){const n=x.byteLength;if(!staged)dev.queue.writeBuffer(b,to,x);else{if(!s||at+n>s.size){const k=stage.findIndex(y=>y.size>=n);let m;try{m=k<0?dev.createBuffer({size:Math.max(n,2**24),usage:BUF.src|2,mappedAtCreation:true}):stage.splice(k,1)[0]}catch{/* no memory for it */dev.queue.writeBuffer(b,to,x);pool.recycle(x.buffer);return}s=m;s.view??=new Uint8Array(s.getMappedRange());used.push(s);at=0}s.view.set(x,at);e.copyBufferToBuffer(s,at,b,to,n);at+=n+15&~15}pool.recycle(x.buffer)},
   // decoded images -> rows in b
-  image(b,items,at,pitch){const {W,H}=items[0],t=image(W,H,items.length);items.forEach(({im,y},z)=>{dev.queue.copyExternalImageToTexture({source:im,origin:[0,y??0]},{texture:t,origin:[0,0,z],premultipliedAlpha:false},[W,H]);if(y===undefined)im.close();e.copyTextureToBuffer({texture:t,origin:[0,0,z]},{buffer:b,offset:at[z],bytesPerRow:pitch,rowsPerImage:H},[W,H])})},
+  image(b,items,at,pitch){const {W,H}=items[0];if(items[0].im.texture)return items.forEach(({im,y},z)=>e.copyTextureToBuffer({texture:im.texture,origin:[0,y??0]},{buffer:b,offset:at[z],bytesPerRow:pitch,rowsPerImage:H},[W,H]));const t=image(W,H,items.length);items.forEach(({im,y,keep},z)=>{dev.queue.copyExternalImageToTexture({source:im,origin:[0,y??0]},{texture:t,origin:[0,0,z],premultipliedAlpha:false},[W,H]);if(y===undefined&&!keep)im.close();e.copyTextureToBuffer({texture:t,origin:[0,0,z]},{buffer:b,offset:at[z],bytesPerRow:pitch,rowsPerImage:H},[W,H])})},
   seal(){for(const s of used){s.unmap();s.view=null}},free(){for(const s of used)s.mapAsync(2).then(()=>{stage.length<8?stage.push(s):s.destroy()},()=>{})}}};
  const up4=x=>(x+3)&~3;
  // blocks of all levels, also as groups of pixels; with 8x8 blocks the blocks in q
@@ -185,7 +187,7 @@ export async function createTextureLoader(dev,{format,block="4x4",quality="best"
   const {out,b,rest}=make(r.pass,p,N,srgb,x.pipes[1],x.pipes[2],{...png.rows(B.map(b=>b.j),x.pipes[0],up.put,up.image),opaque:x.opaque});r.end();
   B.forEach(({img,y},z)=>{const q=img.plan??=plan(img.j.W,img.j.H,mips,null,x.red);img.out??=output(q,srgb);e.copyBufferToTexture({buffer:out,offset:z*p.q.blocks*bytes(p.q),bytesPerRow:l.stride*bytes(p.q)},{texture:img.out,origin:[0,y]},[p.W,p.H]);
    if(mips){const n=halfSize(q);img.half??=halves.get(n)?.pop()??dev.createBuffer({size:n,usage:BUF.dst|BUF.src});e.copyBufferToBuffer(b,z*rest*64,img.half,y/8*p.lv[1].stride*64,rest*64)}});
-  r.finish();up.seal();dev.queue.submit([e.finish()]);up.free();r.report();B.forEach(({img})=>{if(--img.strips)return;img.j.im?.close();if(mips)ready({kind:"mips",img,j:{W:img.plan.W,H:img.plan.H},srgb,mips,red:x.red,alpha:img.alpha,opaque:x.opaque,no:img.fail},img.path).catch(img.fail);else img.ok({texture:img.out,width:img.j.W,height:img.j.H,path:img.path})});return dev.queue.onSubmittedWorkDone()}
+  r.finish();up.seal();dev.queue.submit([e.finish()]);up.free();r.report();B.forEach(({img})=>{if(--img.strips)return;if(!img.j.keep)img.j.im?.close();if(mips)ready({kind:"mips",img,j:{W:img.plan.W,H:img.plan.H},srgb,mips,red:x.red,alpha:img.alpha,opaque:x.opaque,no:img.fail},img.path).catch(img.fail);else img.ok({texture:img.out,width:img.j.W,height:img.j.H,path:img.path})});return dev.queue.onSubmittedWorkDone()}
  function finishStrips(B,e,r,up){const x=B[0],N=B.length,p=plan(x.j.W,x.j.H,true,null,x.red),n=halfSize(p),bp=p.q??p;
   const {out:bo}=make(r.pass,p,N,x.srgb,x.pipes[1],x.pipes[2],{first:1,start:(b,rest)=>B.forEach(({img},z)=>e.copyBufferToBuffer(img.half,0,b,z*rest*64,n))});r.end();
   B.forEach(({img},z)=>{bp.lv.forEach((l,k)=>{if(k)e.copyBufferToTexture({buffer:bo,offset:(z*bp.blocks+l.base)*bytes(bp),bytesPerRow:l.stride*bytes(bp)},{texture:img.out,mipLevel:k},[l.bw*BS,l.bh*BS])});const h=halves.get(n);h?h.push(img.half):halves.set(n,[img.half]);img.half=null});
@@ -331,6 +333,8 @@ export async function createTextureLoader(dev,{format,block="4x4",quality="best"
    if(r){const n=count(),texture=make(n);for(let l=0,at=0;l<n;l++){const a=Math.max(1,w>>l),b=Math.max(1,h>>l);const own=a*b*4;dev.queue.writeTexture({texture,mipLevel:l},r.subarray(at,at+own),{bytesPerRow:a*4,rowsPerImage:b},[a,b]);at+=own}return{texture,width:w,height:h}}
    const o={premultiplyAlpha:"none",colorSpaceConversion:"none"},whole=await createImageBitmap(new Blob([unturned(bytes,mime)],{type:mime}),o),k=Math.max(whole.width,whole.height)<1024?1:4;w=Math.max(1,Math.round(whole.width/k));h=Math.max(1,Math.round(whole.height/k));const n=count(),texture=make(n);
    let last=whole;for(let l=0;l<n;l++){const a=Math.max(1,w>>l),b=Math.max(1,h>>l),s=a===last.width&&b===last.height?last:await createImageBitmap(last,{...o,resizeWidth:a,resizeHeight:b,resizeQuality:"high"});dev.queue.copyExternalImageToTexture({source:s},{texture,mipLevel:l},[a,b]);if(s!==last){last.close();last=s}}last.close();return{texture,width:w,height:h}},
+  /** Compresses an ImageBitmap, or level 0 of an rgba8unorm or rgba8unorm-srgb texture with COPY_SRC. Both stay as they are. Options and result are those of load() */
+  compress(texture,{srgb=false,channels=4,alpha=true}={}){const {width:W,height:H}=texture;return request(x=>{const y={...x,srgb,mips:true,red:channels===1&&!srgb&&!!redFormat,opaque:!alpha,alpha};pixels(y,texture instanceof GPUTexture?{im:{texture,close(){}}}:{im:texture,keep:true},W,H,W*4+255&~255,"texture").catch(x.no)})},
   /** compile what .hdr and .exr files need, and with environment: true the cube map for lighting */
   async warmupHdr(o){await(await hdr()).warmup(o)},
   /** For Safari: compiles what models need, the most common first and little at once, and only while nothing is loading. warmup() would hold up the first model there */

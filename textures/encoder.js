@@ -53,27 +53,29 @@ fn near(o0:vec${n}f,o1:vec${n}f,p0:vec${n}f,q0:vec${n}f,p1:vec${n}f,q1:vec${n}f,
 // a block whose mode 6 error exceeds this (sum over 48 values, in units of (255/16)^2) also tries two subsets
 const TRY2=.25;
 // w: whatever get needs. e6: error of the mode 6 block. True if a two-subset block is better, then it is in bw.
-// Two ways to choose the partition for mode 1. FLAT is for Apple GPUs: the second pass on Sponza takes 31 instead of 38 ms on the M4, and photos gain up to
+// Two ways to choose the partition for mode 1. ranked() is for Apple GPUs: the second pass on Sponza takes 31 instead of 38 ms on the M4, and photos gain up to
 // 0.04 dB. SOLID is for the others: it is faster on NVIDIA's (15 against 17 ms or more), and on Intel's there was no difference
 const SOLID=` let A0=mat4x3<H>(S1[0],S1[1],S1[2],S1[3]);let A1=mat4x3<H>(S1[4],S1[5],S1[6],S1[7]);let A2=mat4x3<H>(S1[8],S1[9],S1[10],S1[11]);let A3=mat4x3<H>(S1[12],S1[13],S1[14],S1[15]);
  let B0=sq(A0);let B1=sq(A1);let B2=sq(A2);let B3=sq(A3);let C0=cr(A0);let C1=cr(A1);let C2=cr(A2);let C3=cr(A3);
  // rank all partitions. Straight-line code with running sums takes a quarter of the operations, and was slower on Apple GPUs
  var best=0u;var be=H(1e4);var s1=V();var m1=V();var o1=V();
  let np=select(32u,64u,e6>6.);for(var p=0u;p<np;p++){let t=tb[499u+p]&0xffffu;let a=bits(t);let b=bits(t>>4u);let c=bits(t>>8u);let d=bits(t>>12u);let x=A0*a+A1*b+A2*c+A3*d;let y=B0*a+B1*b+B2*c+B3*d;let z=C0*a+C1*b+C2*c+C3*d;let n=H(countOneBits(t));let e=rest(x,y,z,n)+rest(s-x,m-y,o-z,H(16)-n);if(e<be){be=e;best=p;s1=x;m1=y;o1=z;}}
-`,FLAT=` // Which partition? What is left beside a line through each half, measured in the plane of the block's two main axes: that takes 4 sums over the pixels for
- // each of the 64, instead of 9 in all three dimensions, so all 64 are looked at, and not only 32 for most blocks. Scaled, or half floats run out of digits
- let M=vec3f(m);let O=vec3f(o);let v=axis(M,O);let lv=dot(M,v*v)+2.*dot(O,v.xxy*v.yzz);let v2=axis(M-lv*v*v,O-lv*v.xxy*v.yzz);
- let unit=4./sqrt(max(M.x+M.y+M.z,1e-5));let hv=V(v*unit);let hw=V(v2*unit);var Q:array<vec4<H>,16>;var all=vec4<H>();
- for(var k=0u;k<16u;k++){let x=dot(S1[k],hv);let y=dot(S1[k],hw);let q=vec4<H>(x,y,x*x-y*y,H(2)*x*y);Q[k]=q;all+=q;}
- let G0=mat4x4<H>(Q[0],Q[1],Q[2],Q[3]);let G1=mat4x4<H>(Q[4],Q[5],Q[6],Q[7]);let G2=mat4x4<H>(Q[8],Q[9],Q[10],Q[11]);let G3=mat4x4<H>(Q[12],Q[13],Q[14],Q[15]);let whole=all.zw;var best=0u;var be=H(-1e4);var next=0u;var ne=H(-1e4);var third=0u;var te=H(-1e4);
- for(var p=0u;p<64u;p++){let t=tb[499u+p]&0xffffu;let q=G0*bits(t)+G1*bits(t>>4u)+G2*bits(t>>8u)+G3*bits(t>>12u);let n=H(countOneBits(t));let r=H(1)/(n*(H(16)-n));let i1=(H(16)-n)*r;let i0=n*r;
+`;
+// best: the name of the result. count: how many patterns. pixel: number k, relative to the mean
+const ranked=(best,count,pixel)=>` // Which partition? What is left beside a line through each half, measured in the plane of the block's two main axes: that takes 4 sums over the pixels for
+ // each, instead of 9 in all three dimensions, and less than half of the registers. Scaled, or half floats run out of digits
+ let main=axis(vec3f(m),vec3f(o));let lv=dot(vec3f(m),main*main)+2.*dot(vec3f(o),main.xxy*main.yzz);let v2=axis(vec3f(m)-lv*main*main,vec3f(o)-lv*main.xxy*main.yzz);
+ let unit=4./sqrt(max(f32(m.x+m.y+m.z),1e-5));let hv=V(main*unit);let hw=V(v2*unit);var plane:array<vec4<H>,16>;var all=vec4<H>();
+ for(var k=0u;k<16u;k++){let x=dot(${pixel},hv);let y=dot(${pixel},hw);let q=vec4<H>(x,y,x*x-y*y,H(2)*x*y);plane[k]=q;all+=q;}
+ let G0=mat4x4<H>(plane[0],plane[1],plane[2],plane[3]);let G1=mat4x4<H>(plane[4],plane[5],plane[6],plane[7]);let G2=mat4x4<H>(plane[8],plane[9],plane[10],plane[11]);let G3=mat4x4<H>(plane[12],plane[13],plane[14],plane[15]);let whole=all.zw;var ${best}=0u;var be=H(-1e4);var next=0u;var ne=H(-1e4);var third=0u;var te=H(-1e4);
+ for(var p=0u;p<${count}u;p++){let t=tb[499u+p]&0xffffu;let q=G0*bits(t)+G1*bits(t>>4u)+G2*bits(t>>8u)+G3*bits(t>>12u);let n=H(countOneBits(t));let r=H(1)/(n*(H(16)-n));let i1=(H(16)-n)*r;let i0=n*r;
   // the pixels are relative to their mean: the sums of the two halves differ only in the sign
-  let xx=q.x*q.x;let yy=q.y*q.y;let c=vec2<H>(xx-yy,H(2)*q.x*q.y);let e=(xx+yy)*(r*H(16))+length(q.zw-c*i1)+length(whole-q.zw-c*i0);if(e>be){te=ne;third=next;ne=be;next=best;be=e;best=p;}else if(e>ne){te=ne;third=next;ne=e;next=p;}else if(e>te){te=e;third=p;}}
+  let xx=q.x*q.x;let yy=q.y*q.y;let c=vec2<H>(xx-yy,H(2)*q.x*q.y);let e=(xx+yy)*(r*H(16))+length(q.zw-c*i1)+length(whole-q.zw-c*i0);if(e>be){te=ne;third=next;ne=be;next=${best};be=e;${best}=p;}else if(e>ne){te=ne;third=next;ne=e;next=p;}else if(e>te){te=e;third=p;}}
  // exactly, for the best three
  var s1=V();var m1=V();var o1=V();be=H(1e4);
- let cand=vec3u(best,next,third);for(var i=0u;i<3u;i++){let p=cand[i];let t=tb[499u+p]&0xffffu;var x=V();var y=V();var z=V();
-  for(var k=0u;k<16u;k++){if(((t>>k)&1u)!=0u){let c=S1[k];x+=c;y+=c*c;z+=c.xxy*c.yzz;}}
-  let n=H(countOneBits(t));let e=rest(x,y,z,n)+rest(s-x,m-y,o-z,H(16)-n);if(e<be){be=e;best=p;s1=x;m1=y;o1=z;}}
+ let cand=vec3u(${best},next,third);for(var i=0u;i<3u;i++){let p=cand[i];let t=tb[499u+p]&0xffffu;var x=V();var y=V();var z=V();
+  for(var k=0u;k<16u;k++){if(((t>>k)&1u)!=0u){let c=${pixel};x+=c;y+=c*c;z+=c.xxy*c.yzz;}}
+  let n=H(countOneBits(t));let e=rest(x,y,z,n)+rest(s-x,m-y,o-z,H(16)-n);if(e<be){be=e;${best}=p;s1=x;m1=y;o1=z;}}
 `;
 const MODE1=(get,flat)=>`
 ${HELP}struct E2{a:vec3f,b:vec3f,p:f32};
@@ -87,7 +89,7 @@ fn fit2(A:E2,B:E2,mean:vec3f,w:u32,mask:u32)->S2{let a0=wide(A.a)*(16./255.)-mea
  for(var k=0u;k<16u;k++){let s=((mask>>k)&1u)!=0u;let c=${get}-mh-select(gA,gB,s);let i=clamp(round(dot(c,select(qa,qb,s))),H(0),H(7));let t=u32(i)<<((k&7u)*4u);if(k<8u){ix.x|=t;}else{ix.y|=t;}let x=select(dA,dB,s)*(i*H(1./7.))-c;let e=dot(x,x);if(s){eb+=e;}else{ea+=e;}}return S2(vec2f(vec2<H>(ea,eb)),ix.x,ix.y);}
 fn mode1(w:u32,e6:f32)->bool{N16=min(arrayLength(&tb),16u);var mh=V();for(var k=0u;k<16u;k++){mh+=${get};}mh*=H(1./16.);let mean=vec3f(mh);
  var s=V();var m=V();var o=V();var S1:array<V,16>;for(var k=0u;k<16u;k++){let c=${get}-mh;S1[k]=c;s+=c;m+=c*c;o+=c.xxy*c.yzz;}
-${flat?FLAT:SOLID} if(be>=H(e6)){return false;}let t=tb[499u+best];let mask=t&0xffffu;
+${flat?ranked("best",64,"S1[k]"):SOLID} if(be>=H(e6)){return false;}let t=tb[499u+best];let mask=t&0xffffu;
  let n1=f32(countOneBits(mask));let n0=16.-n1;let u1=vec3f(s1);let v1=u1/n1;let u0=vec3f(s)-u1;let v0=u0/n0;let mm=array<vec3f,2>(vec3f(m-m1)-u0*v0,vec3f(m1)-u1*v1);let oo=array<vec3f,2>(vec3f(o-o1)-u0.xxy*v0.yzz,vec3f(o1)-u1.xxy*v1.yzz);
  var X:array<vec3f,2>;for(var j=0u;j<2u;j++){X[j]=axis(mm[j],oo[j]);}let x0=X[0];let x1=X[1];
  let h0=V(v0);let h1=V(v1);let y0=V(x0);let y1=V(x1);var l0=H(100);var l1=H(100);var g0=H(-100);var g1=H(-100);
@@ -123,6 +125,7 @@ fn codes(a:vec4u,b:vec4u,t:u32)->array<u32,8>{return array<u32,8>(tb[t+a.x]&255u
 `;
 // The second pass for ASTC tries two colour regions (5 weights, 32 endpoint levels) and a second weight plane for one channel (4 weights,
 // 160 levels), which is what normal and roughness/metal maps need. Errors are sums over 48 values in units of (255/16)^2: .5 is 2.7 per value.
+// Phones have few registers. On a Mali-G77 this pass took 3.4 times as long with the sums of SOLID, and pixels that wait in packed form make both passes faster.
 const ASTC2=get=>`${HELP}${JOINT(3)}
 fn q32(e:vec3f)->vec3f{let v=round(clamp(e,vec3f(0),vec3f(255))*(31./255.));return v*8.+floor(v*.25);}
 fn pair32(o0:vec3f,o1:vec3f,k:vec3f)->Pair{let p=q32(o0);let q=q32(o1);return near(o0,o1,p,q32(o0+select(vec3f(-6.),vec3f(6.),o0>p)),q,q32(o1+select(vec3f(-6.),vec3f(6.),o1>q)),k);}
@@ -142,14 +145,10 @@ fn fitD(a:vec3f,b:vec3f,mean:vec3f,w:u32,one:vec3f)->D2{let g=V(a*(16./255.)-mea
  for(var k=0u;k<16u;k++){let c=${get}-mh-g;let t=clamp(round(vec2<H>(dot(c,s1),dot(c,s2))),vec2<H>(0),vec2<H>(3));p|=u32(t.x)<<(2u*k);q|=u32(t.y)<<(2u*k);let v=floor(t*H(21.4)+H(.4))*H(1./64.);let x=h1*v.x+h2*v.y-c;e+=dot(x,x);}return D2(f32(e),p,q);}
 fn quints(a:u32,b:u32,c:u32)->u32{return tb[${AT.quint}u+a+5u*b+25u*c];}
 fn mode1(w:u32,e6:f32)->bool{N16=min(arrayLength(&tb),16u);var mh=V();for(var k=0u;k<16u;k++){mh+=${get};}mh*=H(1./16.);let mean=vec3f(mh);let S=255./16.;
- var s=V();var m=V();var o=V();var S1:array<V,16>;for(var k=0u;k<16u;k++){let c=${get}-mh;S1[k]=c;s+=c;m+=c*c;o+=c.xxy*c.yzz;}
+ var s=V();var m=V();var o=V();for(var k=0u;k<16u;k++){let c=${get}-mh;s+=c;m+=c*c;o+=c.xxy*c.yzz;}
  var won=false;var best=e6;
  // rank the partitions
- let A0=mat4x3<H>(S1[0],S1[1],S1[2],S1[3]);let A1=mat4x3<H>(S1[4],S1[5],S1[6],S1[7]);let A2=mat4x3<H>(S1[8],S1[9],S1[10],S1[11]);let A3=mat4x3<H>(S1[12],S1[13],S1[14],S1[15]);
- let B0=sq(A0);let B1=sq(A1);let B2=sq(A2);let B3=sq(A3);let C0=cr(A0);let C1=cr(A1);let C2=cr(A2);let C3=cr(A3);
- var bp=0u;var be=H(1e4);var s1=V();var m1=V();var o1=V();
- for(var p=0u;p<${SEEDS.length}u;p++){let t=tb[${AT.part}u+p]&0xffffu;let a=bits(t);let b=bits(t>>4u);let c=bits(t>>8u);let d=bits(t>>12u);let x=A0*a+A1*b+A2*c+A3*d;let y=B0*a+B1*b+B2*c+B3*d;let z=C0*a+C1*b+C2*c+C3*d;let n=H(countOneBits(t));let e=rest(x,y,z,n)+rest(s-x,m-y,o-z,H(16)-n);if(e<be){be=e;bp=p;s1=x;m1=y;o1=z;}}
- // the channel that a line through the other two misses most
+${ranked("bp",SEEDS.length,`(${get}-mh)`)} // the channel that a line through the other two misses most
  let M=vec3f(m);let O=vec3f(o);let P=M.yxx;let Q=M.zzy;let R=O.zyx;let D=(P-Q)*.5;let rq=(P+Q)*.5-sqrt(D*D+R*R);var one=vec3f(1,0,0);var c=0u;var v=vec3f(0,D.x,R.x);if(rq.y<rq.x&&rq.y<=rq.z){c=1u;one=vec3f(0,1,0);v=vec3f(D.y,0,R.y);}else if(rq.z<rq.x&&rq.z<rq.y){c=2u;one=vec3f(0,0,1);v=vec3f(D.z,R.z,0);}
 
  // each takes two fits, so normally only the more promising one is tried: what its lines leave, plus the rounding to few weights (a ninth and a sixteenth of the variance along them) and to 32 levels
@@ -160,10 +159,10 @@ fn mode1(w:u32,e6:f32)->bool{N16=min(arrayLength(&tb),16u);var mh=V();for(var k=
   if(r0<e6){
    // eigenvector of [[p,r],[r,q]]: (d+l,r) or (r,l-d), whichever is longer. v holds d in the first and r in the second of the two channels
    let d=D[c];let rr=R[c];let l=sqrt(d*d+rr*rr);let u=select(vec2f(rr,l-d),vec2f(d+l,rr),d>=0.);let n=dot(u,u);let z=select(vec2f(.707),u*inverseSqrt(max(n,1e-12)),n>1e-9);let ax=select(select(vec3f(z.x,z.y,0.),vec3f(z.x,0.,z.y),c==1u),vec3f(0.,z.x,z.y),c==0u);
-   let ah=V(ax);let oh=V(one);var lo=vec2<H>(100);var hi=vec2<H>(-100);for(var k=0u;k<16u;k++){let t=vec2<H>(dot(S1[k],ah),dot(S1[k],oh));lo=min(lo,t);hi=max(hi,t);}
+   let ah=V(ax);let oh=V(one);var lo=vec2<H>(100);var hi=vec2<H>(-100);for(var k=0u;k<16u;k++){let t=vec2<H>(dot((${get}-mh),ah),dot((${get}-mh),oh));lo=min(lo,t);hi=max(hi,t);}
    var a=q160((mean+ax*f32(lo.x)+one*f32(lo.y))*S);var b=q160((mean+ax*f32(hi.x)+one*f32(hi.y))*S);var f=fitD(a,b,mean,w,one);
    var K1=vec3<H>();var K2=vec3<H>();var x0=V();var x1=V();var y0=V();var y1=V();
-   for(var k=0u;k<16u;k++){let t=floor(vec2<H>(H((f.p>>(2u*k))&3u),H((f.q>>(2u*k))&3u))*H(21.4)+H(.4))*H(1./64.);let i=H(1)-t;K1+=vec3<H>(i.x*i.x,i.x*t.x,t.x*t.x);K2+=vec3<H>(i.y*i.y,i.y*t.y,t.y*t.y);let c=S1[k];x0+=c*i.x;x1+=c*t.x;y0+=c*i.y;y1+=c*t.y;}
+   for(var k=0u;k<16u;k++){let t=floor(vec2<H>(H((f.p>>(2u*k))&3u),H((f.q>>(2u*k))&3u))*H(21.4)+H(.4))*H(1./64.);let i=H(1)-t;K1+=vec3<H>(i.x*i.x,i.x*t.x,t.x*t.x);K2+=vec3<H>(i.y*i.y,i.y*t.y,t.y*t.y);let c=(${get}-mh);x0+=c*i.x;x1+=c*t.x;y0+=c*i.y;y1+=c*t.y;}
    let k1=vec3f(K1);let k2=vec3f(K2);let e1=k1.x*k1.z-k1.y*k1.y;let e2=k2.x*k2.z-k2.y*k2.y;var a1=a;var b1=b;var a2=a;var b2=b;
    if(e1>.01){let g=pair160((mean+(k1.z*vec3f(x0)-k1.y*vec3f(x1))/e1)*S,(mean+(k1.x*vec3f(x1)-k1.y*vec3f(x0))/e1)*S,k1);a1=g.a;b1=g.b;}
    if(e2>.01){let g=pair160((mean+(k2.z*vec3f(y0)-k2.y*vec3f(y1))/e2)*S,(mean+(k2.x*vec3f(y1)-k2.y*vec3f(y0))/e2)*S,k2);a2=g.a;b2=g.b;}
@@ -178,10 +177,10 @@ fn mode1(w:u32,e6:f32)->bool{N16=min(arrayLength(&tb),16u);var mh=V();for(var k=
  if(be>=H(best)){return won;}let t=tb[${AT.part}u+bp];let mask=t&0xffffu;
  let n1=f32(countOneBits(mask));let n0=16.-n1;let u1=vec3f(s1);let v1=u1/n1;let u0=vec3f(s)-u1;let v0=u0/n0;let x1=axis(vec3f(m1)-u1*v1,vec3f(o1)-u1.xxy*v1.yzz);let x0=axis(vec3f(m-m1)-u0*v0,vec3f(o-o1)-u0.xxy*v0.yzz);
  let h0=V(v0);let h1=V(v1);let y0=V(x0);let y1=V(x1);var l0=H(100);var l1=H(100);var g0=H(-100);var g1=H(-100);
- for(var k=0u;k<16u;k++){let b=((mask>>k)&1u)!=0u;let t=dot(S1[k]-select(h0,h1,b),select(y0,y1,b));if(b){l1=min(l1,t);g1=max(g1,t);}else{l0=min(l0,t);g0=max(g0,t);}}
+ for(var k=0u;k<16u;k++){let b=((mask>>k)&1u)!=0u;let t=dot((${get}-mh)-select(h0,h1,b),select(y0,y1,b));if(b){l1=min(l1,t);g1=max(g1,t);}else{l0=min(l0,t);g0=max(g0,t);}}
  let Aa=q32((mean+v0+x0*f32(l0))*S);let Ab=q32((mean+v0+x0*f32(g0))*S);let Ba=q32((mean+v1+x1*f32(l1))*S);let Bb=q32((mean+v1+x1*f32(g1))*S);var r=fit2(Aa,Ab,Ba,Bb,mean,w,mask);var EA=Ends(Aa,Ab,Aa,Ab);var EB=Ends(Ba,Bb,Ba,Bb);
  {var a0=vec3<H>();var a1=vec3<H>();var z0=V();var z1=V();var w0=V();var w1=V();
-  for(var k=0u;k<16u;k++){let t=H((select(r.hi,r.lo,k<8u)>>((k&7u)*4u))&7u)*H(.25);let s=H(1)-t;let c=S1[k];let a=vec3<H>(s*s,s*t,t*t);if(((mask>>k)&1u)!=0u){a1+=a;z1+=s*c;w1+=t*c;}else{a0+=a;z0+=s*c;w0+=t*c;}}
+  for(var k=0u;k<16u;k++){let t=H((select(r.hi,r.lo,k<8u)>>((k&7u)*4u))&7u)*H(.25);let s=H(1)-t;let c=(${get}-mh);let a=vec3<H>(s*s,s*t,t*t);if(((mask>>k)&1u)!=0u){a1+=a;z1+=s*c;w1+=t*c;}else{a0+=a;z0+=s*c;w0+=t*c;}}
   let i0=vec3f(a0);let i1=vec3f(a1);let d0=i0.x*i0.z-i0.y*i0.y;let d1=i1.x*i1.z-i1.y*i1.y;var A=EA;var B=EB;
   if(d0>.01){A=ends((mean+(i0.z*vec3f(z0)-i0.y*vec3f(w0))/d0)*S,(mean+(i0.x*vec3f(w0)-i0.y*vec3f(z0))/d0)*S,i0);}
   if(d1>.01){B=ends((mean+(i1.z*vec3f(z1)-i1.y*vec3f(w1))/d1)*S,(mean+(i1.x*vec3f(w1)-i1.y*vec3f(z1))/d1)*S,i1);}
@@ -308,7 +307,7 @@ var<private> clear=false;
 // 8 weights and 192 levels, or 12 and 96
 var<private> W12=false;
 fn quant(e:vec4f)->vec4f{if(opaque){return vec4f(qo(e.xyz),255.);}let i=vec4u(clamp(round(select(e,vec4f(e.xyz,0.),clear)),vec4f(0),vec4f(255)));let t=select(0u,${AT.q96}u,W12);return vec4f(vec4u(tb[t+i.x],tb[t+i.y],tb[t+i.z],tb[t+i.w])>>vec4u(8));}
-fn pair(o0:vec4f,o1:vec4f,k:vec3f)->Pair{let p=quant(o0);let q=quant(o1);let g=select(select(1.4,2.1,W12),select(.8,3.,L24),opaque);let r=near(o0,o1,p,quant(o0+select(vec4f(-g),vec4f(g),o0>p)),q,quant(o1+select(vec4f(-g),vec4f(g),o1>q)),k);TP=r.a.xyz;TQ=r.b.xyz;return r;}
+fn pair(o0:vec4f,o1:vec4f,k:vec3f)->Pair{let p=quant(o0);let q=quant(o1);let g=select(select(1.4,2.1,W12),select(.8,3.,L24),opaque);let r=near(o0,o1,p,quant(o0+select(vec4f(-g),vec4f(g),o0>p)),q,quant(o1+select(vec4f(-g),vec4f(g),o1>q)),k);TP=vec3<H>(r.a.xyz);TQ=vec3<H>(r.b.xyz);return r;}
 fn pack(f0:vec4f,f1:vec4f,il:u32,ih:u32,it:u32)->vec4u{if(opaque){return astcO(vec3u(f0.xyz),vec3u(f1.xyz),il,ih,it);}return astc12(vec4u(f0),vec4u(f1),il,ih);}`};
 const BC7=`
 fn bc7(a0:vec4u,a1:vec4u,il:u32,ih:u32)->vec4u{var a=a0;var b=a1;var fl=0u;if((il&8u)!=0u){fl=0xffffffffu;a=a1;b=a0;}
@@ -318,12 +317,12 @@ const QO=`fn qo(e:vec3f)->vec3f{let c=clamp(e,vec3f(0),vec3f(255));if(L24){let v
 fn pairo(o0:vec3f,o1:vec3f,k:vec3f)->Pair{let g=select(.8,3.,L24);let p=qo(o0);let q=qo(o1);return near(o0,o1,p,qo(o0+select(vec3f(-g),vec3f(g),o0>p)),q,qo(o1+select(vec3f(-g),vec3f(g),o1>q)),k);}
 fn pairc(o0:vec3f,o1:vec3f,k:vec3f)->Pair{var d:Pair;let t0=vec3f(2.*o0.xy-o0.zz,o0.z);let t1=vec3f(2.*o1.xy-o1.zz,o1.z);let two=L24&&all(min(t0,t1)>=vec3f(-2.))&&all(max(t0,t1)<=vec3f(257.));
  for(var i=0;i<2;i++){let con=i==1;let c=pairo(select(o0,t0,con),select(o1,t1,con),k);var r=c;if(con){r.a=contract(c.a);r.b=contract(c.b);let x=r.a-o0;let y=r.b-o1;r.e=k.x*dot(x,x)+2.*k.y*dot(x,y)+k.z*dot(y,y);}
-  if(!con||(r.e<d.e&&c.a.x+c.a.y+c.a.z!=c.b.x+c.b.y+c.b.z)){TP=c.a;TQ=c.b;d=r;}if(!two){break;}}
+  if(!con||(r.e<d.e&&c.a.x+c.a.y+c.a.z!=c.b.x+c.b.y+c.b.z)){TP=vec3<H>(c.a);TQ=vec3<H>(c.b);d=r;}if(!two){break;}}
  return d;}`;
 const ASTC=n=>`
 var<private> L24:bool;
 // stored colours that go with the last pair() and with the endpoints kept, which differ from the decoded ones after blue contraction
-var<private> TP:vec3f;var<private> TQ:vec3f;var<private> SP:vec3f;var<private> SQ:vec3f;
+var<private> TP:vec3<H>;var<private> TQ:vec3<H>;var<private> SP:vec3<H>;var<private> SQ:vec3<H>;
 ${n===3?CONTRACT:""}${n===3?QO:QO.replace(/fn pairo[^]*/,"")}
 // five weights in base 3 with b bits each
 fn trits(a:u32,b:u32,c:u32,d:u32,e:u32,n:u32)->u32{let m=(1u<<n)-1u;let T=tb[256u+(a>>3u)+3u*(b>>3u)+9u*(c>>3u)+27u*(d>>3u)+81u*(e>>3u)];
@@ -356,7 +355,7 @@ export const HEAD=(b,rw)=>`struct List{x:${rw?"atomic<u32>":"u32"},y:u32,z:u32,n
 /** First pass, after encode() with "split": later(where, layer | level << 8) puts a hard block on the list. */
 export const later=b=>HEAD(b,true)+`fn later(a:u32,b:u32){if(hard>0.){let i=atomicAdd(&list.n,1u);if((i&63u)==0u&&i<4194240u){atomicAdd(&list.x,1u);}list.l[i]=vec2u(a,b|(pack2x16float(vec2f(hard,0.))<<16u));}}`;
 /** Second pass: only the blocks on the list, so that no thread waits for a hard neighbour. fetch: WGSL that fills pc for block g of image z at level v; at: its place in o. */
-const twoRegions=(fmt,flat)=>"alias V=vec3<H>;var<private> pc:array<V,16>;"+(fmt==="bc7"?MODE1:ASTC2)("pc[k]",flat);
+const twoRegions=(fmt,flat)=>"alias V=vec3<H>;var<private> pc:array<u32,16>;fn px_(k:u32)->V{return V(rgb10(pc[k])*16.);}"+(fmt==="bc7"?MODE1:ASTC2)("px_(k)",flat);
 export const second=(fmt,b,fetch,at,flat)=>N16+twoRegions(fmt,flat)+HEAD(b)+`
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) job:vec3u){if(job.x>=list.n){return;}let h=list.l[job.x];let g=vec2u(h.x&0xffffu,h.x>>16u);let z=h.y&255u;let v=(h.y>>8u)&255u;${fetch}
  if(mode1(0u,unpack2x16float(h.y>>16u).x)){o[${at}]=block();}}`;
@@ -374,7 +373,7 @@ struct Try{a:vec${n}f,b:vec${n}f,r:Fit};
 // endpoints from the extent lo..hi along the axis, then once more from the least squares solution for the weights that gave
 fn attempt(w:u32,mean:V,ax:V,lo:H,hi:H,L:H)->Try{let S=255./16.;var f0:vec${n}f;var f1:vec${n}f;var r:Fit;
  for(var i=0u;i<2u;i++){var g:Pair;
-  if(i==0u){g.a=quant(vec${n}f(mean+ax*lo)*S);g.b=quant(vec${n}f(mean+ax*hi)*S);${fmt==="astc"?`TP=g.a${n===4?".xyz":""};TQ=g.b${n===4?".xyz":""};`:""}}
+  if(i==0u){g.a=quant(vec${n}f(mean+ax*lo)*S);g.b=quant(vec${n}f(mean+ax*hi)*S);${fmt==="astc"?`TP=vec3<H>(g.a${n===4?".xyz":""});TQ=vec3<H>(g.b${n===4?".xyz":""});`:""}}
   else{var a=H(0);var b=H(0);var d=H(0);var x0=V();var x1=V();for(var k=0u;k<16u;k++){let t=wt(H(((select(r.hi,r.lo,k<8u)>>((k&7u)*4u))&15u)${fmt==="astc"?"|(((r.t>>k)&1u)<<4u)":""}),L);let s=H(1)-t;let c=${get}-mean;a+=s*s;b+=s*t;d+=t*t;x0+=s*c;x1+=t*c;}
    let det=a*d-b*b;var o0=f0;var o1=f1;let m=vec${n}f(mean)*S;if(det>H(.01)){o0=m+vec${n}f((d*x0-b*x1)/det)*S;o1=m+vec${n}f((a*x1-b*x0)/det)*S;}
    else{o0=vec${n}f(m)+vec${n}f(ax*lo)*S;o1=m+vec${n}f(ax*hi)*S;let z=m-(o0*f32(a+b)+o1*f32(b+d))/16.;o0+=z;o1+=z;}
