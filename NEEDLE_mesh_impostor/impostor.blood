@@ -59,6 +59,7 @@ let cells=vec2f(N/WIDE,N);let tb=fx_mip(vec2f(t.x*WIDE,t.y),vec2f(textureDimensi
 REST
 z.valid=ok;z.strict_=ok*strict_;z.off=off;return z;}
 "
+// fx_shot is called once, in a loop: with three calls, some phones take seconds to compile this
 priv const SHOW: str = "let c=i.color.xyz;let far=length(c);var d=c/far;let B=fx_basis(d);let N=num(p);var up=B[1];
 if(num(p+4u)<.5&&d.y<0.){let a=vec3f(d.x,0.,d.z);if(length(a)>1e-4){d=normalize(a);up=cross(d,B[0]);}}
 let P=B[0]*i.uv.x+up*i.uv.y;let ray=normalize(d*far-P);let wide=max(length(dpdx(i.uv.xy)),length(dpdy(i.uv.xy)));
@@ -68,7 +69,8 @@ let turned=(num(p+4u)<.5&&b.x+b.y==N-2.)||dot(fx_side((b+vec2f(1.,0.))*k,p),fx_s
 if(turned){f1=b+vec2f(1.,0.);f2=b+vec2f(0.,1.);if(f.x+f.y<=1.){f0=b;W=vec3f(1.-f.x-f.y,f.x,f.y);}else{f0=b+1.;W=vec3f(f.x+f.y-1.,1.-f.y,1.-f.x);}}
 else{f0=b;f2=b+1.;if(f.x>f.y){f1=b+vec2f(1.,0.);W=vec3f(1.-f.x,f.x-f.y,f.y);}else{f1=b+vec2f(0.,1.);W=vec3f(1.-f.y,f.y-f.x,f.x);}}
 W=max(W-(1.-num(p+15u))*.5*select(.35,1.,num(p+16u)>0.),vec3f(0.));W/=max(W.x+W.y+W.z,.0001);}
-var a=fx_none();var b=fx_none();var h=fx_none();if(W.x>0.){a=fx_shot(f0,P,ray,wide,p);}if(W.y>0.){b=fx_shot(f1,P,ray,wide,p);}if(W.z>0.){h=fx_shot(f2,P,ray,wide,p);}
+var a=fx_none();var b=fx_none();var h=fx_none();
+for(var k=0;k<3;k++){if(select(select(W.z,W.y,k==1),W.x,k==0)<=0.){continue;}let x=fx_shot(select(select(f2,f1,k==1),f0,k==0),P,ray,wide,p);if(k==0){a=x;}else if(k==1){b=x;}else{h=x;}}
 let off=vec3f(a.off,b.off,h.off)*2.;var w=W*max(exp(off*off*-.5),vec3f(.05));w/=max(w.x+w.y+w.z,.0001);
 let strict_=vec3f(a.strict_,b.strict_,h.strict_);let ok=strict_+max(vec3f(a.valid,b.valid,h.valid)-strict_,vec3f(0.))*(1.-smoothstep(0.,.01,dot(W,strict_)));
 let sharp=mix(.01,max(1.,16./N),smoothstep(0.,.5,1.-max(W.x,max(W.y,W.z))));let m=w*ok;let D=vec3f(a.base.a,b.base.a,h.base.a)-.5;var edge=0.;

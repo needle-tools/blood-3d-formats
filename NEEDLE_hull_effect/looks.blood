@@ -3,7 +3,8 @@
 /// Numbers 0 to 2 are the middle, 3 the diagonal, and from 4 on those of the mode, see hull.blood
 namespace needle_hull_effect
 
-priv const CURL: str = "fn fx_curl(q:vec3f)->vec3f{let k=vec2f(.025,0.);let x=mx_perlin33(q+k.xyy)-mx_perlin33(q-k.xyy);let y=mx_perlin33(q+k.yxy)-mx_perlin33(q-k.yxy);let z=mx_perlin33(q+k.yyx)-mx_perlin33(q-k.yyx);return vec3f(y.z-z.y,z.x-x.z,x.y-y.x)*20.;}\n"
+// one call in a loop: with six calls, some phones take seconds to compile this
+priv const CURL: str = "fn fx_curl(q:vec3f)->vec3f{var r=vec3f(0.);for(var i=0u;i<6u;i++){let e=select(vec3f(0.),vec3f(select(.025,-.025,i>=3u)),vec3u(i%3u)==vec3u(0u,1u,2u));r+=cross(e,mx_perlin33(q+e));}return r*800.;}\n"
 priv const WIND: str = "fn fx_toward(yaw:f32,pitch:f32)->vec3f{return vec3f(sin(yaw)*cos(pitch),sin(pitch),cos(yaw)*cos(pitch));}\n"
 // how much of a surface looks up, and where up is
 priv const UP: str = "fn fx_up(at:vec3f,p:u32)->vec3f{let d=num(p+3u);let f=at-vec3f(num(p),num(p+4u),num(p+2u));return normalize(mix(vec3f(0.,1.,0.),normalize(vec3f(f.x,max(f.y,d*1e-6),f.z)),num(p+5u)));}\nfn fx_rise(n:vec3f,up:vec3f,p:u32)->f32{let t=num(p+6u);return smoothstep(t,t+.25,dot(n,up));}\n"
