@@ -1,6 +1,6 @@
 # The plan
 
-`blood_gltf.plan(json)` turns the JSON of a glTF 2.0 file into one list of 32-bit words. It doesn't read any binary data. Your program copies the bytes that the plan lists into one GPU buffer, and draws and shaders refer to words of that buffer. [gltf.js](../gltf.js) and [shader.js](../shader.js) do this in the browser.
+`blood_gltf.plan(json)` turns the JSON of a glTF 2.0 file into one list of 32-bit words. It doesn't read any binary data. Your program copies the bytes that the plan lists into one GPU buffer, and draws and shaders refer to words of that buffer.
 
 The layout can change between versions. Word 0 is the version, `VERSION`.
 
@@ -18,7 +18,7 @@ fn count(json: [u8]) -> u32 fails { blood_gltf.Bad } {
 - `json` is a `.gltf` file or the JSON chunk of a `.glb`.
 - `Bad` says why there is no plan: `Json`, `Version`, `NoScene`, or `Needs` with the name of an extension that the file requires and that isn't known.
 - The second argument chooses a variant, the third a scene, both starting at 0.
-- Unpack Draco and meshopt data first, and change the JSON so that it describes the result, as [unpack.js](../unpack.js) does. `plan()` refuses files that still require these extensions.
+- Unpack Draco and meshopt data first, with `blood_draco` and `blood_meshopt`, and change the JSON so that it describes the result. `plan()` refuses files that still require these extensions.
 
 ## Head
 
@@ -96,3 +96,7 @@ An extension with the name of a known one takes its place.
 ## Other languages
 
 `gltf.wasm` exports `gltf_plan` and `gltf_extensions`, and `blood build blood_gltf.cabi --emit cdylib` makes a native library with the same functions. [cabi.blood](../gltf/cabi/cabi.blood) says what they take and return.
+
+## Who uses it
+
+blood-renderer draws from this list on the GPU and on the CPU, and in browsers.
