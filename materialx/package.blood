@@ -3,4 +3,6 @@ Package {
     name: "materialx"
     version: "0.1.0"
     src: "."
+    caps: []
+    test_caps: [.Process, .Stdio, .Fs, .Net, .Clock]
 }

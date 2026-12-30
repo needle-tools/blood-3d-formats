@@ -1,0 +1,7 @@
+/// `materialx_try`: a program that shows what `materialx` makes of a document.
+Package {
+    name: "materialx_try"
+    version: "0.1.0"
+    src: "."
+    deps: [Dep { name: "materialx" }]
+}

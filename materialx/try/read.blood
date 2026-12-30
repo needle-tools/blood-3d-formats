@@ -1,5 +1,5 @@
-/// Reads documents and says what becomes of them: try_read <file.mtlx>... With --text also the shaders
-namespace materialx.try_read
+/// Reads documents and says what becomes of them: blood run materialx_try.read -- <file.mtlx>... With --text also the shaders
+namespace materialx_try.read
 
 fn main() -> u8 needs { std.sys.Host } {
     let all = std.os.args()
