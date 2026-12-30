@@ -4,5 +4,5 @@ Package {
     version: "0.1.0"
     src: "."
     caps: []
-    deps: [Dep { name: "blood_images", source: .Path { path: "../images" } }]
+    deps: [Dep { name: "blood_images" }]
 }

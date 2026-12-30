@@ -4,6 +4,6 @@ Package {
     version: "0.1.0"
     src: "."
     caps: []
-    deps: [Dep { name: "blood_meshopt", source: .Path { path: ".." } }]
+    deps: [Dep { name: "blood_meshopt" }]
     ffi: Ffi { symbols: ["meshopt_*"] }
 }
