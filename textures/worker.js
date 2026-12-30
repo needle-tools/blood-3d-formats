@@ -1,5 +1,5 @@
-// Serial decoding off the main thread. decoders/*.blood: inflate and JPEG entropy decoding; libwebp for WebP. One job at a time.
-let e,w,webp,ktx2,k2,rows,src={p:0,n:0},out={p:0,n:0},res,to={p:0,n:0},aux={p:0,n:0},mask={p:0,n:0},bs={p:0,n:0},tabs={p:0,n:0},planes={p:0,n:0},files=new Map();
+// Serial decoding off the main thread. decoders/*.blood: inflate, JPEG entropy decoding, WebP and more. One job at a time.
+let e,own,ktx2,k2,rows,src={p:0,n:0},out={p:0,n:0},res,to={p:0,n:0},aux={p:0,n:0},mask={p:0,n:0},bs={p:0,n:0},tabs={p:0,n:0},planes={p:0,n:0},files=new Map();
 const u8=(p,n)=>new Uint8Array(e.memory.buffer,p,n);
 const room=(b,n)=>{if(b.n<n){if(b.p)e.blood_free(b.p,b.n);n+=n>>2;b.n=n;b.p=e.blood_alloc(n,16)>>>0;if(!b.p){b.n=0;throw Error("out of memory")}}return b.p};
 // result memory comes from the main thread, which hands back what it has uploaded: fresh pages are slow
@@ -9,9 +9,9 @@ const load=z=>{const n=z.length,p=room(src,n+16),m=u8(p,n+16);m.set(z);m.fill(0,
 const join=(z,cuts,n)=>{const p=room(src,n+16),m=u8(p,n+16);let at=0;for(let i=0;i<cuts.length;i+=2){m.set(z.subarray(cuts[i],cuts[i+1]),at);at+=cuts[i+1]-cuts[i]}m.fill(0,n);return p};
 const wasm=m=>{const imp={};for(const i of WebAssembly.Module.imports(m))(imp[i.module]??={})[i.name]=i.name==="brb_rows"?(y,k)=>rows?.(y,k>>>0):()=>0;return new WebAssembly.Instance(m,imp).exports};
 const close=k=>{const f=files.get(k);if(f){e.blood_free(f.src,f.n+16);e.blood_free(f.index,f.words*4);files.delete(k)}};
+const begin=()=>{e=wasm(own);e.__wasm_call_ctors?.();res=e.blood_alloc(16,16)>>>0;for(const b of [src,out,to,aux,mask,bs,tabs,planes])b.p=b.n=0};
 const ops={
- init(d){e=wasm(d.module);e.__wasm_call_ctors?.();res=e.blood_alloc(16,16)>>>0;return[true]},
- webpInit(d){webp=d.module},
+ init(d){own=d.module;begin();return[true]},
  ktx2Init(d){ktx2=d.module},
  // a whole zlib stream -> rows of pixels without filters. They come in pieces that fit the CPU cache:
  // with many workers memory is the bottleneck, and this way it is written only once. d.pack: as packed blocks, see decoders/pack.blood:
@@ -68,9 +68,8 @@ const ops={
  ktx2(d){if(!k2){k2=wasm(ktx2);k2.__wasm_call_ctors?.()}const n=d.z.length,mem=n=>{const p=k2.blood_alloc(n,16)>>>0;if(!p)throw Error("out of memory");return p},m=(p,n)=>new Uint8Array(k2.memory.buffer,p,n);
   const p=mem(n),got=[];try{m(p,n).set(d.z);const read=(size,f,into)=>{const q=mem(size);got.push([q,size]);const e=f(q);if(e)throw Error(e===1?"malformed KTX2":"this KTX2 file holds a format that isn't supported");const r=result({into},size);r.set(m(q,size));return r};
    const b=read(d.size,q=>d.layout>=0?k2.brb_ktx2_environment(p,n,d.layout,d.to,q,d.size):k2.brb_ktx2(p,n,0,d.to,d.flags,q,d.size),d.into),h=d.half&&read(d.half.size,q=>k2.brb_ktx2_half(p,n,d.flags&1,d.half.stride,q,d.half.size));return[{b,half:h},b.buffer,...h?[h.buffer]:[]]}
-  // after an error inside of the module its memory may be in any state
   catch(x){if(x instanceof WebAssembly.RuntimeError){k2=null;throw Error("malformed KTX2")}throw x}finally{if(k2){k2.blood_free(p,n);for(const [q,size] of got)k2.blood_free(q,size)}}},
  // WebP -> planar YUV (lossy, opaque) or RGBA
- webp(d){let p=0,r=0;if(!w){const x=wasm(webp);x._initialize?.();w=x}try{const n=d.z.length;p=w.mem(n)>>>0;if(!p)throw Error("out of memory");new Uint8Array(w.memory.buffer).set(d.z,p);r=w.webp(p,n)>>>0;if(!r)throw Error("unsupported or malformed WebP");
-  const [W,H,bpp,stride]=new Uint32Array(w.memory.buffer,w.get_info(),4),size=bpp?stride*H:stride*H+stride*((H+1)>>1),o=new Uint8Array(w.memory.buffer,r,size).slice();return[{w:W,h:H,bpp,stride,o},o.buffer]}finally{if(p)w.unmem(p);if(r)w.unmem(r)}}};
-onmessage=({data:d})=>{try{const r=ops[d.op](d);if(r)postMessage({id:d.id,r:r[0]},r.slice(1))}catch(x){if(d.id!==undefined){const back=d.z?.buffer;postMessage({id:d.id,error:x.message,back},back?.byteLength?[back]:[])}}};
+ webp(d){const n=d.z.length,p=load(d.z);let q=0,size=0;try{const read=(q,m)=>e.brb_webp(p,n+16,n,q,m,res,4)>>>0;size=read(res,0);if(size&&!(q=e.blood_alloc(size,16)>>>0))throw Error("out of memory");
+  if(!size||!read(q,size))throw Error("unsupported or malformed WebP");const [W,H,bpp,stride]=new Uint32Array(e.memory.buffer,res,4),o=u8(q,size).slice();return[{w:W,h:H,bpp,stride,o},o.buffer]}finally{if(q)e.blood_free(q,size)}}};
+onmessage=({data:d})=>{try{const r=ops[d.op](d);if(r)postMessage({id:d.id,r:r[0]},r.slice(1))}catch(x){/* after an error inside of the module its memory may be in any state */if(x instanceof WebAssembly.RuntimeError&&own&&!files.size)begin();if(d.id!==undefined){const back=d.z?.buffer;postMessage({id:d.id,error:x.message,back},back?.byteLength?[back]:[])}}};

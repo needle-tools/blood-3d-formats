@@ -215,4 +215,4 @@ The code for effects and impostors is a file of 458 KB (186 KB with gzip), and o
 
 ## Bundlers
 
-If your bundler doesn't copy the workers and `.wasm` files, put them into a folder of your own and name it: `createRenderer(canvas, { textures: { assets: "/assets/" } })`. It needs `gltf.wasm`, `draco.wasm`, `meshopt.wasm`, `splats.wasm` and `image-light.wasm`, and `worker.js`, `compile-worker.js`, `inflate.wasm`, `webp.wasm` and `ktx2.wasm` from the folder of the texture loader.
+If your bundler doesn't copy the workers and `.wasm` files, put them into a folder of your own and name it: `createRenderer(canvas, { textures: { assets: "/assets/" } })`. It needs `gltf.wasm`, `draco.wasm`, `meshopt.wasm`, `splats.wasm` and `image-light.wasm`, and `worker.js`, `compile-worker.js`, `inflate.wasm` and `ktx2.wasm` from the folder of the texture loader.

@@ -1,7 +1,7 @@
 import {LEVEL,PAIR} from "./encoder.js";
 // WebP. Lossy and opaque: workers read the bitstream (decoders/vp8.blood), the GPU does prediction, inverse DCT, loop filter and colour.
-// Follows RFC 6386, with libwebp's decoder (BSD, webp.LICENSE) as the reference: results are identical to its. See NOTICE.md.
-// Everything else: libwebp in the workers; lossy without alpha arrives as YUV.
+// Follows RFC 6386, with libwebp's decoder as the reference: results are identical to its. See NOTICE.md for its license.
+// Everything else: decoders/webp.blood in the workers; lossy without alpha arrives as YUV.
 // A macroblock needs its left, top and top right neighbours, so all with the same x + 2y are done at once, in all images of a batch.
 // A step costs nearly the same for one image as for twenty, so there is a single wave: images of any size join when their data arrives.
 // Prediction wants unfiltered pixels: the filter follows 4 steps behind, when nobody reads what it changes. Both share one dispatch.
@@ -144,6 +144,6 @@ export function webpDecoder({dev,layout,pipe,bg,buf}){let own,steps;const RO="re
    for(const i of items)i.step+=left(i)},
   /** Images of one size. Returns pixels(), see make() in index.js */
   colour(items,W,H,planes,pl){return this.planes(table("vp8C",items.length,k=>entry({...items[k],step:H},0)),items.length,W,H,planes,pl)},
-  /** The same for images from libwebp */
+  /** The same for images that the workers have decoded */
   record(items,pl,upload){const {w,h,stride:S}=items[0],N=items.length,n=S*h+S*(h+1>>1),b=buf("yuv",n*N);items.forEach((j,z)=>upload(b,z*n,j.o));return this.planes(table("vp8C",N,z=>{const y=z*n/4,u=y+S*h/4;return[0,0,0,0,S/4,S/8,y,u,u+S/8*(h+1>>1),0,h,0]}),N,w,h,b,pl)},
   planes(t,N,W,H,planes,pl){const u=buf("colourP",16,"uniform");dev.queue.writeBuffer(u,0,new Uint32Array([W,H]));return{both:true,pixels(pass,{b,u:l,w,h}){const c=pass("yuv");c.setPipeline(pl);c.setBindGroup(0,bg(lc,u,planes,t,b,l));c.dispatchWorkgroups(Math.ceil(w/32),Math.ceil(h/64),N)}}}}}

@@ -7,7 +7,7 @@ export interface TextureLoaderOptions {
   quality?: "fast" | "best" | "max";
   /** the first textures come from a small encoder that is ready early, and get their final quality in the same texture later: see `complete`. false: load() waits for the final quality. Default true */
   quick?: boolean;
-  /** folder with worker.js, compile-worker.js, inflate.wasm, webp.wasm and ktx2.wasm, if your bundler doesn't copy them (esbuild, Rollup) */
+  /** folder with worker.js, compile-worker.js, inflate.wasm and ktx2.wasm, if your bundler doesn't copy them (esbuild, Rollup) */
   assets?: string | URL;
   /** size of the worker pool */
   workers?: number;

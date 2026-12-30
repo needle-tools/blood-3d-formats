@@ -17,7 +17,7 @@ pub fn inflate_all(src: [u8], used_bytes: u64, mut out: [u8], size: u64) -> bool
     let lit = [0u32; 6400]
     let dist = [0u32; 2048]
     let inside: u32 = 0
-    decode(src, used_bytes, mut a, NONE, mut out, 0, size, false, mut ended, mut lit, mut dist, false, 0, mut inside) == size && ended
+    bytes(src, used_bytes, mut a, mut out, 0, size, mut ended, mut lit, mut dist, NONE, mut inside) == size && ended
 }
 
 /// See `brb_unfilter`.

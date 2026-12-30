@@ -118,7 +118,7 @@ First visits end with the first picture, later loads with the full textures. [do
 You need Blood 0.0.19 and `wasm-ld`, and only if you change `.blood` files.
 
 ```sh
-./build.sh   # all .wasm files except textures/webp.wasm
+./build.sh   # all .wasm files
 blood test   # the Blood packages
 npm test     # WebGPU and WebGL 2 in Chrome, needs a GPU
 ```
@@ -131,4 +131,4 @@ Blood is an early pre-release, and so is blood-gltf. Pin the compiler version. T
 
 ## License
 
-[MIT](LICENSE), © Needle Tools GmbH, with these exceptions: [`draco/`](draco) follows Google's Draco and has its [Apache 2.0 license](draco/LICENSE), [`materialx/`](materialx) contains definitions from MaterialX (Apache 2.0) and noise from Open Shading Language (BSD), and `textures/webp.wasm` is libwebp with its [BSD license](./textures/webp.LICENSE). [NOTICE.md](NOTICE.md) names everything that comes from others.
+[MIT](LICENSE), © Needle Tools GmbH, with these exceptions: [`draco/`](draco) follows Google's Draco and has its [Apache 2.0 license](draco/LICENSE), [`materialx/`](materialx) contains definitions from MaterialX (Apache 2.0) and noise from Open Shading Language (BSD), and the WebP decoder follows libwebp (BSD). [NOTICE.md](NOTICE.md) names everything that comes from others.

@@ -89,14 +89,13 @@ priv fn floats_as_halves(c: simd<f32, 4>) -> [i32; 4] {
 
 /// One level of a file, unpacked
 @overflow(wrap)
-priv fn file_level(d: [u8], k: Ktx2, l: u64, mut scratch: std.compress.zstd.DecompressScratch, mut plain: Vec<u8>) -> bool {
+priv fn file_level(d: [u8], k: Ktx2, l: u64, mut plain: Plain) -> bool {
     let size = ktx2_level_size(k, l, k.kind)
     let data = match piece(d, std.bytes.load_u64_le(d, 80 + l * 24), std.bytes.load_u64_le(d, 88 + l * 24)) { .Some(x) => x, .None => { return false } }
-    plain.clear()
-    if k.scheme != 0 { return unpacked_level(data, k.scheme, size, mut scratch, mut plain) }
+    if k.scheme != 0 { return unpacked_level(data, k.scheme, size, mut plain) }
     if data.len() < size { return false }
-    plain = Vec.filled(size, 0u8)
-    std.slice.copy_from(mut plain[0..size], data[0..size])
+    if plain.bytes.len() < size { plain.bytes = Vec.filled(size, 0u8) }
+    std.slice.copy_from(mut plain.bytes[0..size], data[0..size])
     true
 }
 
@@ -130,21 +129,20 @@ priv fn read_sky(d: [u8], k: Ktx2) -> Option<Sky> {
         all += (n + 2) * (n + 2) * 6
     }
     s.p = Vec.filled(all * 4, 0.0f32)
-    let plain: Vec<u8> = []
-    let scratch = std.compress.zstd.DecompressScratch.new()
+    let plain = new_plain()
     if s.layout == ATLAS {
-        if !file_level(d, k, 0, mut scratch, mut plain) { return .None }
+        if !file_level(d, k, 0, mut plain) { return .None }
         for l in 0..s.levels.len() {
             let (w, x, y) = atlas_level(side, l)
-            for f in 0..6u64 { fill(plain, k.kind, k.width, x + SLOTS[f] % 3 * w, y + SLOTS[f] / 3 * w, w, true, mut s.p, s.levels[l].at + f * w * w, w) }
+            for f in 0..6u64 { fill(plain.bytes, k.kind, k.width, x + SLOTS[f] % 3 * w, y + SLOTS[f] / 3 * w, w, true, mut s.p, s.levels[l].at + f * w * w, w) }
         }
         return .Some(move s)
     }
     for l in 0..s.levels.len() {
-        if !file_level(d, k, l, mut scratch, mut plain) { return .None }
+        if !file_level(d, k, l, mut plain) { return .None }
         let q = s.levels[l]
         let w = q.n + 2
-        for f in 0..6u64 { fill(plain, k.kind, q.n, 0, f * q.n, q.n, false, mut s.p, q.at + f * w * w + w + 1, w) }
+        for f in 0..6u64 { fill(plain.bytes, k.kind, q.n, 0, f * q.n, q.n, false, mut s.p, q.at + f * w * w + w + 1, w) }
         // the border: the pixel on the other side of the edge
         let near = 1.0f32 + 0.01f32 / q.n.to_f32()
         for f in 0..6u64 { for i in 0..w { for e in 0..4u64 {
@@ -283,16 +281,14 @@ pub fn ktx2_environment(d: [u8], layout: u32, to: u32, mut out: [u8]) -> u32 {
         }
         return GOOD
     }
-    let plain: Vec<u8> = []
-    let scratch = std.compress.zstd.DecompressScratch.new()
+    let plain = new_plain()
     let at: u64 = 0
     let n = environment_count(side)
     for l in 0..n {
         let (w, h) = environment_level(side, layout, l)
-        plain.clear()
         // its blocks can be moved if the GPU has them, or if they convert
-        if from == CUBES && (k.kind == to || (k.kind == ASTC_HDR && to == BC6H)) { if !file_level(d, k, l, mut scratch, mut plain) { return DAMAGED } }
-        s.draw(layout, Tile { w: w, more: if layout == FLAT { 1.25 } else { 1.0 }, rough: 1.0f32 - (1.0f32 - l.to_f32() / (n - 1).to_f32()).sqrt(), x: 0, y: 0 }, w, to, plain, k.kind, mut out, at)
+        if from == CUBES && (k.kind == to || (k.kind == ASTC_HDR && to == BC6H)) { if !file_level(d, k, l, mut plain) { return DAMAGED } } else { plain.bytes.clear() }
+        s.draw(layout, Tile { w: w, more: if layout == FLAT { 1.25 } else { 1.0 }, rough: 1.0f32 - (1.0f32 - l.to_f32() / (n - 1).to_f32()).sqrt(), x: 0, y: 0 }, w, to, plain.bytes, k.kind, mut out, at)
         at += level_bytes(w, h, layout, to)
     }
     GOOD

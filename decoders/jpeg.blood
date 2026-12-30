@@ -351,16 +351,20 @@ priv fn block(src: [u8], n: u64, mut b: Bits, clean: bool, s: Scan, tab: [u32], 
 @overflow(wrap)
 priv fn token(mut out: [u8], at: u64, run: u32, value: u32) -> u64 {
     let v = value + 8 & 65535
-    if v - 1 < 15 {
-        out[at] = ((run << 4 | v) & 255).to_u8()
-        return at + 1
+    // in this order it is a little faster
+    if v - 1 >= 15 {
+        out[at] = (run << 4 & 255).to_u8()
+        if (value + 127 & 65535) >= 255 {
+            out[at + 1] = 128u8
+            out[at + 2] = (value & 255).to_u8()
+            out[at + 3] = (value >> 8 & 255).to_u8()
+            return at + 4
+        }
+        out[at + 1] = (value & 255).to_u8()
+        return at + 2
     }
-    out[at] = (run << 4).to_u8()
-    if (value + 127 & 65535) < 255 { out[at + 1] = (value & 255).to_u8(); return at + 2 }
-    out[at + 1] = 128u8
-    out[at + 2] = (value & 255).to_u8()
-    out[at + 3] = (value >> 8 & 255).to_u8()
-    at + 4
+    out[at] = ((run << 4 | v) & 255).to_u8()
+    at + 1
 }
 
 /// A baseline file with one interleaved scan, straight to the output. False for bad data. `tokens`: the compact form in `out`, with the
@@ -655,16 +659,13 @@ priv fn whole(mut src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], 
         for i in 0..mw * nb { mask[i] = 0 }
         for k in 0..scans {
             let r = runs[k]
-            let b = r.b
-            let s = r.s
-            let eob = r.eob
             let single = r.ns == 1
             let c0 = r.which[0]
             // sampling factors are 1 or 2: shifts, because a division per block and scan is slow
             let sx = ch[c0] - 1
             let sy = cv[c0] - 1
             let across = if single { bw[c0] } else { mw }
-            if (s.mode == 1 || s.mode == 2) && !single && r.restart == 0 && r.ns == f.nc && order {
+            if (r.s.mode == 1 || r.s.mode == 2) && !single && r.restart == 0 && r.ns == f.nc && order {
                 if !row_dc(src, mut r, f, tab, mut coef, mut mask) { return FAILED }
                 runs[k] = r
                 continue
@@ -672,57 +673,34 @@ priv fn whole(mut src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], 
             let y = if single { my << sy } else { my }
             let stop = if single { if y + cv[c0] < bh[c0] { y + cv[c0] } else { bh[c0] } } else { my + 1 }
             while y < stop {
-                let row = first[c0] + ((y & sy) << sx)
-                if single && r.restart == 0 && s.mode >= 3 {
-                    let ok = if s.mode == 3 { row_first(src, mut r, tab, mut coef, mut mask, row, nb, sx, across) } else { row_refine(src, mut r, tab, mut coef, mut mask, row, nb, sx, across) }
-                    if !ok { return FAILED }
-                    b = r.b
-                    eob = r.eob
+                if single && r.restart == 0 && r.s.mode >= 3 {
+                    let row = first[c0] + ((y & sy) << sx)
+                    if !(if r.s.mode == 3 { row_first(src, mut r, tab, mut coef, mut mask, row, nb, sx, across) } else { row_refine(src, mut r, tab, mut coef, mut mask, row, nb, sx, across) }) { return FAILED }
                     y += 1
                     continue
                 }
                 let x: u64 = 0
                 while x < across {
-                    // a run of blocks this scan adds nothing to
-                    if s.mode == 3 && eob > 0 && r.restart == 0 {
-                        let k = if eob < across - x { eob } else { across - x }
-                        eob -= k
-                        x += k
-                        continue
-                    }
+                    // up to the next restart marker
+                    let to = across
                     if r.restart != 0 {
                         if r.left == 0 {
-                            while b.ip + 1 < n && !(src[b.ip] == 0xffu8 && src[b.ip + 1] != 0u8 && src[b.ip + 1] != 0xffu8) { b.ip += 1 }
-                            if b.ip + 1 >= n || (src[b.ip + 1] & 0xf8u8) != 0xd0u8 { return FAILED }
-                            b = Bits { ip: b.ip + 2, acc: 0, have: 0, pad: 0 }
+                            let ip = r.b.ip
+                            while ip + 1 < n && !(src[ip] == 0xffu8 && src[ip + 1] != 0u8 && src[ip + 1] != 0xffu8) { ip += 1 }
+                            if ip + 1 >= n || (src[ip + 1] & 0xf8u8) != 0xd0u8 { return FAILED }
+                            r.b = Bits { ip: ip + 2, acc: 0, have: 0, pad: 0 }
                             r.pred = [0u32; 3]
-                            eob = 0
+                            r.eob = 0
                             r.left = r.restart
                         }
-                        r.left -= 1
+                        if r.left < across - x { to = x + r.left }
+                        r.left -= to - x
                     }
-                    if single {
-                        let q = r.pred[0]
-                        let at = row + (x >> sx) * nb + (x & sx)
-                        if r.restart == 0 { if !block(src, n, mut b, true, s, tab, r.dc[0], r.ac[0], mut coef, mut mask, at, mut q, mut eob) { return FAILED } }
-                        else if !block(src, n, mut b, false, s, tab, r.dc[0], r.ac[0], mut coef, mut mask, at, mut q, mut eob) { return FAILED }
-                        r.pred[0] = q
-                    } else {
-                        for i in 0..r.ns {
-                            let c = r.which[i]
-                            let q = r.pred[i]
-                            for j in 0..ch[c] * cv[c] {
-                                if !block(src, n, mut b, r.restart == 0, s, tab, r.dc[i], r.ac[i], mut coef, mut mask, x * nb + first[c] + j, mut q, mut eob) { return FAILED }
-                            }
-                            r.pred[i] = q
-                        }
-                    }
-                    x += 1
+                    if !stretch(src, n, r.restart == 0, tab, f, mut r, mut coef, mut mask, y, x, to) { return FAILED }
+                    x = to
                 }
                 y += 1
             }
-            r.b = b
-            r.eob = eob
             runs[k] = r
         }
         op = if tokens { emit_tokens(coef, mask, mw * nb, mut stream, mut counts, mut bs, op, out) } else { emit(coef, mask, mw * nb, nb, mut en, mut bs, op, out) }
@@ -890,44 +868,49 @@ priv fn resume(src: [u8], n: u64, mut r: Run, index: [u32], at: u64) {
     if r.ns > 1 { r.pred[1] = signed(index[at + 2]); r.pred[2] = signed(index[at + 2] >> 16) }
 }
 
-/// One scan's share of the MCUs from..to of row `y` (a row of blocks if the scan has one component, else of MCUs).
+/// One scan's blocks from..to of row `y`, or its MCUs if it has several components. `clean`: the scan has been through `prepare`.
+@inline(never)
 @overflow(wrap)
-priv fn stretch(src: [u8], n: u64, tab: [u32], f: Frame, mut r: Run, mut coef: [u16], mut mask: [u64], y: u64, from: u64, to: u64) -> bool {
+priv fn stretch(src: [u8], n: u64, clean: bool, tab: [u32], f: Frame, mut r: Run, mut coef: [u16], mut mask: [u64], y: u64, from: u64, to: u64) -> bool {
     let b = r.b
     let eob = r.eob
-    if r.ns == 1 {
-        let c = r.which[0]
-        let sx = f.ch[c] - 1
-        let row = f.first[c] + ((y & (f.cv[c] - 1)) << sx)
-        let end = if to << sx < f.bw[c] { to << sx } else { f.bw[c] }
-        let x = from << sx
-        let q = r.pred[0]
-        while x < end {
-            if r.s.mode == 3 && eob > 0 {
-                let k = if eob < end - x { eob } else { end - x }
-                eob -= k
-                x += k
-                continue
-            }
-            if !block(src, n, mut b, false, r.s, tab, r.dc[0], r.ac[0], mut coef, mut mask, row + (x >> sx) * f.nb + (x & sx), mut q, mut eob) { return false }
-            x += 1
+    let single = r.ns == 1
+    let c0 = r.which[0]
+    let sx = f.ch[c0] - 1
+    let row = f.first[c0] + ((y & (f.cv[c0] - 1)) << sx)
+    let x = from
+    while x < to {
+        // a run of blocks this scan adds nothing to
+        if r.s.mode == 3 && eob > 0 {
+            let k = if eob < to - x { eob } else { to - x }
+            eob -= k
+            x += k
+            continue
         }
-        r.pred[0] = q
-    } else {
-        for x in from..to {
-            for i in 0..r.ns {
-                let c = r.which[i]
-                let q = r.pred[i]
-                for j in 0..f.ch[c] * f.cv[c] {
-                    if !block(src, n, mut b, false, r.s, tab, r.dc[i], r.ac[i], mut coef, mut mask, x * f.nb + f.first[c] + j, mut q, mut eob) { return false }
-                }
-                r.pred[i] = q
+        for i in 0..r.ns {
+            let c = r.which[i]
+            let q = r.pred[i]
+            let at = if single { row + (x >> sx) * f.nb + (x & sx) } else { x * f.nb + f.first[c] }
+            for j in 0..if single { 1u64 } else { f.ch[c] * f.cv[c] } {
+                if !block(src, n, mut b, clean, r.s, tab, r.dc[i], r.ac[i], mut coef, mut mask, at + j, mut q, mut eob) { return false }
             }
+            r.pred[i] = q
         }
+        x += 1
     }
     r.b = b
     r.eob = eob
     true
+}
+
+/// How many blocks of a row belong to the first `x` MCUs, or MCUs if the scan has several components.
+@inline(always)
+@overflow(wrap)
+priv fn blocks_of(f: Frame, r: Run, x: u64) -> u64 {
+    if r.ns > 1 { return x }
+    let c = r.which[0]
+    let k = x << (f.ch[c] - 1)
+    if k < f.bw[c] { k } else { f.bw[c] }
 }
 
 /// Rows of the scan per row of MCUs, and words per entry.
@@ -981,7 +964,7 @@ pub fn jpeg_open(src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], m
                 for g in 0..across {
                     keep(src, r.b, r, mut index, base[k] + (y * across + g) * size)
                     let to = if (g + 1) * step < f.mw { (g + 1) * step } else { f.mw }
-                    if !stretch(src, n, tab, f, mut r, mut coef, mut mask, y, g * step, to) { return FAILED }
+                    if !stretch(src, n, false, tab, f, mut r, mut coef, mut mask, y, blocks_of(f, r, g * step), blocks_of(f, r, to)) { return FAILED }
                 }
             }
             runs[k] = r
@@ -1070,7 +1053,7 @@ pub fn jpeg_pages(src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], 
                             let y = my * hh + v
                             if r.ns == 1 && y >= f.bh[r.which[0]] { continue }
                             resume(src, n, mut r, index, base[k] + (y * across + g) * size)
-                            if stop > g * step && !stretch(src, n, tab, f, mut r, mut coef, mut mask, y, g * step, stop) { return FAILED }
+                            if stop > g * step && !stretch(src, n, false, tab, f, mut r, mut coef, mut mask, y, blocks_of(f, r, g * step), blocks_of(f, r, stop)) { return FAILED }
                         }
                     }
                 }

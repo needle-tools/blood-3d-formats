@@ -1,8 +1,8 @@
 namespace brb_decoders
 
 /// VP8 key frames (lossy WebP): bitstream to prediction modes and coefficients.
-/// Follows RFC 6386, which the tables are from. libwebp's decoder (BSD, textures/webp.LICENSE) was the reference while writing it: see NOTICE.md.
-/// Everything after that, prediction, inverse DCT and loop filter, runs on the GPU (textures/webp.js).
+/// Follows RFC 6386, which the tables are from. libwebp's decoder (BSD) was the reference while writing it: see NOTICE.md for its license.
+/// Everything after that, prediction, inverse DCT and loop filter, runs on the GPU (textures/webp.js) or in vp8_paint.blood.
 priv const VP8_UPDATE_PROB: [u8; 1056] = [
     255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
     255, 255, 255, 255, 255, 255, 255, 255, 255, 176, 246, 255, 255, 255, 255, 255, 255, 255, 255, 255, 223, 241, 252, 255,
@@ -153,6 +153,8 @@ priv const VP8_SUBMODE_PROB: [u8; 900] = [
 ]
 priv const VP8_ZIGZAG: [u32; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
 priv const VP8_BAND: [u8; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0]
+/// Second order, luma, U and V: blocks across and down, first flag << 4, first step << 8, (first block - 12) << 12, probabilities << 16 (luma with a second order: 0)
+priv const PLANES: [u32; 4] = [0x03300281, 0x09900004, 0x06604442, 0x06608462]
 /// extra bits of the four largest value categories, 12 each
 priv const VP8_EXTRA: [u8; 48] = [
     173, 148, 140, 0, 0, 0, 0, 0, 0, 0, 0, 0, 176, 155, 140, 135, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -189,43 +191,44 @@ priv fn vp8_fill(src: [u8], mut b: Bools) {
     }
 }
 
-/// One decision; at most 7 bits of `have`, of which 8 must be left.
+/// Before a decision: 8 bits or more. Seldom has to do anything, which the processor can predict
 @inline(always)
 @overflow(wrap)
-priv fn yes(mut b: Bools, p: u64) -> bool {
-    let s = 1 + (((b.r - 1) * p) >> 8)
-    let big = s << 56
-    let bit = b.v >= big
-    if bit { b.v -= big; b.r -= s } else { b.r = s }
-    let k = b.r.leading_zeros() - 56
-    b.r = b.r << k
-    b.v = b.v << k
-    b.have -= k
-    bit
+priv fn some(src: [u8], mut b: Bools) { if b.have < 8 { let t = b; vp8_more(src, mut t); b = t } }
+
+@inline(never)
+@overflow(wrap)
+priv fn vp8_more(src: [u8], mut b: Bools) { vp8_fill(src, mut b) }
+
+/// One decision
+@inline(always)
+@overflow(wrap)
+priv fn yes(src: [u8], mut b: Bools, p: u64) -> bool {
+    some(src, mut b)
+    let c = cut(b, p)
+    if b.v < ((c >> 8) << 56) { low(mut b, c); false } else { high(mut b, c); true }
 }
 
-/// The same as a number and without a branch, for decisions that only add to a value.
+/// The same as a number and without a branch, for decisions that only add to a value. Takes at most 7 bits of `have`, of which 8 must be left.
 @inline(always)
 @overflow(wrap)
 priv fn one(mut b: Bools, p: u64) -> u64 {
-    let s = 1 + (((b.r - 1) * p) >> 8)
+    let s = cut(b, p) >> 8
     let big = s << 56
-    let bit = b.v >= big
-    let q = if bit { 1u64 } else { 0u64 }
+    let q = if b.v >= big { 1u64 } else { 0u64 }
     let m = 0 - q
     b.v -= big & m
-    b.r = ((b.r - s) & m) | (s & (q - 1))
-    let k = b.r.leading_zeros() - 56
-    b.r = b.r << k
-    b.v = b.v << k
-    b.have -= k
+    norm(mut b, ((b.r - s) & m) | (s & (q - 1)))
     q
 }
+
+@inline(always)
+priv fn one_more(src: [u8], mut b: Bools, p: u64) -> u64 { some(src, mut b); one(mut b, p) }
 
 @overflow(wrap)
 priv fn vp8_number(src: [u8], mut b: Bools, bits: u64) -> u64 {
     let v: u64 = 0
-    for _ in 0..bits { if b.have < 16 { vp8_fill(src, mut b) }; v = v + v + one(mut b, 128) }
+    for _ in 0..bits { v = v + v + one_more(src, mut b, 128) }
     v
 }
 
@@ -240,59 +243,84 @@ priv fn vp8_delta(src: [u8], mut b: Bools, bits: u64) -> i64 {
 @inline(always)
 priv fn vp8_clip(v: i64, hi: i64) -> u64 { if v < 0 { 0u64 } else if v > hi { hi.to_u64() } else { v.to_u64() } }
 
+/// Where the range is divided, times 256: 1 + ((r - 1) * p >> 8) in one step less. Every decision waits for the one before, so steps are what counts here
 @inline(always)
 @overflow(wrap)
-priv fn cut(b: Bools, p: u8) -> u64 { 1 + (((b.r - 1) * p.to_u64()) >> 8) }
+priv fn cut(b: Bools, p: u64) -> u64 { b.r * p + (256 - p) }
 
 @inline(always)
 @overflow(wrap)
-priv fn norm(mut b: Bools) {
-    let k = b.r.leading_zeros() - 56
+priv fn norm(mut b: Bools, r: u64) {
+    let k = r.leading_zeros() - 56
+    b.r = r << k
+    b.v = b.v << k
+    b.have -= k
+}
+
+/// `one` for even odds
+@inline(always)
+@overflow(wrap)
+priv fn even(mut b: Bools) -> u64 {
+    let s = (b.r + 1) >> 1
+    let big = s << 56
+    let q = if b.v >= big { 1u64 } else { 0u64 }
+    let m = 0 - q
+    b.v -= big & m
+    b.r = ((b.r - s) & m) | (s & (q - 1))
+    let k = 1 - (b.r >> 7)
     b.r = b.r << k
     b.v = b.v << k
     b.have -= k
+    q
 }
 
 /// The two outcomes of a decision, to be called in separate branches: the CPU then predicts ahead instead of waiting for each result.
 @inline(always)
 @overflow(wrap)
-priv fn low(mut b: Bools, s: u64) { b.r = s; norm(mut b) }
+priv fn low(mut b: Bools, c: u64) {
+    let k = c.leading_zeros() - 48
+    b.r = (c >> 8) << k
+    b.v = b.v << k
+    b.have -= k
+}
 
 @inline(always)
 @overflow(wrap)
-priv fn high(mut b: Bools, s: u64) { b.r -= s; b.v -= s << 56; norm(mut b) }
+priv fn high(mut b: Bools, c: u64) { b.v -= (c >> 8) << 56; norm(mut b, b.r - (c >> 8)) }
 
 /// A value of 2 or more. p: probabilities of its place.
 @inline(always)
 @overflow(wrap)
 priv fn vp8_large(src: [u8], mut b: Bools, prob: [u8; 4096], p: u64) -> u64 {
-    if b.have < 40 { vp8_fill(src, mut b) }
-    let s = cut(b, prob[(p + 3) & 4095])
-    if b.v < (s << 56) {
+    some(src, mut b)
+    let s = cut(b, prob[(p + 3) & 4095].to_u64())
+    if b.v < ((s >> 8) << 56) {
         low(mut b, s)
-        s = cut(b, prob[(p + 4) & 4095])
-        if b.v < (s << 56) { low(mut b, s); return 2 }
+        some(src, mut b)
+        s = cut(b, prob[(p + 4) & 4095].to_u64())
+        if b.v < ((s >> 8) << 56) { low(mut b, s); return 2 }
         high(mut b, s)
-        return 3 + one(mut b, prob[(p + 5) & 4095].to_u64())
+        return 3 + one_more(src, mut b, prob[(p + 5) & 4095].to_u64())
     }
     high(mut b, s)
-    s = cut(b, prob[(p + 6) & 4095])
-    if b.v < (s << 56) {
+    some(src, mut b)
+    s = cut(b, prob[(p + 6) & 4095].to_u64())
+    if b.v < ((s >> 8) << 56) {
         low(mut b, s)
-        s = cut(b, prob[(p + 7) & 4095])
-        if b.v < (s << 56) { low(mut b, s); return 5 + one(mut b, 159) }
+        some(src, mut b)
+        s = cut(b, prob[(p + 7) & 4095].to_u64())
+        if b.v < ((s >> 8) << 56) { low(mut b, s); return 5 + one_more(src, mut b, 159) }
         high(mut b, s)
-        let h = one(mut b, 165)
-        return 7 + h + h + one(mut b, 145)
+        let h = one_more(src, mut b, 165)
+        return 7 + h + h + one_more(src, mut b, 145)
     }
     high(mut b, s)
-    let h = one(mut b, prob[(p + 8) & 4095].to_u64())
-    let cat = h + h + one(mut b, prob[(p + 9 + h) & 4095].to_u64())
+    let h = one_more(src, mut b, prob[(p + 8) & 4095].to_u64())
+    let cat = h + h + one_more(src, mut b, prob[(p + 9 + h) & 4095].to_u64())
     let x: u64 = 0
     let t = cat * 12
     while t < 48 && VP8_EXTRA[t] != 0u8 {
-        if b.have < 16 { vp8_fill(src, mut b) }
-        x = x + x + one(mut b, VP8_EXTRA[t].to_u64())
+        x = x + x + one_more(src, mut b, VP8_EXTRA[t].to_u64())
         t += 1
     }
     x + 3 + (8u64 << cat)
@@ -305,44 +333,45 @@ priv fn vp8_block(src: [u8], mut state: Bools, prob: [u8; 4096], kind: u64, ctx:
     let b = state
     let n = first
     let p = kind + n * 48 + ctx * 16
-    if b.have < 40 { vp8_fill(src, mut b) }
-    let s = cut(b, prob[p & 4095])
-    if b.v < (s << 56) { low(mut b, s); state = b; return n }
+    some(src, mut b)
+    let s = cut(b, prob[p & 4095].to_u64())
+    if b.v < ((s >> 8) << 56) { low(mut b, s); state = b; return n }
     high(mut b, s)
     let q = if n == 0 { dc } else { ac }
     let o = op
     loop {
         // not the end: zeros, then a value
-        s = cut(b, prob[(p + 1) & 4095])
-        if b.v < (s << 56) {
+        some(src, mut b)
+        s = cut(b, prob[(p + 1) & 4095].to_u64())
+        if b.v < ((s >> 8) << 56) {
             low(mut b, s)
             n += 1
             q = ac
             if n == 16 { break }
             p = kind + n * 48
-            if b.have < 40 { vp8_fill(src, mut b) }
             continue
         }
         high(mut b, s)
-        s = cut(b, prob[(p + 2) & 4095])
+        some(src, mut b)
+        s = cut(b, prob[(p + 2) & 4095].to_u64())
         let v: u64 = 1
         let next = kind + n * 48 + 64
-        if b.v < (s << 56) { low(mut b, s) } else {
+        if b.v < ((s >> 8) << 56) { low(mut b, s) } else {
             high(mut b, s)
             next += 16
             v = vp8_large(src, mut b, prob, p)
-            if b.have < 40 { vp8_fill(src, mut b) }
         }
-        let minus = one(mut b, 128)
+        some(src, mut b)
+        let minus = even(mut b)
         en[o] = VP8_ZIGZAG[n & 15] | tag | ((((v ^ (0 - minus)) + minus).to_u32() * q) << 16)
         o += 1
         n += 1
         q = ac
         if n == 16 { break }
         p = next
-        if b.have < 40 { vp8_fill(src, mut b) }
-        s = cut(b, prob[p & 4095])
-        if b.v < (s << 56) { low(mut b, s); break }
+        some(src, mut b)
+        s = cut(b, prob[p & 4095].to_u64())
+        if b.v < ((s >> 8) << 56) { low(mut b, s); break }
         high(mut b, s)
     }
     op = o
@@ -385,16 +414,14 @@ priv fn vp8_wht(dc: [i32; 16], mut en: [u32], mut op: u64) -> bool {
 priv fn vp8_modes(src: [u8], mut b: Bools, seg: [u64; 4], skip: u64, mw: u64, mut top: [u8], mut mb: [u32], row: u64) {
     let left = [0u64; 4]
     for x in 0..mw {
-        if b.have < 48 { vp8_fill(src, mut b) }
         let s: u64 = 0
-        if seg[3] == 1 { s = if yes(mut b, seg[0]) { 2 + one(mut b, seg[2]) } else { one(mut b, seg[1]) } }
-        if skip != 256 { s |= one(mut b, skip) << 2 }
-        if b.have < 48 { vp8_fill(src, mut b) }
+        if seg[3] == 1 { s = if yes(src, mut b, seg[0]) { 2 + one_more(src, mut b, seg[2]) } else { one_more(src, mut b, seg[1]) } }
+        if skip != 256 { s |= one_more(src, mut b, skip) << 2 }
         let w1: u32 = 0
         let sub: u64 = 0
         let t = x * 4
-        if yes(mut b, 145) {
-            let m = if yes(mut b, 156) { if yes(mut b, 128) { 1u64 } else { 3u64 } } else if yes(mut b, 163) { 2u64 } else { 0u64 }
+        if yes(src, mut b, 145) {
+            let m = if yes(src, mut b, 156) { if yes(src, mut b, 128) { 1u64 } else { 3u64 } } else if yes(src, mut b, 163) { 2u64 } else { 0u64 }
             w1 = (m << 1).to_u32()
             for i in 0..4u64 { top[t + i] = m.to_u8(); left[i] = m }
         } else {
@@ -403,16 +430,14 @@ priv fn vp8_modes(src: [u8], mut b: Bools, seg: [u64; 4], skip: u64, mw: u64, mu
                 let m = left[y]
                 for i in 0..4u64 {
                     let p = top[t + i].to_u64() * 90 + m * 9
-                    if b.have < 56 { vp8_fill(src, mut b) }
-                    m = if !yes(mut b, VP8_SUBMODE_PROB[p].to_u64()) { 0u64 }
-                        else if !yes(mut b, VP8_SUBMODE_PROB[p + 1].to_u64()) { 1u64 }
-                        else if !yes(mut b, VP8_SUBMODE_PROB[p + 2].to_u64()) { 2u64 }
-                        else if !yes(mut b, VP8_SUBMODE_PROB[p + 3].to_u64()) {
-                            if !yes(mut b, VP8_SUBMODE_PROB[p + 4].to_u64()) { 3u64 } else { 4 + one(mut b, VP8_SUBMODE_PROB[p + 5].to_u64()) }
-                        } else if !yes(mut b, VP8_SUBMODE_PROB[p + 6].to_u64()) { 6u64 }
+                    m = if !yes(src, mut b, VP8_SUBMODE_PROB[p].to_u64()) { 0u64 }
+                        else if !yes(src, mut b, VP8_SUBMODE_PROB[p + 1].to_u64()) { 1u64 }
+                        else if !yes(src, mut b, VP8_SUBMODE_PROB[p + 2].to_u64()) { 2u64 }
+                        else if !yes(src, mut b, VP8_SUBMODE_PROB[p + 3].to_u64()) {
+                            if !yes(src, mut b, VP8_SUBMODE_PROB[p + 4].to_u64()) { 3u64 } else { 4 + one_more(src, mut b, VP8_SUBMODE_PROB[p + 5].to_u64()) }
+                        } else if !yes(src, mut b, VP8_SUBMODE_PROB[p + 6].to_u64()) { 6u64 }
                         else {
-                            if b.have < 24 { vp8_fill(src, mut b) }
-                            if !yes(mut b, VP8_SUBMODE_PROB[p + 7].to_u64()) { 7u64 } else { 8 + one(mut b, VP8_SUBMODE_PROB[p + 8].to_u64()) }
+                            if !yes(src, mut b, VP8_SUBMODE_PROB[p + 7].to_u64()) { 7u64 } else { 8 + one_more(src, mut b, VP8_SUBMODE_PROB[p + 8].to_u64()) }
                         }
                     top[t + i] = m.to_u8()
                     sub |= m << ((y * 4 + i) * 4)
@@ -420,8 +445,7 @@ priv fn vp8_modes(src: [u8], mut b: Bools, seg: [u64; 4], skip: u64, mw: u64, mu
                 left[y] = m
             }
         }
-        if b.have < 32 { vp8_fill(src, mut b) }
-        let uv = if !yes(mut b, 142) { 0u32 } else if !yes(mut b, 114) { 2u32 } else if yes(mut b, 183) { 1u32 } else { 3u32 }
+        let uv = if !yes(src, mut b, 142) { 0u32 } else if !yes(src, mut b, 114) { 2u32 } else if yes(src, mut b, 183) { 1u32 } else { 3u32 }
         let o = (row * mw + x) * 4
         mb[o] = s.to_u32()
         mb[o + 1] = w1 | (uv << 3)
@@ -436,8 +460,15 @@ priv fn vp8_modes(src: [u8], mut b: Bools, seg: [u64; 4], skip: u64, mw: u64, mu
 /// Calls Rows.rows(rows, entries) after every row of macroblocks.
 pub service Rows { fn rows(done: u32, entries: u32); }
 
-@overflow(wrap)
 pub fn vp8(src: [u8], at: u32, used_bytes: u32, mut mb: [u32], mut top: [u8], mut en: [u32], mut info: [u32]) -> u32 needs { Rows } {
+    let none = canvas_of(0, 0, true)
+    let nothing: Vec<u8> = []
+    vp8_with(src, at, used_bytes, mut mb, mut top, mut en, mut info, mut none, mut nothing)
+}
+
+/// canvas: unless it is empty, every row is painted into `out` instead of calling Rows, and `en` has room for one row only
+@overflow(wrap)
+priv fn vp8_with(src: [u8], at: u32, used_bytes: u32, mut mb: [u32], mut top: [u8], mut en: [u32], mut info: [u32], mut canvas: Canvas, mut out: [u8]) -> u32 needs { Rows } {
     let n = used_bytes.to_u64()
     let p = at.to_u64()
     if p + 10 > n || src.len() < n + 16 || info.len() < 4 { return FAILED }
@@ -530,8 +561,7 @@ pub fn vp8(src: [u8], at: u32, used_bytes: u32, mut mb: [u32], mut top: [u8], mu
     let prob = [0u8; 4096]
     let bands = [0u8; 1056]
     for i in 0..1056u64 {
-        if b.have < 16 { vp8_fill(src, mut b) }
-        bands[i] = if yes(mut b, VP8_UPDATE_PROB[i].to_u64()) { vp8_number(src, mut b, 8).to_u8() } else { VP8_TOKEN_PROB[i] }
+        bands[i] = if yes(src, mut b, VP8_UPDATE_PROB[i].to_u64()) { vp8_number(src, mut b, 8).to_u8() } else { VP8_TOKEN_PROB[i] }
     }
     for t in 0..4u64 { for i in 0..17u64 { for c in 0..3u64 { for k in 0..11u64 {
         prob[t * 816 + i * 48 + c * 16 + k] = bands[t * 264 + VP8_BAND[i].to_u64() * 33 + c * 11 + k]
@@ -557,55 +587,64 @@ pub fn vp8(src: [u8], at: u32, used_bytes: u32, mut mb: [u32], mut top: [u8], mu
             if op + 416 > en.len() { return FAILED }
             mb[o] = op.to_u32()
             let above = top[flags + x].to_u64() | (top[flags + mw + x].to_u64() << 8)
-            let any = false
+            let some_there: u64 = 0
             if (s & 4) != 0 {
                 left = if four == 1 { left & 256 } else { 0u64 }
                 above = if four == 1 { above & 256 } else { 0u64 }
             } else {
-                let kind: u64 = 2448
-                let first = 1 - four
-                if four == 0 {
-                    kind = 0
-                    let e = op
-                    let k = vp8_block(src, mut r, prob, 816, (above >> 8) + (left >> 8), 0, q[g + 2], q[g + 3], 0, mut en, mut op)
-                    let dc = [0i32; 16]
-                    for i in e..op { dc[(en[i] & 15).to_u64()] = (en[i] >> 16).to_u16().to_i16().to_i32() }
-                    op = e
-                    if k > 0 { any = vp8_wht(dc, mut en, mut op); left |= 256; above |= 256 } else { left &= 255; above &= 255 }
-                }
-                for j in 0..4u64 {
-                    let l = (left >> j) & 1
-                    for i in 0..4u64 {
-                        let k = vp8_block(src, mut r, prob, kind, l + ((above >> i) & 1), first, q[g], q[g + 1], ((j * 4 + i) << 4).to_u32(), mut en, mut op)
-                        l = if k > first { 1u64 } else { 0u64 }
-                        any = any || k > first
-                        above = (above & (0xffff ^ (1u64 << i))) | (l << i)
+                // second order, luma, U and V
+                for z in four..4 {
+                    let g_ = PLANES[z]
+                    let across = (g_ & 15).to_u64()
+                    let flag = ((g_ >> 4) & 15).to_u64()
+                    let step = ((g_ >> 8) & 15).to_u64()
+                    let kind = if z == 1 && four == 0 { 0u64 } else { (g_ >> 16).to_u64() }
+                    let first = if z == 1 { 1 - four } else { 0u64 }
+                    let from = op
+                    let dc = q[g + step]
+                    let ac = q[g + step + 1]
+                    let mask = (1u64 << across) - 1
+                    // the lowest bit is that of the next block, and each new one comes in at the top
+                    let ups = (above >> flag) & mask
+                    let sides = (left >> flag) & mask
+                    let tag = (g_ >> 12) & 15
+                    tag = if tag == 0 { 0 } else { (12 + tag) << 4 }
+                    for _ in 0..across {
+                        let l = sides & 1
+                        for _ in 0..across {
+                            let k = vp8_block(src, mut r, prob, kind, l + (ups & 1), first, dc, ac, tag, mut en, mut op)
+                            l = if k > first { 1u64 } else { 0u64 }
+                            some_there |= l & (if z > 0 { 1u64 } else { 0u64 })
+                            ups = (ups >> 1) | (l << (across - 1))
+                            tag += 16
+                        }
+                        sides = (sides >> 1) | (l << (across - 1))
                     }
-                    left = (left & (0xffff ^ (1u64 << j))) | (l << j)
-                }
-                for j in 0..4u64 {
-                    // j: two rows of U, then of V
-                    let c = 4 + (j & 2)
-                    let l = (left >> (4 + j)) & 1
-                    for i in 0..2u64 {
-                        let k = vp8_block(src, mut r, prob, 1632, l + ((above >> (c + i)) & 1), 0, q[g + 4], q[g + 5], ((16 + j * 2 + i) << 4).to_u32(), mut en, mut op)
-                        l = if k > 0 { 1u64 } else { 0u64 }
-                        any = any || k > 0
-                        above = (above & (0xffff ^ (1u64 << (c + i)))) | (l << (c + i))
+                    above = (above & ~(mask << flag)) | (ups << flag)
+                    left = (left & ~(mask << flag)) | (sides << flag)
+                    if z == 0 && op > from {
+                        // turned into the first coefficients of all luma blocks
+                        let means = [0i32; 16]
+                        for i in from..op { means[(en[i] & 15).to_u64()] = (en[i] >> 16).to_u16().to_i16().to_i32() }
+                        op = from
+                        some_there = if vp8_wht(means, mut en, mut op) { 1u64 } else { 0u64 }
                     }
-                    left = (left & (0xffff ^ (1u64 << (4 + j)))) | (l << (4 + j))
                 }
             }
             top[flags + x] = (above & 255).to_u8()
             top[flags + mw + x] = (above >> 8).to_u8()
             let f = strong[(s & 3) * 2 + four]
-            mb[o + 1] = w1 | f | (if any && f != 0u32 { 1u32 << 24 } else { 0u32 })
+            mb[o + 1] = w1 | f | (if some_there != 0 && f != 0u32 { 1u32 << 24 } else { 0u32 })
         }
         if r.pad > 16 { return FAILED }
         readers[y & (parts - 1)] = r
         // tell the caller: everything up to this row can be used
         mb[(y + 1) * mw * 4] = op.to_u32()
-        Rows.rows((y + 1).to_u32(), op.to_u32())
+        if canvas.across > 0 {
+            paint_row(mut canvas, y, mb, en)
+            finish_row_of(mut canvas, y, mb, info[2], mut out)
+            op = 0
+        } else { Rows.rows((y + 1).to_u32(), op.to_u32()) }
     }
     op.to_u32()
 }

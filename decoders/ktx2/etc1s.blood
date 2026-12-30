@@ -286,6 +286,11 @@ priv fn four(v: u32, row: u64) -> [i32; 4] {
     [clamped(c - FAR[row]), clamped(c - NEAR[row]), clamped(c + NEAR[row]), clamped(c + FAR[row])]
 }
 
+/// Four pixels: of four values those that the lowest 8 bits name
+@inline(always)
+@overflow(wrap)
+priv fn chosen_row(v: [u32; 4], s: u64) -> simd<u32, 4> { std.simd.u32x4.from_array([v[s & 3], v[(s >> 2) & 3], v[(s >> 4) & 3], v[(s >> 6) & 3]]) }
+
 /// What the second picture of a file is, if it has one
 pub const ONE: u32 = 0
 pub const ALPHA: u32 = 1
@@ -312,14 +317,14 @@ pub fn etc1s_to_rgba(k: Book, blocks: [u32], other: [u32], second: u32, across: 
         let v: [u32; 4] = [table[e], table[e + 1], table[e + 2], table[e + 3]]
         if second == ONE {
             for j in 0..4 { v[j] = v[j] | 0xff000000 }
-            for p in 0..16 { std.bytes.store_u32_le_slice(mut out, from + (p >> 2) * pitch + (p & 3) * 4, v[(s >> (p * 2)) & 3]) }
+            for y in 0..4 { std.simd.u32x4.store(chosen_row(v, s >> (y * 8)), mut out, from + y * pitch) }
         } else {
             let f = (other[i] & 0xffff).to_u64() * 4
             let t = k.patterns[other[i] >> 16].to_u64()
             let w: [u32; 4] = [table[f], table[f + 1], table[f + 2], table[f + 3]]
             if second == ALPHA { for j in 0..4 { w[j] = (w[j] & 0xff00) << 16 } }
             else { for j in 0..4 { v[j] = (v[j] & 0xff) | 0xff000000; w[j] = w[j] & 0xff00 } }
-            for p in 0..16 { std.bytes.store_u32_le_slice(mut out, from + (p >> 2) * pitch + (p & 3) * 4, v[(s >> (p * 2)) & 3] | w[(t >> (p * 2)) & 3]) }
+            for y in 0..4 { std.simd.u32x4.store(chosen_row(v, s >> (y * 8)) | chosen_row(w, t >> (y * 8)), mut out, from + y * pitch) }
         }
     }
 }
@@ -329,9 +334,16 @@ pub fn etc1s_to_rgba(k: Book, blocks: [u32], other: [u32], second: u32, across: 
 /// The lowest bits of 16 groups of two bits, row by row, as ETC2 wants them: column by column
 @overflow(wrap)
 priv fn columns(s: u64) -> u64 {
-    let v: u64 = 0
-    for p in 0..16u64 { v |= ((s >> (p * 2)) & 1) << (((p & 3) << 2) | (p >> 2)) }
-    v
+    let x = s & 0x55555555
+    x = (x | (x >> 1)) & 0x33333333
+    x = (x | (x >> 2)) & 0x0f0f0f0f
+    x = (x | (x >> 4)) & 0x00ff00ff
+    x = (x | (x >> 8)) & 0xffff
+    // rows and columns of four by four bits change places
+    let t = (x ^ (x >> 3)) & 0x0a0a
+    x = x ^ t ^ (t << 3)
+    t = (x ^ (x >> 6)) & 0x00cc
+    x ^ t ^ (t << 6)
 }
 
 /// Alpha in ETC2 is a base and one of 16 rows times 1 to 15, table 146

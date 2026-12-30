@@ -20,7 +20,7 @@ export function createPool({workers=defaultWorkers(),base}={}){
    if(w.broken&&pool.some(x=>x!==w&&!x.broken)){pool.splice(pool.indexOf(w),1);most=pool.length;w.terminate();return}for(const [op,module] of more)w.postMessage({op,module});give(w)});return w};
  // what only some files need is loaded with the first of them
  const add=(op,url)=>extra[op]??=start().then(()=>compile(url())).then(async module=>{await Promise.race(pool.map(w=>w.up));more.set(op,module);for(const w of pool)if(w.ready)w.postMessage({op,module})});
- const startWebp=()=>add("webpInit",()=>base?new URL("webp.wasm",base):new URL("./webp.wasm",import.meta.url)),startKtx2=()=>add("ktx2Init",()=>base?new URL("ktx2.wasm",base):new URL("./ktx2.wasm",import.meta.url));
+ const startKtx2=()=>add("ktx2Init",()=>base?new URL("ktx2.wasm",base):new URL("./ktx2.wasm",import.meta.url));
  const call=(w,m,t=[],part)=>new Promise((ok,no)=>{if(w.broken)return no(w.broken);const k=id++;calls.set(k,{ok,no,w,part});w.postMessage({...m,id:k},t)});
  // workers are handed out after the current tick, when a scene's jobs are all known: otherwise the first ones run in order of arrival
  const ch=new MessageChannel();let asked=false;ch.port1.onmessage=()=>{asked=false;while(idle.length&&waiting.length)waiting.shift().r(idle.pop())};const ask=()=>{if(!asked){asked=true;ch.port2.postMessage(0)}};
@@ -28,7 +28,7 @@ export function createPool({workers=defaultWorkers(),base}={}){
  const give=w=>{const n=asked?null:waiting.shift();n?n.r(w):idle.push(w)};
  // the smallest returned buffer that fits, else the largest
  const memory=n=>{let b=-1;spare.forEach((x,i)=>{const y=spare[b];if(b<0||(x.byteLength>=n?y.byteLength<n||x.byteLength<y.byteLength:x.byteLength>y.byteLength))b=i});return b<0?undefined:spare.splice(b,1)[0]};
- return{memory,recycle:b=>{if(b.byteLength&&spare.length<64&&!spare.includes(b))spare.push(b)},trim:()=>{spare.length=0},all:()=>start().then(()=>Promise.all(pool.map(w=>w.up))),start,startWebp,startKtx2,call,lease,give,workers,free:()=>Math.max(0,idle.length-waiting.length),
+ return{memory,recycle:b=>{if(b.byteLength&&spare.length<64&&!spare.includes(b))spare.push(b)},trim:()=>{spare.length=0},all:()=>start().then(()=>Promise.all(pool.map(w=>w.up))),start,startKtx2,call,lease,give,workers,free:()=>Math.max(0,idle.length-waiting.length),
   /** m: message, or a function that makes [message, transfers] when a worker is free. Errors carry the message's file buffer as `back` */
-  async run(m,t,cost,part){const late=typeof m==="function";await(late||m.op==="webp"?startWebp():m.op==="ktx2"?startKtx2():start(m.op==="rgbe"?1:workers));const w=await lease(cost);try{if(late)[m,t]=m();const into=m.hint&&memory(m.hint);return await call(w,{...m,into},into?[...t,into]:t,part)}finally{give(w)}},
+  async run(m,t,cost,part){const late=typeof m==="function";await(!late&&m.op==="ktx2"?startKtx2():start(m.op==="rgbe"?1:workers));const w=await lease(cost);try{if(late)[m,t]=m();const into=m.hint&&memory(m.hint);return await call(w,{...m,into},into?[...t,into]:t,part)}finally{give(w)}},
   dispose(){gone=true;ch.port1.close();pool.forEach(w=>w.terminate());for(const c of calls.values())c.no(Error("disposed"));calls.clear()}}}

@@ -23,7 +23,7 @@ Code for special files is only downloaded when a file needs it.
 | `gltf.wasm` | 298 KB | 115 KB | Every file |
 | `draco.wasm` | 163 KB | 62 KB | Draco |
 | `meshopt.wasm` | 38 KB | 11 KB | meshopt |
-| `ktx2.wasm` | 451 KB | 150 KB | KTX2 |
+| `ktx2.wasm` | 276 KB | 95 KB | KTX2 |
 | `image-light.wasm` | 19 KB | 7 KB | Light that comes with a file |
 | `splats.wasm` | 18 KB | 8 KB | Gaussian splats |
 | `effects.wasm` | 458 KB | 186 KB | Effects and impostors |

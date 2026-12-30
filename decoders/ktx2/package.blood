@@ -3,5 +3,6 @@ Package {
     name: "brb_ktx2"
     version: "0.1.0"
     src: "."
+    deps: [Dep { name: "brb_decoders", source: .Path { path: ".." } }]
     ffi: Ffi { symbols: ["brb_*"] }
 }

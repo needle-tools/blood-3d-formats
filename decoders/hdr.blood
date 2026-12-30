@@ -389,7 +389,7 @@ pub fn exr(src: [u8], at: u32, n: u32, kind: u32, w: u32, rows: u32, ch: [u32], 
             let lit = [0u32; 6400]
             let dist = [0u32; 2048]
             let inside: u32 = 0
-            if decode(src, A + N, mut a, NONE, mut tmp, 0, size, false, mut ended, mut lit, mut dist, false, 0, mut inside) != size || !ended { return FAILED }
+            if bytes(src, A + N, mut a, mut tmp, 0, size, mut ended, mut lit, mut dist, NONE, mut inside) != size || !ended { return FAILED }
         } else { return FAILED }
         undo(mut tmp, size, mut raw)
     }

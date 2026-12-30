@@ -33,7 +33,6 @@
     "textures/*.js",
     "textures/*.d.ts",
     "textures/*.wasm",
-    "textures/webp.LICENSE",
     "draco/LICENSE",
     "effects/LICENSE",
     "docs/*.md",

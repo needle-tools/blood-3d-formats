@@ -1,0 +1,517 @@
+namespace brb_ktx2
+
+// Zstandard, RFC 8878, straight into a buffer of the known size. Without dictionaries.
+// Streams of bits are read from their end. A place in one is the number of the bit after the next one, counted from the start of the file.
+
+/// No place
+priv const NONE: u64 = 0xffffffffffffffff
+
+priv const LITERAL_BITS: [u8; 36] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+priv const MATCH_BITS: [u8; 53] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+]
+// How often codes come if a block doesn't say so, plus 1, as rare ones have -1
+priv const LITERAL_COUNTS: [u8; 36] = [5, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 3, 2, 2, 2, 2, 2, 0, 0, 0, 0]
+priv const MATCH_COUNTS: [u8; 53] = [
+    2, 5, 4, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0
+]
+priv const FAR_COUNTS: [u8; 29] = [2, 2, 2, 2, 2, 2, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0]
+
+/// What the next block may use again. Entries of codes: the code's value from bit 32 on, where the next state starts from bit 16 on, how many bits its value and the state
+/// take from bits 8 and 0 on. huffman: a byte and how many bits it takes, by the next 11 bits
+priv struct Zstd { codes: Vec<u64>, logs: [u64; 3], huffman: Vec<u16>, literals: Vec<u8>, recent: [u64; 3] }
+priv fn new_zstd() -> Zstd { Zstd { codes: [], logs: [0u64; 3], huffman: [], literals: [], recent: [1u64, 4, 8] } }
+
+/// Unpack all frames of `src` into `out`, which has to have 64 bytes more than `size`, the exact size of what comes out.
+@overflow(wrap)
+priv fn unzstd(mut z: Zstd, src: [u8], mut out: [u8], size: u64) -> bool {
+    if out.len() < size + 64 { return false }
+    if z.codes.len() == 0 {
+        z.codes = Vec.filled(1536, 0u64)
+        z.huffman = Vec.filled(2048, 0u16)
+        z.literals = Vec.filled(131072 + 64, 0u8)
+    }
+    let n = src.len()
+    let p: u64 = 0
+    let at: u64 = 0
+    while p < n {
+        if p + 8 > n { return false }
+        let mark = std.bytes.load_u32_le(src, p)
+        if mark & 0xfffffff0 == 0x184d2a50 { p += 8 + std.bytes.load_u32_le(src, p + 4).to_u64(); continue }
+        let flags = src[p + 4].to_u64()
+        // a dictionary, or a bit that has no meaning yet
+        if mark != 0xfd2fb528 || flags & 11 != 0 { return false }
+        let one = (flags >> 5) & 1
+        p += 5 + (1 - one) + (if flags >> 6 == 0 { one } else { 1 << (flags >> 6) })
+        z.recent = [1u64, 4, 8]
+        z.logs = [99u64; 3]
+        // no bytes have a length yet
+        z.huffman[0] = 0u16
+        let start = at
+        while true {
+            if p + 3 > n { return false }
+            let head = src[p].to_u64() | (src[p + 1].to_u64() << 8) | (src[p + 2].to_u64() << 16)
+            let long = head >> 3
+            let kind = (head >> 1) & 3
+            p += 3
+            if kind == 1 {
+                if p >= n || long > size - at { return false }
+                let v = src[p]
+                for i in at..at + long { out[i] = v }
+                p += 1
+                at += long
+            } else {
+                if kind == 3 || long > n - p { return false }
+                if kind == 0 {
+                    if long > size - at { return false }
+                    let _ = std.slice.copy_from(mut out[at..at + long], src[p..p + long])
+                    at += long
+                } else {
+                    at = zstd_block(mut z, src, p, p + long, mut out, start, at, size)
+                    if at > size { return false }
+                }
+                p += long
+            }
+            if head & 1 != 0 { break }
+        }
+        if flags & 4 != 0 {
+            if p + 4 > n || std.hash.xxh64(out[start..at], 0) & 0xffffffff != std.bytes.load_u32_le(src, p).to_u64() { return false }
+            p += 4
+        }
+    }
+    at == size
+}
+
+/// The 57 bits or more before place `e`, the next one on top. There are at least 8 bytes before any stream
+@inline(always)
+@overflow(wrap)
+priv fn before(src: [u8], e: u64) -> u64 { std.bytes.load_u64_le(src, ((e + 7) >> 3) - 8) << ((0 - e) & 7) }
+
+/// The last `k` of the top `used` bits of w
+@inline(always)
+@overflow(wrap)
+priv fn last_of(w: u64, used: u64, k: u64) -> u64 { (w >> ((0 - used) & 63)) & ((1 << k) - 1) }
+
+/// Where the stream in src[from..to] starts: below the highest bit of its last byte, which is 1. 0 if there is none
+@inline(always)
+@overflow(wrap)
+priv fn last_bit(src: [u8], from: u64, to: u64) -> u64 {
+    if to <= from || from < 8 || src[to - 1] == 0u8 { return 0 }
+    to * 8 - 1 - (src[to - 1].to_u32().leading_zeros().to_u64() - 24)
+}
+
+/// One block, from src[p] to `end`. Gives where the output goes on, or NONE
+@overflow(wrap)
+priv fn zstd_block(mut z: Zstd, src: [u8], p_: u64, end: u64, mut out: [u8], start: u64, at_: u64, size: u64) -> u64 {
+    let p = p_
+    let at = at_
+    if p + 3 > end { return NONE }
+    // literals
+    let head: u64 = 0
+    for i in 0..5u64 { if p + i < end { head |= src[p + i].to_u64() << (i * 8) } }
+    let kind = head & 3
+    let form = (head >> 2) & 3
+    let from: u64 = 0
+    let count: u64 = 0
+    if kind < 2 {
+        count = if form & 1 == 0 { (head & 255) >> 3 } else if form == 1 { (head & 0xffff) >> 4 } else { (head & 0xffffff) >> 4 }
+        p += if form & 1 == 0 { 1 } else if form == 1 { 2 } else { 3 }
+        if count > 131072 { return NONE }
+        if kind == 0 {
+            if count > end - p { return NONE }
+            from = p
+            p += count
+        } else {
+            if p >= end { return NONE }
+            let v = src[p]
+            for i in 0..count { z.literals[i] = v }
+            p += 1
+        }
+    } else {
+        let bits: u64 = if form < 2 { 10 } else if form == 2 { 14 } else { 18 }
+        count = (head >> 4) & ((1 << bits) - 1)
+        let packed = (head >> (4 + bits)) & ((1 << bits) - 1)
+        p += if form < 2 { 3 } else if form == 2 { 4 } else { 5 }
+        if p > end || packed > end - p || count > 131072 { return NONE }
+        let to = p + packed
+        if kind == 2 {
+            p = read_lengths(mut z.huffman, src, p, to)
+            if p == NONE { return NONE }
+        }
+        if z.huffman[0] == 0u16 || !read_literals(z.huffman, src, p, to, form != 0, mut z.literals, count) { return NONE }
+        p = to
+    }
+    let literals = if kind == 0 { src } else { z.literals.view_of() }
+    let last = from + count
+    // how many sequences: some literals and then a copy of what was before
+    if p >= end { return NONE }
+    let many = src[p].to_u64()
+    p += 1
+    if many > 127 {
+        let more: u64 = if many == 255 { 2 } else { 1 }
+        if p + more > end { return NONE }
+        many = if more == 2 { src[p].to_u64() + (src[p + 1].to_u64() << 8) + 0x7f00 } else { ((many - 128) << 8) + src[p].to_u64() }
+        p += more
+    }
+    if many > 0 {
+        if p >= end { return NONE }
+        let modes = src[p].to_u32()
+        p += 1
+        if modes & 3 != 0 { return NONE }
+        for t in 0..3u64 {
+            p = read_table(mut z, src, p, end, t, (modes >> (6 - t * 2).to_u32()) & 3)
+            if p == NONE { return NONE }
+        }
+        let e = last_bit(src, p, end)
+        let least = p * 8
+        let codes = z.codes.view_of()
+        let a = z.logs[0]
+        let b = z.logs[1]
+        let c = z.logs[2]
+        if e < least + a + b + c { return NONE }
+        let w = before(src, e)
+        // a log can be 0
+        let sa = (w >> 1) >> (63 - a)
+        w = w << a
+        let sb = (w >> 1) >> (63 - b)
+        w = w << b
+        let sc = (w >> 1) >> (63 - c)
+        e -= a + b + c
+        let r0 = z.recent[0]
+        let r1 = z.recent[1]
+        let r2 = z.recent[2]
+        while many > 0 {
+            many -= 1
+            let x = codes[sa & 511]
+            let y = codes[512 + (sb & 511)]
+            let m = codes[1024 + (sc & 511)]
+            // `used` bits of w are gone. far takes up to 31, long and own 16 each, and the states 26 together
+            w = before(src, e)
+            let used = (y >> 8) & 255
+            let far = (y >> 32) + last_of(w, used, used)
+            let k = (m >> 8) & 255
+            used += k
+            let long = (m >> 32) + last_of(w, used, k)
+            e -= used
+            if e < least { return NONE }
+            w = before(src, e)
+            used = (x >> 8) & 255
+            let own = (x >> 32) + last_of(w, used, used)
+            if many > 0 {
+                k = x & 255
+                used += k
+                sa = ((x >> 16) & 0xffff) + last_of(w, used, k)
+                k = m & 255
+                used += k
+                sc = ((m >> 16) & 0xffff) + last_of(w, used, k)
+                k = y & 255
+                used += k
+                sb = ((y >> 16) & 0xffff) + last_of(w, used, k)
+            }
+            e -= used
+            if e < least { return NONE }
+            if far > 3 { r2 = r1; r1 = r0; r0 = far - 3 } else {
+                let which = far - 1 + (if own == 0 { 1u64 } else { 0 })
+                if which > 0 {
+                    let v = if which == 1 { r1 } else if which == 2 { r2 } else { r0 - 1 }
+                    if which > 1 { r2 = r1 }
+                    r1 = r0
+                    r0 = v
+                }
+            }
+            if own > last - from || own + long > size - at || r0 == 0 || r0 > at + own - start { return NONE }
+            // `out` has room behind `size`, the literals may not
+            if from + own + 16 <= literals.len() {
+                // the first 16 in any case: how many there are is hard to foresee
+                std.simd.u8x16.store(std.simd.u8x16.load(literals, from), mut out, at)
+                let i: u64 = 16
+                while i < own { std.simd.u8x16.store(std.simd.u8x16.load(literals, from + i), mut out, at + i); i += 16 }
+            } else { for i in 0..own { out[at + i] = literals[from + i] } }
+            from += own
+            at += own
+            let i: u64 = 0
+            if r0 >= 16 {
+                std.simd.u8x16.store(std.simd.u8x16.load(out, at - r0), mut out, at)
+                i = 16
+                while i < long { std.simd.u8x16.store(std.simd.u8x16.load(out, at + i - r0), mut out, at + i); i += 16 }
+            } else if r0 >= 8 { while i < long { std.bytes.store_u64_le_slice(mut out, at + i, std.bytes.load_u64_le(out, at + i - r0)); i += 8 } }
+            else { while i < long { out[at + i] = out[at + i - r0]; i += 1 } }
+            at += long
+        }
+        if e != least { return NONE }
+        z.recent = [r0, r1, r2]
+    } else if p != end { return NONE }
+    let rest = last - from
+    if rest > size - at { return NONE }
+    let _ = std.slice.copy_from(mut out[at..at + rest], literals[from..last])
+    at + rest
+}
+
+/// Literals in one stream or four.
+@inline(never)
+@overflow(wrap)
+priv fn read_literals(table: [u16], src: [u8], p: u64, end: u64, four: bool, mut out: [u8], count: u64) -> bool {
+    if !four {
+        let e = last_bit(src, p, end)
+        return e != 0 && read_stream(table, src, p * 8, e, mut out, 0, count)
+    }
+    if end < p + 10 || count < 6 { return false }
+    let s1 = p + 6
+    let s2 = s1 + src[p].to_u64() + (src[p + 1].to_u64() << 8)
+    let s3 = s2 + src[p + 2].to_u64() + (src[p + 3].to_u64() << 8)
+    let s4 = s3 + src[p + 4].to_u64() + (src[p + 5].to_u64() << 8)
+    if s4 >= end { return false }
+    let e1 = last_bit(src, s1, s2)
+    let e2 = last_bit(src, s2, s3)
+    let e3 = last_bit(src, s3, s4)
+    let e4 = last_bit(src, s4, end)
+    if e1 == 0 || e2 == 0 || e3 == 0 || e4 == 0 { return false }
+    let part = (count + 3) / 4
+    if part * 3 > count { return false }
+    let t = table[0..2048]
+    let i: u64 = 0
+    if e1 > s1 * 8 + 63 && e2 > s2 * 8 + 63 && e3 > s3 * 8 + 63 && e4 > s4 * 8 + 63 {
+        // The next bits on top, and a 1 below that tells how many are gone. Processors with few registers want two streams at a time
+        let w1 = held(src, e1)
+        let w2 = held(src, e2)
+        let w3 = held(src, e3)
+        let w4 = held(src, e4)
+        // where those 8 bytes are from
+        let p1 = ((e1 + 7) >> 3) - 8
+        let p2 = ((e2 + 7) >> 3) - 8
+        let p3 = ((e3 + 7) >> 3) - 8
+        let p4 = ((e4 + 7) >> 3) - 8
+        while true {
+            // Five codes take 55 bits at most, so 7 bytes. This many times nothing runs out
+            let times = (count - part * 3 - i) / 5
+            for left in [(p1 - s1) / 7, (p2 - s2) / 7, (p3 - s3) / 7, (p4 - s4) / 7] { if left < times { times = left } }
+            if times == 0 { break }
+            for _ in 0..times {
+                five(t, src, mut w1, mut w2, mut p1, mut p2, mut out, i, part + i)
+                five(t, src, mut w3, mut w4, mut p3, mut p4, mut out, part * 2 + i, part * 3 + i)
+                i += 5
+            }
+        }
+        e1 = p1 * 8 + 64 - w1.trailing_zeros()
+        e2 = p2 * 8 + 64 - w2.trailing_zeros()
+        e3 = p3 * 8 + 64 - w3.trailing_zeros()
+        e4 = p4 * 8 + 64 - w4.trailing_zeros()
+    }
+    read_stream(table, src, s1 * 8, e1, mut out, i, part) && read_stream(table, src, s2 * 8, e2, mut out, part + i, part * 2) && read_stream(table, src, s3 * 8, e3, mut out, part * 2 + i, part * 3)
+        && read_stream(table, src, s4 * 8, e4, mut out, part * 3 + i, count)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn held(src: [u8], e: u64) -> u64 { (std.bytes.load_u64_le(src, ((e + 7) >> 3) - 8) | 1) << ((0 - e) & 7) }
+
+/// Five codes from each of two streams
+@inline(always)
+@overflow(wrap)
+priv fn five(t: [u16], src: [u8], mut a: u64, mut b: u64, mut p: u64, mut q: u64, mut out: [u8], i: u64, j: u64) {
+    // says it once for all of them
+    if out.len() < 5 || i > out.len() - 5 || j > out.len() - 5 { return }
+    for k in 0..5u64 {
+        let v = t[a >> 53].to_u64()
+        a = a << (v & 63)
+        out[i + k] = (v >> 8).to_u8()
+        v = t[b >> 53].to_u64()
+        b = b << (v & 63)
+        out[j + k] = (v >> 8).to_u8()
+    }
+    let gone = a.trailing_zeros()
+    p -= gone >> 3
+    a = (std.bytes.load_u64_le(src, p) | 1) << (gone & 7)
+    gone = b.trailing_zeros()
+    q -= gone >> 3
+    b = (std.bytes.load_u64_le(src, q) | 1) << (gone & 7)
+}
+
+/// The rest of a stream, which has to end right at its first bit
+@overflow(wrap)
+priv fn read_stream(table: [u16], src: [u8], least: u64, e_: u64, mut out: [u8], from: u64, to: u64) -> bool {
+    let e = e_
+    for i in from..to {
+        // bits below the first one don't matter for the length of the last codes
+        let v = table[before(src, e) >> 53].to_u64()
+        out[i] = (v >> 8).to_u8()
+        e -= v & 255
+        if e < least { return false }
+    }
+    e == least
+}
+
+/// The lengths of the Huffman code of the literals, as a table. Gives where the streams start
+@overflow(wrap)
+priv fn read_lengths(mut table: [u16], src: [u8], p_: u64, end: u64) -> u64 {
+    let p = p_
+    if p >= end { return NONE }
+    let head = src[p].to_u64()
+    p += 1
+    let weights = [0u8; 256]
+    let n: u64 = 0
+    if head > 127 {
+        n = head - 127
+        if (n + 1) / 2 > end - p { return NONE }
+        for i in 0..n { weights[i] = if i & 1 == 0 { src[p + i / 2] >> 4u8 } else { src[p + i / 2] & 15u8 } }
+        p += (n + 1) / 2
+    } else {
+        if head > end - p { return NONE }
+        let to = p + head
+        let codes = [0u64; 64]
+        let counts = [1u16; 64]
+        let log: u64 = 0
+        let q = read_counts(src, p, to, 6, 12, mut counts, mut log)
+        if q == NONE { return NONE }
+        make_table(counts, log, 0, mut codes)
+        let e = last_bit(src, q, to)
+        let least = q * 8
+        if e < least + 2 * log { return NONE }
+        // Two states take turns. The end is where one would need bits that aren't there
+        let one = before(src, e) >> (64 - log)
+        e -= log
+        let two = before(src, e) >> (64 - log)
+        e -= log
+        while true {
+            if n > 253 { return NONE }
+            let v = codes[one & 63]
+            weights[n] = (v >> 32).to_u8()
+            n += 1
+            let k = v & 255
+            if e < least + k { weights[n] = (codes[two & 63] >> 32).to_u8(); n += 1; break }
+            one = two
+            two = ((v >> 16) & 0xffff) + ((before(src, e) >> 1) >> (63 - k))
+            e -= k
+        }
+        p = to
+    }
+    // The last weight fills up the sum to a power of 2
+    let sum: u64 = 0
+    for i in 0..n { if weights[i] > 12u8 { return NONE }; sum += (1 << weights[i].to_u64()) >> 1 }
+    if sum == 0 { return NONE }
+    let log = 64 - sum.leading_zeros()
+    let rest = (1 << log) - sum
+    if log > 11 || rest & (rest - 1) != 0 { return NONE }
+    weights[n] = (64 - rest.leading_zeros()).to_u8()
+    n += 1
+    let at: u64 = 0
+    for w in 1..log + 1 {
+        let entry = log + 1 - w
+        let wide: u64 = 1 << (w - 1 + 11 - log)
+        for i in 0..n {
+            if weights[i].to_u64() == w {
+                let v = (entry | (i << 8)).to_u16()
+                for k in at..at + wide { table[k & 2047] = v }
+                at += wide
+            }
+        }
+    }
+    if at != 2048 { return NONE }
+    p
+}
+
+/// The table for the codes of a block. t: 0 literals, 1 how far, 2 matches. mode: 0 the usual one, 1 a single code, 2 from the block, 3 as before. Gives where it ends
+@overflow(wrap)
+priv fn read_table(mut z: Zstd, src: [u8], p_: u64, end: u64, t: u64, mode: u32) -> u64 {
+    let p = p_
+    let most: u64 = if t == 0 { 35 } else if t == 1 { 31 } else { 52 }
+    if mode == 3 { return if z.logs[t] > 9 { NONE } else { p } }
+    let counts = [1u16; 64]
+    let log: u64 = 0
+    if mode == 1 {
+        if p >= end || src[p].to_u64() > most { return NONE }
+        counts[src[p].to_u64()] = 2
+        p += 1
+    } else if mode == 2 {
+        p = read_counts(src, p, end, if t == 1 { 8 } else { 9 }, most, mut counts, mut log)
+        if p == NONE { return NONE }
+    } else {
+        log = if t == 1 { 5 } else { 6 }
+        let usual = if t == 0 { LITERAL_COUNTS[..] } else if t == 1 { FAR_COUNTS[..] } else { MATCH_COUNTS[..] }
+        for i in 0..usual.len() { counts[i] = usual[i].to_u16() }
+    }
+    make_table(counts, log, t + 1, mut z.codes[t * 512..t * 512 + 512])
+    z.logs[t] = log
+    p
+}
+
+/// Read how often each code up to `most` comes, plus 1. Gives where that ends
+@overflow(wrap)
+priv fn read_counts(src: [u8], p: u64, end: u64, top: u64, most: u64, mut counts: [u16; 64], mut log: u64) -> u64 {
+    if p >= end { return NONE }
+    log = (src[p] & 15u8).to_u64() + 5
+    if log > top { return NONE }
+    let at = p * 8 + 4
+    let left: u64 = 1 << log
+    let i: u64 = 0
+    while left > 0 {
+        if i > most { return NONE }
+        // how much there is left says how many bits a number takes. Small ones take one less
+        let bits = 64 - (left + 1).leading_zeros()
+        let v = next_bits(src, at, end) & ((1 << bits) - 1)
+        let low = v & ((1 << (bits - 1)) - 1)
+        let short = (1 << bits) - 2 - left
+        at += bits
+        if low < short { v = low; at -= 1 } else if v != low { v -= short }
+        counts[i] = v.to_u16()
+        i += 1
+        let used = if v == 0 { 1 } else { v - 1 }
+        if used > left { return NONE }
+        left -= used
+        if v == 1 {
+            while true {
+                let more = next_bits(src, at, end) & 3
+                at += 2
+                i += more
+                if more < 3 || i > most { break }
+            }
+        }
+    }
+    let q = (at + 7) >> 3
+    if q > end { NONE } else { q }
+}
+
+/// 17 bits or more from bit `at` on, 0 behind the end
+@overflow(wrap)
+priv fn next_bits(src: [u8], at: u64, end: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..3u64 { if (at >> 3) + i < end { v |= src[(at >> 3) + i].to_u64() << (i * 8) } }
+    v >> (at & 7)
+}
+
+/// The states for `counts`, whose sum is `1 << log`. kind: what the codes stand for, 0 themselves, 1 literals, 2 how far, 3 matches
+@overflow(wrap)
+priv fn make_table(counts: [u16; 64], log: u64, kind: u64, mut to: [u64]) {
+    let size: u64 = 1 << log
+    let next = [0u64; 64]
+    let value = [0u64; 64]
+    let first: u64 = if kind == 3 { 3 } else { 0 }
+    let high = size - 1
+    for i in 0..64u64 {
+        next[i] = if counts[i] == 0u16 { 1 } else { counts[i].to_u64() - 1 }
+        let bits: u64 = if kind == 1 && i < 36 { LITERAL_BITS[i].to_u64() } else if kind == 3 && i < 53 { MATCH_BITS[i].to_u64() } else if kind == 2 { i & 31 } else { 0 }
+        if kind == 2 { first = 1 << bits }
+        value[i] = (first << 32) | (bits << 8)
+        first += 1 << bits
+        if counts[i] == 0u16 { to[high] = i; high -= 1 }
+    }
+    let at: u64 = 0
+    for i in 0..64u64 {
+        if counts[i] > 1u16 {
+            for _ in 1..counts[i].to_u64() {
+                to[at] = i
+                at = (at + (size >> 1) + (size >> 3) + 3) & (size - 1)
+                while at > high { at = (at + (size >> 1) + (size >> 3) + 3) & (size - 1) }
+            }
+        }
+    }
+    for i in 0..size {
+        let c = to[i]
+        let x = next[c]
+        next[c] = x + 1
+        let bits = log - (63 - x.leading_zeros())
+        to[i] = value[c] | (((x << bits) - size) << 16) | bits
+    }
+}
