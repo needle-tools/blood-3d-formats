@@ -5,7 +5,7 @@ blood-gltf reads glTF files and everything that can be inside: compressed geomet
 ## Usage
 
 ```sh
-blood pkg add github:<owner>/blood-gltf@<tag> --name=blood_gltf --path=gltf
+blood pkg add github:needle-tools/blood-gltf@v0.1.0 --name=blood_gltf --path=gltf
 ```
 
 This program counts the triangles of a model:
