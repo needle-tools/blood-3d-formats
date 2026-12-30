@@ -7,11 +7,11 @@ pub const HEAD: u64 = 24
 
 /// The matrix of a node, and places in its space
 pub const NODE: str = "fn fc_node(i:u32)->mat4x4f{let a=F.at.x+i*16u;return mat4x4f(num4(a),num4(a+4u),num4(a+8u),num4(a+12u));}
-pub fn fc_turn(M:mat4x4f)->mat3x3f{return mat3x3f(cross(M[1].xyz,M[2].xyz),cross(M[2].xyz,M[0].xyz),cross(M[0].xyz,M[1].xyz));}
-pub fn fc_local(M:mat4x4f,at:vec3f)->vec3f{let C=fc_turn(M);let d=dot(M[0].xyz,C[0]);return (at-M[3].xyz)*C/select(d,1e-20,d==0.);}
-pub fn fc_out(M:mat4x4f,n:vec3f)->vec3f{let C=fc_turn(M);return normalize(C*n)*select(1.,-1.,dot(M[0].xyz,C[0])<0.);}
-pub fn fc_flat()->bool{return F.clip[0].w==0.&&F.clip[1].w==0.&&F.clip[2].w==0.;}
-pub fn fc_back()->vec3f{return normalize(vec3f(F.view[0].z,F.view[1].z,F.view[2].z));}
+fn fc_turn(M:mat4x4f)->mat3x3f{return mat3x3f(cross(M[1].xyz,M[2].xyz),cross(M[2].xyz,M[0].xyz),cross(M[0].xyz,M[1].xyz));}
+fn fc_local(M:mat4x4f,at:vec3f)->vec3f{let C=fc_turn(M);let d=dot(M[0].xyz,C[0]);return (at-M[3].xyz)*C/select(d,1e-20,d==0.);}
+fn fc_out(M:mat4x4f,n:vec3f)->vec3f{let C=fc_turn(M);return normalize(C*n)*select(1.,-1.,dot(M[0].xyz,C[0])<0.);}
+fn fc_flat()->bool{return F.clip[0].w==0.&&F.clip[1].w==0.&&F.clip[2].w==0.;}
+fn fc_back()->vec3f{return normalize(vec3f(F.view[0].z,F.view[1].z,F.view[2].z));}
 "
 /// All corners are in the middle of the object, so that nothing without this shader sees the cube. o.uv has the corner and the number of the cube, and gets the place in the space of the mesh. o.color gets
 /// where the ray starts. The far sides move closer along their rays until nothing in the cube is nearer, since what is in front of them doesn't run the shader for pixels
