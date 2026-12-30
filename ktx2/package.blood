@@ -3,6 +3,6 @@ Package {
     name: "blood_ktx2"
     version: "0.1.0"
     src: "."
+    caps: []
     deps: [Dep { name: "blood_images", source: .Path { path: "../images" } }]
-    ffi: Ffi { symbols: ["ktx2", "ktx2_*"] }
 }

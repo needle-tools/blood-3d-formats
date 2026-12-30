@@ -16,7 +16,7 @@ for n in "$@"; do
   case $n in
     gltf) one gltf gltf/cabi blood_gltf.cabi 3 ;;
     images) one images . blood_images.cabi 2 ;;
-    ktx2) one ktx2 ktx2 blood_ktx2 2 ;;
+    ktx2) one ktx2 ktx2 blood_ktx2.cabi 2 ;;
     draco|meshopt|splats) one $n $n blood_$n.cabi 3 ;;
     image-light) one image-light image-light blood_image_light.cabi 3 ;;
     effects) one effects effects blood_effects.cabi z ;;

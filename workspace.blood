@@ -1,2 +1,2 @@
 /// Everything that a glTF file can hold, one package for each format.
-Workspace { members: ["gltf", "gltf/cabi", "images", "images/cabi", "ktx2", "draco", "draco/cabi", "meshopt", "meshopt/cabi", "splats", "splats/cabi", "image-light", "image-light/cabi", "materialx", "effects", "effects/cabi"] }
+Workspace { members: ["gltf", "gltf/cabi", "images", "images/cabi", "ktx2", "ktx2/cabi", "draco", "draco/cabi", "meshopt", "meshopt/cabi", "splats", "splats/cabi", "image-light", "image-light/cabi", "materialx", "effects", "effects/cabi"] }
