@@ -251,7 +251,7 @@ fn File.hulls(mut f: File) {
             let material = l.materials.len()
             let base = parsed("{\"name\":\"$mode\",${y.extra}}")
             if y.look is .Some(t) {
-                let e = changed(match base.get_view("extensions") { .Some(z) => z.to_owned(), .None => parsed("{}") }, [("BRB_look", parsed("{\"look\":${f.look(t.graph())},\"numbers\":${numbers_of(y.numbers)}}"))])
+                let e = changed(match base.get_view("extensions") { .Some(z) => z.to_owned(), .None => parsed("{}") }, [("NEEDLE_look", parsed("{\"look\":${f.look(t.graph())},\"numbers\":${numbers_of(y.numbers)}}"))])
                 base = changed(base, [("extensions", move e)])
             }
             l.materials.push(move base)

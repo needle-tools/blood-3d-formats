@@ -1,0 +1,295 @@
+namespace blood_ktx2
+
+// Prefiltered environments in another layout. A block that shows the same pixels there is moved, or converted as it is; for the others the pixels are read from the
+// nearest levels, across the edges of the faces, and compressed again.
+//
+// CUBES: a cube map, level l of n for the roughness 1 - sqrt(1 - l / (n - 1)), the last one with 8 x 8 pixels for each face. As three.js uses them since r187.
+// FLAT: the same as a flat texture, for blood-gltf and render. The faces lie below each other, and each goes on beyond its edges, by a tenth of the tile on each side.
+// ATLAS: one picture without levels, as three.js used them before. 3 x 2 faces for each size down to 16, then six more of that size for rough surfaces. Each face has a
+// border of one pixel, and the first row is at the bottom.
+pub const CUBES: u32 = 0
+pub const FLAT: u32 = 1
+pub const ATLAS: u32 = 2
+
+/// The layout of a prefiltered environment, 255: the file isn't one
+@overflow(wrap)
+pub fn environment_layout(k: Ktx2) -> u32 {
+    if !k.hdr() { return 255 }
+    if k.faces == 6 { return if (k.width & (k.width - 1)) == 0 && k.width >= 16 && (k.width >> (k.levels - 1)) == 8 { CUBES } else { 255 } }
+    let side = k.height / 4
+    if (k.height & 3) == 0 && (side & (side - 1)) == 0 && side >= 16 && k.width == 3 * std.num.max(side, 112) { ATLAS } else { 255 }
+}
+/// Pixels of a side of its largest faces
+pub fn environment_side(k: Ktx2) -> u64 { if k.faces == 6 { k.width } else { k.height / 4 } }
+/// Levels of cube maps with faces of this size
+@overflow(wrap)
+pub fn environment_count(side: u64) -> u64 { let n: u64 = 1; while (side >> n) >= 8 { n += 1 }; n }
+/// Width and height of a level in a layout
+@overflow(wrap)
+pub fn environment_level(side: u64, layout: u32, l: u64) -> (u64, u64) {
+    if layout == ATLAS { return (3 * std.num.max(side, 112), side * 4) }
+    let w = if layout == FLAT { (side >> l) + (side >> (l + 2)) } else { side >> l }
+    (w, w * 6)
+}
+/// Bytes of all levels: blocks, or pixels row by row
+@overflow(wrap)
+pub fn environment_size(side: u64, layout: u32, to: u32) -> u64 {
+    let n: u64 = 0
+    for l in 0..(if layout == ATLAS { 1 } else { environment_count(side) }) { let (w, h) = environment_level(side, layout, l); n += level_bytes(w, h, layout, to) }
+    n
+}
+/// The faces of a cube map are pictures of their own, even if they are smaller than a block
+priv fn level_bytes(w: u64, h: u64, layout: u32, to: u32) -> u64 { if to == RGBA16F { w * h * 8 } else if to == RGB9E5 { w * h * 4 } else { (w + 3) / 4 * ((h + 3) / 4) * 16 } }
+
+/// Six pictures of `n` pixels with a border of one pixel, which shows what is next to them. at: where they are
+@derive(Copy)
+priv struct Faces { n: u64, at: u64 }
+/// All pictures of a file, four floats for a pixel: red, green, blue, 0
+priv struct Sky { layout: u32, side: u64, levels: Vec<Faces>, p: Vec<f32> }
+
+/// The faces of the older layout in the order of a cube map: +x -x +y -y +z -z
+priv const SLOTS: [u64; 6] = [3, 0, 1, 4, 2, 5]
+/// Levels of an atlas: from the largest faces down to 16 pixels, then six more
+priv fn atlas_count(side: u64) -> u64 { environment_count(side) - 1 + 6 }
+/// Size of the faces of a level, and where the first one is
+@overflow(wrap)
+priv fn atlas_level(side: u64, l: u64) -> (u64, u64, u64) {
+    let last = environment_count(side) - 2
+    let s = side >> std.num.min(l, last)
+    (s, if l > last { (l - last) * 48 } else { 0 }, 4 * (side - s))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn direction(f: u64, u: f32, v: f32) -> [f32; 3] {
+    if f == 0 { [1.0, v, 0.0f32 - u] } else if f == 1 { [-1.0, v, u] } else if f == 2 { [u, 1.0, 0.0f32 - v] } else if f == 3 { [u, -1.0, v] } else if f == 4 { [u, v, 1.0] } else { [0.0f32 - u, v, -1.0] }
+}
+/// The face that a direction hits, and where
+@inline(always)
+@overflow(wrap)
+priv fn face_of(d: [f32; 3]) -> (u64, f32, f32) {
+    let (x, y, z) = (d[0].abs(), d[1].abs(), d[2].abs())
+    if x >= y && x >= z { let i = 1.0f32 / x; if d[0] > 0.0f32 { (0, (0.0f32 - d[2]) * i, d[1] * i) } else { (1, d[2] * i, d[1] * i) } }
+    else if y >= z { let i = 1.0f32 / y; if d[1] > 0.0f32 { (2, d[0] * i, (0.0f32 - d[2]) * i) } else { (3, d[0] * i, d[2] * i) } }
+    else { let i = 1.0f32 / z; if d[2] > 0.0f32 { (4, d[0] * i, d[1] * i) } else { (5, (0.0f32 - d[0]) * i, d[1] * i) } }
+}
+
+/// Bits of half floats as numbers. They are neither negative nor infinite
+@inline(always)
+@overflow(wrap)
+priv fn halves_as_floats(r: i32, g: i32, b: i32) -> simd<f32, 4> { std.simd.f32x4.from_array([f32.from_bits(r.to_u32() << 13), f32.from_bits(g.to_u32() << 13), f32.from_bits(b.to_u32() << 13), 0.0]) * all4(f32.from_bits(0x77800000)) }
+@inline(always)
+@overflow(wrap)
+priv fn floats_as_halves(c: simd<f32, 4>) -> [i32; 4] {
+    let t = std.simd.f32x4.to_array(std.simd.f32x4.min(std.simd.f32x4.max(c, all4(0.0f32)), all4(65504.0f32)) * all4(f32.from_bits(0x07800000)))
+    let r = [0i32; 4]
+    for i in 0..4u64 { r[i] = std.num.min((t[i].to_bits() + 4096) >> 13, 0x7bff).to_i32() }
+    r
+}
+
+/// One level of a file, unpacked
+@overflow(wrap)
+priv fn file_level(d: [u8], k: Ktx2, l: u64, mut plain: Plain) -> bool {
+    let size = ktx2_level_size(k, l, k.kind)
+    let data = match piece(d, std.bytes.load_u64_le(d, 80 + l * 24), std.bytes.load_u64_le(d, 88 + l * 24)) { .Some(x) => x, .None => { return false } }
+    if k.scheme != 0 { return unpacked_level(data, k.scheme, size, mut plain) }
+    if data.len() < size { return false }
+    if plain.bytes.len() < size { plain.bytes = Vec.filled(size, 0u8) }
+    std.slice.copy_from(mut plain.bytes[0..size], data[0..size])
+    true
+}
+
+/// Pixels of a picture into the faces, at x, y with `w` pixels to the next row. up: the first row is at the bottom
+@overflow(wrap)
+priv fn fill(src: [u8], kind: u32, wide: u64, x0: u64, y0: u64, n: u64, up: bool, mut out: Vec<f32>, at: u64, w: u64) {
+    let p = [[0i32; 16]; 4]
+    let across = (wide + 3) / 4
+    for by in 0..(n + 3) / 4 { for bx in 0..(n + 3) / 4 {
+        if kind != RGBA16F { hdr_block(load_two(src, ((y0 / 4 + by) * across + x0 / 4 + bx) * 16), kind, mut p) }
+        else { for i in 0..16u64 { let q = ((y0 + std.num.min(by * 4 + (i >> 2), n - 1)) * wide + x0 + std.num.min(bx * 4 + (i & 3), n - 1)) * 8; for c in 0..3u64 { p[c][i] = std.bytes.load_u16_le(src, q + c * 2).to_i32() } } }
+        for i in 0..16u64 {
+            let x = bx * 4 + (i & 3)
+            let y = by * 4 + (i >> 2)
+            if x >= n || y >= n { continue }
+            let q = (at + (if up { n - 1 - y } else { y }) * w + x) * 4
+            let c = std.simd.f32x4.to_array(halves_as_floats(light(p[0][i].to_u16()), light(p[1][i].to_u16()), light(p[2][i].to_u16())))
+            for e in 0..3u64 { out[q + e] = c[e] }
+        }
+    } }
+}
+
+@overflow(wrap)
+priv fn read_sky(d: [u8], k: Ktx2) -> Option<Sky> {
+    let side = environment_side(k)
+    let s = Sky { layout: environment_layout(k), side: side, levels: [], p: [] }
+    let all: u64 = 0
+    for l in 0..(if s.layout == ATLAS { atlas_count(side) } else { k.levels }) {
+        let n = if s.layout == ATLAS { let (w, _, _) = atlas_level(side, l); w - 2 } else { side >> l }
+        s.levels.push(Faces { n: n, at: all })
+        all += (n + 2) * (n + 2) * 6
+    }
+    s.p = Vec.filled(all * 4, 0.0f32)
+    let plain = new_plain()
+    if s.layout == ATLAS {
+        if !file_level(d, k, 0, mut plain) { return .None }
+        for l in 0..s.levels.len() {
+            let (w, x, y) = atlas_level(side, l)
+            for f in 0..6u64 { fill(plain.bytes, k.kind, k.width, x + SLOTS[f] % 3 * w, y + SLOTS[f] / 3 * w, w, true, mut s.p, s.levels[l].at + f * w * w, w) }
+        }
+        return .Some(move s)
+    }
+    for l in 0..s.levels.len() {
+        if !file_level(d, k, l, mut plain) { return .None }
+        let q = s.levels[l]
+        let w = q.n + 2
+        for f in 0..6u64 { fill(plain.bytes, k.kind, q.n, 0, f * q.n, q.n, false, mut s.p, q.at + f * w * w + w + 1, w) }
+        // the border: the pixel on the other side of the edge
+        let near = 1.0f32 + 0.01f32 / q.n.to_f32()
+        for f in 0..6u64 { for i in 0..w { for e in 0..4u64 {
+            let (x, y) = if e == 0 { (i, 0u64) } else if e == 1 { (i, w - 1) } else if e == 2 { (0u64, i) } else { (w - 1, i) }
+            let u = std.num.max(0.0f32 - near, std.num.min(near, (x.to_f32() - 0.5f32) * 2.0f32 / q.n.to_f32() - 1.0f32))
+            let v = std.num.max(0.0f32 - near, std.num.min(near, 1.0f32 - (y.to_f32() - 0.5f32) * 2.0f32 / q.n.to_f32()))
+            let (g, a, b) = face_of(direction(f, u, v))
+            let X = std.num.min(((a + 1.0f32) * 0.5f32 * q.n.to_f32()).to_u64(), q.n - 1) + 1
+            let Y = std.num.min(((1.0f32 - b) * 0.5f32 * q.n.to_f32()).to_u64(), q.n - 1) + 1
+            for c in 0..3u64 { s.p[(q.at + (f * w + y) * w + x) * 4 + c] = s.p[(q.at + (g * w + Y) * w + X) * 4 + c] }
+        } } }
+    }
+    .Some(move s)
+}
+
+/// Between four pixels. u, v from -1 to 1
+@inline(always)
+@overflow(wrap)
+priv fn Sky.at(s: Sky, l: u64, f: u64, u: f32, v: f32) -> simd<f32, 4> {
+    let q = s.levels[l]
+    let w = q.n + 2
+    let half = q.n.to_f32() * 0.5f32
+    let x = std.num.max((u + 1.0f32) * half + 0.5f32, 0.0f32)
+    let y = std.num.max((1.0f32 - v) * half + 0.5f32, 0.0f32)
+    let X = std.num.min(x.to_u64(), q.n)
+    let Y = std.num.min(y.to_u64(), q.n)
+    let a = all4(x - X.to_f32())
+    let b = all4(y - Y.to_f32())
+    let i = (q.at + (f * w + Y) * w + X) * 4
+    let j = i + w * 4
+    let p = [i, i + 4, j, j + 4]
+    let t = [all4(0.0f32); 4]
+    for k in 0..4u64 { t[k] = std.simd.f32x4.from_array([s.p[p[k]], s.p[p[k] + 1], s.p[p[k] + 2], 0.0f32]) }
+    let up = t[0] + (t[1] - t[0]) * a
+    let down = t[2] + (t[3] - t[2]) * a
+    up + (down - up) * b
+}
+/// Which levels show a roughness: the first of two, and how much of the second
+@overflow(wrap)
+priv fn Sky.levels_for(s: Sky, r: f32) -> (u64, f32) {
+    let last = (s.levels.len() - 1).to_f32()
+    let l: f32 = 0.0
+    if s.layout == ATLAS {
+        // cubeUV_roughnessToMip() of three.js, counted from the largest
+        let m = if r >= 0.8f32 { (1.0f32 - r) / 0.2f32 - 2.0f32 } else if r >= 0.4f32 { (0.8f32 - r) * 3.0f32 / 0.4f32 - 1.0f32 } else if r >= 0.305f32 { (0.4f32 - r) / 0.095f32 + 2.0f32 }
+            else if r >= 0.21f32 { (0.305f32 - r) / 0.095f32 + 3.0f32 } else { 0.0f32 - 2.0f32 * std.f32.log2(1.16f32 * std.num.max(r, 0.0001f32)) }
+        // the largest faces are those of mip log2(side), the last ones of mip -2
+        l = last - (m + 2.0f32)
+    } else { l = last * r * (2.0f32 - r) }
+    l = std.num.max(0.0f32, std.num.min(l, last))
+    // what is almost a level is one
+    let n = (l + 0.5f32).to_u64()
+    if (l - n.to_f32()).abs() < 0.001f32 { return (n, 0.0) }
+    (l.to_u64(), l - l.to_u64().to_f32())
+}
+
+/// A picture of faces that gets made. w: pixels of its faces, more: how far they go beyond the edges, x, y: where the first one is
+@derive(Copy)
+priv struct Tile { w: u64, more: f32, rough: f32, x: u64, y: u64 }
+
+/// The faces of one tile, as blocks or pixels. src, own: the level of the file with the same pixels in blocks, for a cube map
+@overflow(wrap)
+priv fn Sky.draw(s: Sky, layout: u32, t: Tile, wide: u64, to: u32, src: [u8], own: u32, mut out: [u8], at: u64) {
+    let (a, mixed) = s.levels_for(t.rough)
+    let atlas = layout == ATLAS
+    let plain = to == RGBA16F || to == RGB9E5
+    let step = t.more * 2.0f32 / t.w.to_f32()
+    // how far the pixels of the file are from the corner of a tile, if they are the same
+    let n = s.levels[a].n
+    let edge = (t.w - n) / 2
+    let same = src.len() > 0 && mixed == 0.0f32 && (edge & 3) == 0
+    let high = if layout == FLAT { t.w * 6 } else { t.w }
+    let across = (wide + 3) / 4
+    for f in 0..(if layout == FLAT { 1u64 } else { 6u64 }) {
+        let x0 = t.x + (if atlas { SLOTS[f] % 3 * t.w } else { 0 })
+        let y0 = t.y + (if atlas { SLOTS[f] / 3 * t.w } else { f * t.w })
+        for by in 0..(high + 3) / 4 { for bx in 0..(t.w + 3) / 4 {
+            if same {
+                let g = by * 4 / t.w
+                let y = by * 4 - g * t.w
+                if bx * 4 >= edge && bx * 4 + 4 <= edge + n && y >= edge && y + 4 <= edge + n && by * 4 >= g * t.w {
+                    let b = load_two(src, (((if layout == FLAT { g } else { f }) * n + y - edge) / 4 * (n / 4) + bx - edge / 4) * 16)
+                    save_two(mut out, at + (((y0 / 4 + by) * across) + x0 / 4 + bx) * 16, if to == own { b } else { astc_to_bc6h_block(b) })
+                    continue
+                }
+            }
+            let p = [[0i32; 16]; 4]
+            for i in 0..16u64 {
+                let x = std.num.min(bx * 4 + (i & 3), t.w - 1)
+                let Y = std.num.min(by * 4 + (i >> 2), high - 1)
+                let g = if layout == FLAT { Y / t.w } else { f }
+                let y = if layout == FLAT { Y - g * t.w } else { Y }
+                let u = (x.to_f32() + 0.5f32) * step - t.more
+                let v = t.more - (y.to_f32() + 0.5f32) * step
+                if atlas { v = 0.0f32 - v }
+                let F = g
+                if u.abs() > 1.0f32 || v.abs() > 1.0f32 { let (e, a2, b2) = face_of(direction(g, u, v)); F = e; u = a2; v = b2 }
+                let c = s.at(a, F, u, v)
+                if mixed != 0.0f32 { c = c + (s.at(a + 1, F, u, v) - c) * all4(mixed) }
+                let h = floats_as_halves(c)
+                if plain && bx * 4 + (i & 3) < t.w && by * 4 + (i >> 2) < high {
+                    let q = at + ((y0 + Y) * wide + x0 + x) * (if to == RGBA16F { 8 } else { 4 })
+                    if to == RGBA16F { std.bytes.store_u64_le_slice(mut out, q, h[0].to_u64() | (h[1].to_u64() << 16) | (h[2].to_u64() << 32) | (0x3c00u64 << 48)) } else { std.bytes.store_u32_le_slice(mut out, q, rgb9e5(h[0], h[1], h[2])) }
+                }
+                for k in 0..3u64 { p[k][i] = h[k] }
+            }
+            if !plain { save_two(mut out, at + (((y0 / 4 + by) * across) + x0 / 4 + bx) * 16, if to == ASTC_HDR { encoded_astc(p) } else { encoded6(cells6(p)) }) }
+        } }
+    }
+}
+
+/// A prefiltered environment in another layout, all levels one after the other. to: ASTC_HDR, BC6H, RGBA16F or RGB9E5. out: environment_size() bytes
+@overflow(wrap)
+pub fn ktx2_environment(d: [u8], layout: u32, to: u32, mut out: [u8]) -> u32 {
+    let k = NO_KTX2
+    let state = ktx2_info(d, mut k)
+    if state != GOOD { return state }
+    if 80 + k.levels * 24 > d.len() { return DAMAGED }
+    let from = environment_layout(k)
+    if from == 255 || layout > ATLAS || (to != ASTC_HDR && to != BC6H && to != RGBA16F && to != RGB9E5) { return UNKNOWN }
+    let side = environment_side(k)
+    if out.len() < environment_size(side, layout, to) { return DAMAGED }
+    let s = match read_sky(d, k) { .Some(x) => x, .None => { return DAMAGED } }
+    let (wide, high) = environment_level(side, layout, 0)
+    if layout == ATLAS {
+        // what no face covers is black
+        if to == ASTC_HDR || to == BC6H { let b = if to == ASTC_HDR { plain_astc_hdr(0, 0, 0) } else { plain6(0, 0, 0) }; for i in 0..wide * high / 16 { save_two(mut out, i * 16, b) } }
+        else { for i in 0..environment_size(side, layout, to) { out[i] = 0u8 } }
+        let n = atlas_count(side)
+        for l in 0..n {
+            let (w, x, y) = atlas_level(side, l)
+            // the middle of what cubeUV_roughnessToMip() of three.js uses the level for
+            let m = n - 1 - l
+            let r = if l == 0 { 0.0f32 } else if m >= 6 { std.f32.pow(2.0f32, 0.0f32 - (m - 2).to_f32() * 0.5f32) / 1.16f32 } else { [1.0f32, 0.8, 0.6666667, 0.5333333, 0.4, 0.305][m] }
+            s.draw(layout, Tile { w: w, more: w.to_f32() / (w - 2).to_f32(), rough: r, x: x, y: y }, wide, to, [], 0, mut out, 0)
+        }
+        return GOOD
+    }
+    let plain = new_plain()
+    let at: u64 = 0
+    let n = environment_count(side)
+    for l in 0..n {
+        let (w, h) = environment_level(side, layout, l)
+        // its blocks can be moved if the GPU has them, or if they convert
+        if from == CUBES && (k.kind == to || (k.kind == ASTC_HDR && to == BC6H)) { if !file_level(d, k, l, mut plain) { return DAMAGED } } else { plain.bytes.clear() }
+        s.draw(layout, Tile { w: w, more: if layout == FLAT { 1.25 } else { 1.0 }, rough: 1.0f32 - (1.0f32 - l.to_f32() / (n - 1).to_f32()).sqrt(), x: 0, y: 0 }, w, to, plain.bytes, k.kind, mut out, at)
+        at += level_bytes(w, h, layout, to)
+    }
+    GOOD
+}

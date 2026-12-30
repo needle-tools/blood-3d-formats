@@ -1,0 +1,209 @@
+# One node per line: category, type of its result, then its inputs. An input without a type has that of the result. A line with < has the nodes as XML, and its result is the output of the node called n.
+# At the point where they are calculated: texture coordinates 0.37 0.82, position 0.3 -0.7 1.1, normal 0.6 0 0.8, tangent 0.8 0 -0.6, colour 0.2 0.4 0.6 0.8, camera at 0 0 5.
+# Chrome on a Mac calculates fractal3d with three values wrongly where an amplitude is exactly 1 next to others that aren't.
+add float in1=0.3 in2=0.45
+add color3 in1=0.3,0.2,0.1 in2:float=0.45
+add vector4 in1=0.3,0.2,0.1,1 in2=1,2,3,4
+subtract vector2 in1=0.3,0.2 in2=1,0.05
+subtract color4 in1=0.3,0.2,0.9,1 in2:float=0.1
+multiply vector3 in1=0.3,0.2,-2 in2=1,2,3
+multiply color3 in1=0.3,0.2,2 in2:float=0.5
+divide float in1=0.3 in2=0.4
+divide vector3 in1=0.3,0.2,-2 in2:float=4
+modulo float in1=5.3 in2=2
+modulo float in1=-5.3 in2=2
+modulo vector3 in1=1.25,-1.25,7 in2=0.5,1,4
+invert float amount=1 in=0.3
+invert color3 amount=0.8,0.9,1 in=0.3,0.2,0.1
+absval vector3 in=-0.3,0.2,-2
+absval float in=-0.3
+sign vector3 in=-0.3,0,2
+floor vector3 in=-0.3,0.2,2.7
+ceil vector3 in=-0.3,0.2,2.7
+round vector3 in=-0.3,0.7,2.2
+fract vector3 in=-0.3,0.2,2.7
+power float in1=0.3 in2=2.2
+power color3 in1=0.3,0.2,0.1 in2:float=0.5
+safepower float in1=-0.3 in2=2.2
+safepower vector3 in1=-0.3,0.4,-2 in2=2,0.5,3
+sin float in=1.2
+cos vector2 in=1.2,-2
+tan float in=0.7
+asin float in=0.4
+acos float in=-0.4
+atan2 float iny=0.7 inx=-0.3
+atan2 vector3 iny=0.7,-0.2,1 inx=-0.3,-1,1
+sqrt float in=0.7
+ln float in=0.7
+exp vector3 in=0.7,-1,2
+min color3 in1=0.3,0.9,0.1 in2=0.5,0.4,0.05
+max vector3 in1=0.3,0.9,0.1 in2:float=0.35
+clamp vector3 in=-0.3,0.4,1.6 low=0,0,0 high=1,0.2,1
+clamp float in=0.7 low=0.8 high=1
+trianglewave float in=0.3
+trianglewave float in=1.8
+trianglewave float in=-0.35
+normalize vector3 in=1,2,-2
+normalize vector2 in=3,4
+magnitude float in:vector3=1,2,-2
+distance float in1:vector3=1,2,-2 in2:vector3=0.5,0,1
+dotproduct float in1:vector3=1,2,-2 in2:vector3=0.5,0,1
+crossproduct vector3 in1=1,2,-2 in2=0.5,0,1
+transformpoint vector3 in=1,2,-2 fromspace:string=object tospace:string=world
+transformvector vector3 in=1,2,-2 fromspace:string=world tospace:string=object
+transformnormal vector3 in=1,2,-2 fromspace:string=object tospace:string=world
+transformmatrix vector3 in=1,2,-2 mat:matrix33=1,2,3,4,5,6,7,8,10
+transformmatrix vector2 in=1,2 mat:matrix33=1,2,3,4,5,6,7,8,10
+transformmatrix vector3 in=1,2,-2 mat:matrix44=1,0,0,0,0,2,0,0,0,0,3,0,4,5,6,1
+transformmatrix vector4 in=1,2,-2,1 mat:matrix44=1,0,0,0,0,2,0,0,0,0,3,0,4,5,6,1
+determinant float in:matrix33=1,2,3,4,5,6,7,8,10
+determinant float in:matrix44=1,0,0,0,0,2,0,0,0,0,3,0,4,5,6,1
+<transpose name="a" type="matrix33"><input name="in" type="matrix33" value="1,2,3,4,5,6,7,8,10"/></transpose><transformmatrix name="n" type="vector3"><input name="in" type="vector3" value="1,2,-2"/><input name="mat" type="matrix33" nodename="a"/></transformmatrix>
+<invertmatrix name="a" type="matrix33"><input name="in" type="matrix33" value="1,2,3,4,5,6,7,8,10"/></invertmatrix><transformmatrix name="n" type="vector3"><input name="in" type="vector3" value="1,2,-2"/><input name="mat" type="matrix33" nodename="a"/></transformmatrix>
+<creatematrix name="a" type="matrix33"><input name="in1" type="vector3" value="1,2,3"/><input name="in2" type="vector3" value="4,5,6"/><input name="in3" type="vector3" value="7,8,10"/></creatematrix><transformmatrix name="n" type="vector3"><input name="in" type="vector3" value="1,2,-2"/><input name="mat" type="matrix33" nodename="a"/></transformmatrix>
+rotate2d vector2 in=0.4,0.7 amount:float=30
+rotate3d vector3 in=0.4,0.7,-0.2 amount:float=40 axis:vector3=0,1,0
+rotate3d vector3 in=0.4,0.7,-0.2 amount:float=70 axis:vector3=1,2,3
+reflect vector3 in=0.4,0.7,-0.2 normal=0,1,0
+refract vector3 in=0.6,-0.8,0 normal=0,1,0 ior:float=0.7
+place2d vector2 texcoord=0.4,0.7 pivot=0.5,0.5 scale=2,3 rotate:float=30 offset=0.1,0.2
+place2d vector2 texcoord=0.4,0.7 pivot=0.5,0.5 scale=2,3 rotate:float=30 offset=0.1,0.2 operationorder:integer=1
+mix color3 fg=0.3,0.2,0.1 bg=1,0.5,0.2 mix:float=0.3
+mix color3 fg=0.3,0.2,0.1 bg=1,0.5,0.2 mix=0.3,0.5,1
+remap float in=0.4 inlow=0.2 inhigh=0.8 outlow=1 outhigh=3
+remap vector3 in=0.4,0.1,1 inlow=0.2,0,0 inhigh=0.8,1,2 outlow=1,0,0 outhigh=3,2,-1
+range float in=0.4 inlow=0.2 inhigh=0.8 gamma=2.2 outlow=1 outhigh=3
+range color3 in=0.4,0.1,1 inlow:float=0.2 inhigh:float=0.8 gamma:float=2 outlow:float=0 outhigh:float=1 doclamp:boolean=true
+smoothstep float in=0.4 low=0.2 high=0.8
+smoothstep vector3 in=0.4,0.1,1 low=0.2,0,0 high=0.8,1,2
+contrast color3 in=0.4,0.1,1 amount=1.5,2,0.5 pivot=0.5,0.5,0.18
+luminance color3 in=0.4,0.1,1
+luminance color4 in=0.4,0.1,1,0.3
+saturate color3 in=0.4,0.1,1 amount:float=0.4
+rgbtohsv color3 in=0.4,0.1,1
+rgbtohsv color3 in=0.4,0.4,0.4
+hsvtorgb color3 in=0.7,0.6,0.9
+hsvtorgb color3 in=1.3,0.6,0.9
+hsvadjust color3 in=0.4,0.1,1 amount:vector3=0.2,0.7,1.5
+colorcorrect color3 in=0.4,0.1,0.8 hue:float=0.1 saturation:float=0.8 gamma:float=1.5 lift:float=0.05 gain:float=1.2 contrast:float=1.1 contrastpivot:float=0.5 exposure:float=0.4
+extract float in:color3=0.4,0.1,0.8 index:integer=2
+extract float in:vector4=0.4,0.1,0.8,0.9 index:integer=3
+combine2 vector2 in1:float=0.4 in2:float=0.1
+combine2 color4 in1:color3=0.4,0.1,0.2 in2:float=0.7
+combine3 color3 in1:float=0.4 in2:float=0.1 in3:float=0.2
+combine4 vector4 in1:float=0.4 in2:float=0.1 in3:float=0.2 in4:float=0.9
+<separate3 name="a" type="multioutput"><input name="in" type="color3" value="0.4,0.1,0.8"/></separate3><combine2 name="n" type="vector2"><input name="in1" type="float" nodename="a" output="outb"/><input name="in2" type="float" nodename="a" output="outg"/></combine2>
+<separate4 name="a" type="multioutput"><input name="in" type="color4" value="0.4,0.1,0.8,0.25"/></separate4><combine2 name="n" type="vector2"><input name="in1" type="float" nodename="a" output="outa"/><input name="in2" type="float" nodename="a" output="outr"/></combine2>
+<separate2 name="a" type="multioutput"><input name="in" type="vector2" value="0.4,0.1"/></separate2><combine2 name="n" type="vector2"><input name="in1" type="float" nodename="a" output="outy"/><input name="in2" type="float" nodename="a" output="outx"/></combine2>
+convert color3 in:float=0.4
+convert vector3 in:color3=0.4,0.3,0.2
+convert color4 in:color3=0.4,0.3,0.2
+convert color3 in:color4=0.4,0.3,0.2,0.5
+convert vector2 in:vector3=0.4,0.3,0.2
+convert float in:boolean=true
+convert vector3 in:vector4=0.4,0.3,0.2,0.5
+convert color3 in:integer=3
+ifgreater float value1=0.4 value2=0.3 in1=1 in2=2
+ifgreater color3 value1:float=0.3 value2:float=0.3 in1=1,0,0 in2=0,1,0
+ifgreatereq color3 value1:float=0.3 value2:float=0.3 in1=1,0,0 in2=0,1,0
+ifequal color3 value1:float=0.3 value2:float=0.3 in1=1,0,0 in2=0,1,0
+ifequal float value1:integer=3 value2:integer=4 in1=1 in2=2
+switch color3 in1=1,0,0 in2=0,1,0 in3=0,0,1 which:float=1
+switch float in1=1 in2=2 in3=3 in4=4 in5=5 in6=6 in7=7 which:integer=6
+plus color3 fg=0.3,0.2,0.1 bg=1,0.5,0.2 mix:float=0.3
+minus color3 fg=0.3,0.2,0.1 bg=1,0.5,0.2 mix:float=0.3
+difference color3 fg=0.3,0.9,0.1 bg=1,0.5,0.2 mix:float=0.6
+burn color3 fg=0.3,0.9,0.1 bg=1,0.5,0.2 mix:float=0.6
+dodge color3 fg=0.3,0.9,0.1 bg=1,0.5,0.2 mix:float=0.6
+screen color3 fg=0.3,0.9,0.1 bg=1,0.5,0.2 mix:float=0.6
+overlay color3 fg=0.3,0.9,0.1 bg=1,0.5,0.2 mix:float=0.6
+overlay float fg=0.3 bg=0.8
+premult color4 in=0.4,0.1,0.8,0.25
+unpremult color4 in=0.1,0.02,0.2,0.25
+in color4 fg=0.3,0.2,0.1,0.7 bg=1,0.5,0.2,0.4 mix:float=0.6
+out color4 fg=0.3,0.2,0.1,0.7 bg=1,0.5,0.2,0.4 mix:float=0.6
+mask color4 fg=0.3,0.2,0.1,0.7 bg=1,0.5,0.2,0.4 mix:float=0.6
+matte color4 fg=0.3,0.2,0.1,0.7 bg=1,0.5,0.2,0.4 mix:float=0.6
+over color4 fg=0.3,0.2,0.1,0.7 bg=1,0.5,0.2,0.4 mix:float=0.6
+disjointover color4 fg=0.3,0.2,0.1,0.7 bg=1,0.5,0.2,0.4 mix:float=0.6
+disjointover color4 fg=0.3,0.2,0.1,0.4 bg=1,0.5,0.2,0.3
+inside color3 in=0.3,0.2,0.1 mask:float=0.7
+outside color3 in=0.3,0.2,0.1 mask:float=0.7
+constant color3 value=0.3,0.2,0.1
+dot color3 in=0.3,0.2,0.1
+blackbody color3 temperature:float=2500
+blackbody color3 temperature:float=6500
+texcoord vector2
+position vector3 space:string=object
+normal vector3 space:string=world
+tangent vector3 space:string=world
+bitangent vector3 space:string=world
+viewdirection vector3 space:string=world
+geomcolor color3
+geompropvalue vector2 geomprop:string=UV0
+normalmap vector3 in=0.6,0.7,0.9 scale:float=0.5
+facingratio float
+ramplr color3 valuel=0.3,0.9,0.1 valuer=1,0.5,0.2
+ramptb color3 valuet=0.3,0.9,0.1 valueb=1,0.5,0.2
+ramp4 color3 valuetl=0.3,0.9,0.1 valuetr=1,0.5,0.2 valuebl=0,0,1 valuebr=0.5,0,0
+splitlr color3 valuel=0.3,0.9,0.1 valuer=1,0.5,0.2 center:float=0.2
+splittb color3 valuet=0.3,0.9,0.1 valueb=1,0.5,0.2 center:float=0.2
+splitlr float valuel=0.3 valuer=1 center=0.37001
+noise2d float texcoord:vector2=1.3,2.7 amplitude=0.8 pivot=0.1
+noise2d float texcoord:vector2=-13.3,-2.7
+noise2d vector2 texcoord:vector2=1.3,2.7
+noise2d vector3 texcoord:vector2=1.3,2.7 amplitude=1,0.5,2 pivot:float=0.2
+noise2d vector4 texcoord:vector2=1.3,2.7
+noise3d float position:vector3=1.3,2.7,-0.4 amplitude=0.8 pivot=0.1
+noise3d vector2 position:vector3=1.3,2.7,-0.4
+noise3d vector3 position:vector3=1.3,2.7,-0.4
+noise3d vector4 position:vector3=1.3,2.7,-0.4
+noise3d color3
+fractal3d float position:vector3=1.3,2.7,-0.4 octaves:integer=4 lacunarity:float=2.1 diminish:float=0.6
+fractal3d vector2 position:vector3=1.3,2.7,-0.4 octaves:integer=2
+fractal3d vector3 position:vector3=1.3,2.7,-0.4 amplitude=1.5,2,0.5
+fractal3d vector4 position:vector3=1.3,2.7,-0.4 octaves:integer=2
+cellnoise2d float texcoord:vector2=1.3,2.7
+cellnoise2d float texcoord:vector2=-1.3,12.7
+cellnoise3d float position:vector3=1.3,2.7,-0.4
+worleynoise2d float texcoord:vector2=1.3,2.7 jitter=0.8
+worleynoise2d vector2 texcoord:vector2=1.3,2.7
+worleynoise2d vector3 texcoord:vector2=-1.3,2.7 jitter:float=0.9
+worleynoise2d float texcoord:vector2=1.3,2.7 style:integer=1
+worleynoise2d vector3 texcoord:vector2=1.3,2.7 style:integer=1
+worleynoise3d float position:vector3=1.3,2.7,-0.4 jitter=0.8
+worleynoise3d vector2 position:vector3=1.3,2.7,-0.4
+worleynoise3d vector3 position:vector3=1.3,2.7,-0.4
+worleynoise3d float position:vector3=1.3,2.7,-0.4 style:integer=1
+worleynoise3d vector3 position:vector3=1.3,2.7,-0.4 style:integer=1
+unifiednoise2d float type:integer=0 texcoord:vector2=1.3,2.7 freq:vector2=2,3 offset:vector2=0.1,0.2 outmin=0.1 outmax=0.9 clampoutput:boolean=true
+unifiednoise2d float type:integer=1 texcoord:vector2=1.3,2.7
+unifiednoise2d float type:integer=2 texcoord:vector2=1.3,2.7
+unifiednoise2d float type:integer=3 texcoord:vector2=1.3,2.7 octaves:integer=2
+unifiednoise3d float type:integer=0 position:vector3=1.3,2.7,-0.4 freq:vector3=2,2,2
+unifiednoise3d float type:integer=2 position:vector3=1.3,2.7,-0.4
+unifiednoise3d float type:integer=3 position:vector3=1.3,2.7,-0.4
+randomfloat float in=3.4 min=0.2 max=0.9 seed:integer=2
+randomcolor color3 in:float=3.4 huelow:float=0.1 huehigh:float=0.6 saturationlow:float=0.3 saturationhigh:float=0.8 brightnesslow:float=0.4 brightnesshigh:float=0.9 seed:integer=1
+checkerboard color3 color1=1,0,0 color2=0,1,0 uvtiling:vector2=8,8
+line float center:vector2=0,0 radius=0.1 point1:vector2=0.25,0.8 point2:vector2=0.6,0.9
+circle float center:vector2=0.2,0.8 radius=0.2
+cloverleaf float center:vector2=0.2,0.8 radius=0.2
+hexagon float center:vector2=0.2,0.8 radius=0.2
+grid color3 uvtiling:vector2=4,4 thickness:float=0.3 staggered:boolean=true
+crosshatch color3 uvtiling:vector2=4,4 thickness:float=0.3
+tiledcircles color3 uvtiling:vector2=4,4 size:float=0.6
+tiledcloverleafs color3 uvtiling:vector2=4,4 size:float=0.6
+tiledhexagons color3 uvtiling:vector2=4,4 size:float=0.6 staggered:boolean=true
+ramp color4 type:integer=0 interpolation:integer=0 num_intervals:integer=3 interval1:float=0.1 color1=1,0,0,1 interval2:float=0.5 color2=0,1,0,1 interval3:float=1 color3=0,0,1,1
+ramp color4 type:integer=1 interpolation:integer=1 num_intervals:integer=2 interval1:float=0 color1=1,0,0,1 interval2:float=1 color2=0,1,0,0.5
+ramp color4 type:integer=2 interpolation:integer=1 num_intervals:integer=2 interval1:float=0 color1=1,0,0,1 interval2:float=1 color2=0,1,0,0.5
+<UsdTransform2d name="n" type="vector2"><input name="in" type="vector2" value="0.4,0.7"/><input name="rotation" type="float" value="30"/><input name="scale" type="vector2" value="2,3"/><input name="translation" type="vector2" value="0.1,0.2"/></UsdTransform2d>
+<constant name="a" type="color3"><input name="value" type="color3" value="0.5,0.25,0.75" colorspace="srgb_texture"/></constant><dot name="n" type="color3"><input name="in" type="color3" nodename="a"/></dot>
+<constant name="a" type="color3"><input name="value" type="color3" value="0.5,0.25,0.75" colorspace="acescg"/></constant><dot name="n" type="color3"><input name="in" type="color3" nodename="a"/></dot>
+<constant name="a" type="color3"><input name="value" type="color3" value="0.5,0.25,0.75" colorspace="g22_ap1"/></constant><dot name="n" type="color3"><input name="in" type="color3" nodename="a"/></dot>
+<constant name="a" type="color3"><input name="value" type="color3" value="0.5,0.25,0.75" colorspace="g18_rec709"/></constant><dot name="n" type="color3"><input name="in" type="color3" nodename="a"/></dot>
+<constant name="a" type="color3"><input name="value" type="color3" value="0.5,0.25,0.75" colorspace="rec709_display"/></constant><dot name="n" type="color3"><input name="in" type="color3" nodename="a"/></dot>
+<constant name="a" type="color3"><input name="value" type="color3" value="0.5,0.25,0.75" colorspace="adobergb"/></constant><dot name="n" type="color3"><input name="in" type="color3" nodename="a"/></dot>
+<constant name="a" type="color3"><input name="value" type="color3" value="0.5,0.25,0.75" colorspace="srgb_displayp3"/></constant><dot name="n" type="color3"><input name="in" type="color3" nodename="a"/></dot>
+<constant name="a" type="color3"><input name="value" type="color3" value="0.5,0.25,0.75" colorspace="lin_displayp3"/></constant><dot name="n" type="color3"><input name="in" type="color3" nodename="a"/></dot>

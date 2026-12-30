@@ -1,4 +1,4 @@
-/// For browsers, see ../effects.js and cabi/
+/// For browsers, see cabi/ and web/effects.js of blood-renderer
 namespace blood_effects
 
 priv fn quoted(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }

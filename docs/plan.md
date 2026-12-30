@@ -53,7 +53,7 @@ The head has 56 words (`HEAD`). Most of them come in pairs: the first word of a 
 | 30 | Notes: what the file asks for and doesn't get. One bit each, such as `BROKEN` |
 | 31 | Bytes of geometry |
 | 32 | The same with widened and unrolled indices behind them |
-| 41 | 0, or the first word of the table for animations, see [animation.blood](../animation.blood) |
+| 41 | 0, or the first word of the table for animations, see [animation.blood](../gltf/animation.blood) |
 | 42 | First word of the boxes of the draws, 8 words each |
 | 45 | 0, or the first word of a list that says which nodes are visible |
 | 48 | 0, or the first word of the light that comes with the file (`IMAGE_LIGHT`) |
@@ -80,11 +80,11 @@ The head has 56 words (`HEAD`). Most of them come in pairs: the first word of a 
 
 A format is the stride in words, values << 8, component type - 5120 << 12, and 1 << 16 if whole numbers stand for 0 to 1 or -1 to 1.
 
-[plan.blood](../plan.blood) describes the entries of the other lists next to the functions that write them.
+[plan.blood](../gltf/plan.blood) describes the entries of the other lists next to the functions that write them.
 
 ## Extensions of your own
 
-[extensions.blood](../extensions.blood) has one list of all extensions, `known()`. The rest of the package doesn't know their names. Programs pass their own as the last argument of `plan()`:
+[extensions.blood](../gltf/extensions.blood) has one list of all extensions, `known()`. The rest of the package doesn't know their names. Programs pass their own as the last argument of `plan()`:
 
 ```blood
 let mine = blood_gltf.Extension { name: "MY_colors", numbers: [blood_gltf.Number { key: "color", word: 0, many: 4, usual: 1.0 }] }
@@ -95,4 +95,4 @@ An extension with the name of a known one takes its place.
 
 ## Other languages
 
-`gltf.wasm` exports `gltf_plan` and `gltf_extensions`, and `blood build blood_gltf.cabi --emit cdylib` makes a native library with the same functions. [cabi.blood](../cabi/cabi.blood) says what they take and return.
+`gltf.wasm` exports `gltf_plan` and `gltf_extensions`, and `blood build blood_gltf.cabi --emit cdylib` makes a native library with the same functions. [cabi.blood](../gltf/cabi/cabi.blood) says what they take and return.

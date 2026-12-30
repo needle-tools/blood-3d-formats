@@ -163,12 +163,12 @@ fn File.boxes(mut f: File) {
             let surface = f.boxes_surface(textures, maps, numbers, STRIDE, how.planes, how.shown != CUTOUT)
             let stands = if surface is .Some(_) { "\"stands\":$WITHOUT_RAYS," } else { "" }
             let material = l.materials.len()
-            l.materials.push(parsed("{\"name\":\"box impostor\",\"alphaMode\":\"${if how.shown == BLENDED { "BLEND" } else { "MASK" }}\",\"pbrMetallicRoughness\":{},\"emissiveFactor\":[1,1,1],\"extensions\":{\"BRB_look\":{$stands\"look\":${f.look(how.text().graph())},\"across\":4,\"numbers\":${numbers_of(numbers)}$slots}}}"))
+            l.materials.push(parsed("{\"name\":\"box impostor\",\"alphaMode\":\"${if how.shown == BLENDED { "BLEND" } else { "MASK" }}\",\"pbrMetallicRoughness\":{},\"emissiveFactor\":[1,1,1],\"extensions\":{\"NEEDLE_look\":{$stands\"look\":${f.look(how.text().graph())},\"across\":4,\"numbers\":${numbers_of(numbers)}$slots}}}"))
             parts[k] = cubes(mut l, mut b, buffer, numbers, STRIDE, material)
             if surface is .Some(s) {
                 let more = l.materials.len()
                 let kind = if how.shown != CUTOUT { "BLEND" } else if how.planes { "MASK" } else { "OPAQUE" }
-                l.materials.push(parsed("{\"name\":\"surface of a box impostor\",\"alphaMode\":\"$kind\",\"pbrMetallicRoughness\":{},\"emissiveFactor\":[1,1,1],\"extensions\":{\"BRB_look\":{\"stands\":$WITH_RAYS,\"look\":${f.look(how.surface().graph())},\"across\":4,\"numbers\":${numbers_of(numbers)}$slots}}}"))
+                l.materials.push(parsed("{\"name\":\"surface of a box impostor\",\"alphaMode\":\"$kind\",\"pbrMetallicRoughness\":{},\"emissiveFactor\":[1,1,1],\"extensions\":{\"NEEDLE_look\":{\"stands\":$WITH_RAYS,\"look\":${f.look(how.surface().graph())},\"across\":4,\"numbers\":${numbers_of(numbers)}$slots}}}"))
                 parts.push(s.write(mut l, mut b, buffer, more))
             }
             mine = true

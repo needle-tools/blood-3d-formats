@@ -215,12 +215,12 @@ fn File.voxels(mut f: File) {
             let shell_stands = g.bones && f.open_picture is .Some(_)
             let stands = if surface is .Some(_) || shell_stands { "\"stands\":$WITHOUT_RAYS," } else { "" }
             let material = l.materials.len()
-            let look = "\"BRB_look\":{$stands\"look\":${f.look(g.text().graph())},\"across\":4,\"numbers\":${numbers_of(v)}$slots}"
+            let look = "\"NEEDLE_look\":{$stands\"look\":${f.look(g.text().graph())},\"across\":4,\"numbers\":${numbers_of(v)}$slots}"
             if g.shown == .Shell {
                 let base = item(f.doc, "materials", whole(parts[k], "material") ?? 0xffffffff)
                 let m = match base { .Some(x) => x.to_owned(), .None => parsed("{}") }
                 let more = match m.get_view("extensions") { .Some(x) => x.to_owned(), .None => parsed("{}") }
-                l.materials.push(changed(m, [("extensions", changed(more, [("BRB_look", parsed("{$look}").get("BRB_look") ?? std.json.Value.Null)]))]))
+                l.materials.push(changed(m, [("extensions", changed(more, [("NEEDLE_look", parsed("{$look}").get("NEEDLE_look") ?? std.json.Value.Null)]))]))
                 parts[k] = changed(parts[k], [("material", parsed("$material")), ("extensions", .Null)])
             } else {
                 l.materials.push(parsed("{\"name\":\"pixel impostor\",\"alphaMode\":\"MASK\",\"pbrMetallicRoughness\":{\"metallicFactor\":0},\"extensions\":{$look}}"))
@@ -232,7 +232,7 @@ fn File.voxels(mut f: File) {
                 if surface.is_some() || shell_stands {
                     let more = l.materials.len()
                     let shell = Grid { shown: .Shell, ..g }
-                    l.materials.push(parsed("{\"name\":\"surface of a pixel impostor\",\"pbrMetallicRoughness\":{\"metallicFactor\":0},\"extensions\":{\"BRB_look\":{\"stands\":$WITH_RAYS,\"look\":${f.look(shell.text().graph())},\"across\":4,\"numbers\":${numbers_of(v)}$slots}}}"))
+                    l.materials.push(parsed("{\"name\":\"surface of a pixel impostor\",\"pbrMetallicRoughness\":{\"metallicFactor\":0},\"extensions\":{\"NEEDLE_look\":{\"stands\":$WITH_RAYS,\"look\":${f.look(shell.text().graph())},\"across\":4,\"numbers\":${numbers_of(v)}$slots}}}"))
                     if surface is .Some(s) { let x = s.write(mut l, mut b, buffer, more); if still { rest.push(move x) } else { parts.push(move x) } }
                     else { parts.push(changed(before, [("material", parsed("$more")), ("extensions", .Null)])) }
                 }

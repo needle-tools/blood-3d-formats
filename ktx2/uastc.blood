@@ -1,0 +1,815 @@
+namespace blood_ktx2
+
+// UASTC LDR 4x4 blocks -> ASTC 4x4 (lossless), BC7 or RGBA. Written from the Khronos Data Format Specification 1.4: section 25 (UASTC), 23 (ASTC) and 20.1 (BC7).
+// All three formats are bits from the lowest to the highest of 16 bytes, here two numbers: lo and hi.
+
+/// Of a mode: where the endpoints begin, how many regions and values per region there are, bits per value, 1, 3 or 5 for values with a trit or quint, bits
+/// for all trits or quints, bits per weight, 1 for a second plane of weights. astc, cem: block mode and endpoint mode in ASTC. first, count: patterns in PATTERNS
+@derive(Copy)
+priv struct Kind { at: u64, regions: u64, values: u64, bits: u64, base: u64, digits: u64, wide: u64, dual: u64, astc: u64, cem: u64, first: u64, count: u64 }
+priv const NO_KIND: Kind = Kind { at: 0, regions: 1, values: 0, bits: 0, base: 1, digits: 0, wide: 2, dual: 0, astc: 0, cem: 0, first: 0, count: 0 }
+
+@overflow(wrap)
+priv fn kind_of(at: u64, regions: u64, values: u64, bits: u64, base: u64, wide: u64, dual: u64, astc: u64, cem: u64, first: u64, count: u64) -> Kind {
+    let n = regions * values
+    let digits: u64 = if base == 3 { (n * 8 + 4) / 5 } else if base == 5 { (n * 7 + 2) / 3 } else { 0 }
+    Kind { at: at, regions: regions, values: values, bits: bits, base: base, digits: digits, wide: wide, dual: dual, astc: astc, cem: cem, first: first, count: count }
+}
+
+// tables 199, 201, 202, 205 and 227
+priv const KINDS: [Kind; 19] = [
+    kind_of(19, 1, 6, 6, 3, 4, 0, 578, 8, 0, 0), kind_of(21, 1, 6, 8, 1, 2, 0, 66, 8, 0, 0), kind_of(25, 2, 6, 4, 1, 3, 0, 83, 8, 0, 30),
+    kind_of(24, 3, 6, 2, 3, 2, 0, 66, 8, 30, 11), kind_of(25, 2, 6, 3, 5, 2, 0, 66, 8, 0, 30), kind_of(20, 1, 6, 8, 1, 3, 0, 83, 8, 0, 0),
+    kind_of(22, 1, 6, 5, 5, 2, 1, 1090, 8, 0, 0), kind_of(25, 2, 6, 3, 5, 2, 0, 66, 8, 41, 19), NO_KIND,
+    kind_of(33, 2, 8, 4, 1, 2, 0, 66, 12, 0, 30), kind_of(20, 1, 8, 4, 3, 4, 0, 578, 12, 0, 0), kind_of(21, 1, 8, 4, 3, 2, 1, 1090, 12, 0, 0),
+    kind_of(20, 1, 8, 6, 3, 3, 0, 83, 12, 0, 0), kind_of(30, 1, 8, 8, 1, 1, 1, 1089, 12, 0, 0), kind_of(28, 1, 8, 8, 1, 2, 0, 66, 12, 0, 0),
+    kind_of(30, 1, 4, 8, 1, 4, 0, 578, 4, 0, 0), kind_of(34, 2, 4, 8, 1, 2, 0, 66, 4, 0, 30), kind_of(29, 1, 4, 8, 1, 2, 1, 1090, 4, 0, 0),
+    kind_of(19, 1, 6, 5, 1, 5, 0, 595, 8, 0, 0),
+]
+priv const SOLID: u64 = 8
+priv const NO_MODE: u8 = 19
+
+/// The mode for the lowest 7 bits of a block, table 199. Mode 19 is reserved
+priv const MODES: [u8; 128] = modes()
+@overflow(wrap)
+priv fn modes() -> [u8; 128] {
+    let value: [u8; 19] = [1, 0x35, 0x1d, 3, 0x13, 0x0b, 0x1b, 7, 0x17, 0x0f, 2, 0, 6, 0x1f, 0x0d, 5, 0x15, 0x25, 9]
+    let long: [u8; 19] = [4, 6, 5, 5, 5, 5, 5, 5, 5, 5, 3, 2, 3, 5, 5, 7, 6, 6, 4]
+    let t = [NO_MODE; 128]
+    for m in 0..19u64 {
+        for i in 0..128u64 { if (i & ((1u64 << long[m].to_u64()) - 1)) == value[m].to_u64() { t[i] = m.to_u8() } }
+    }
+    t
+}
+
+/// How 16 pixels are divided into regions, tables 224 to 234. one, two: the pixels of the second and third region. seed: ASTC's number for it, bc: BC7's.
+/// order: for every region in BC7 which one it is here, two bits each. bc_one, bc_two: as one and two, for the regions in BC7. anchor1, anchor2: their anchors
+@derive(Copy)
+priv struct Pattern { one: u64, two: u64, seed: u64, bc: u64, order: u64, bc_one: u64, bc_two: u64, anchor1: u64, anchor2: u64 }
+priv fn pat(one: u64, two: u64, seed: u64, bc: u64, order: u64, bc_one: u64, bc_two: u64, anchor1: u64, anchor2: u64) -> Pattern {
+    Pattern { one: one, two: two, seed: seed, bc: bc, order: order, bc_one: bc_one, bc_two: bc_two, anchor1: anchor1, anchor2: anchor2 }
+}
+/// 30 for the modes 2, 4, 9 and 16, 11 for mode 3, 19 for mode 7, and for mode 1, whose one region is two in BC7
+priv const PATTERNS: [Pattern; 61] = [
+    pat(52428, 0, 28, 0, 4, 52428, 0, 15, 0), pat(34952, 0, 20, 1, 4, 34952, 0, 15, 0), pat(4369, 0, 16, 2, 1, 61166, 0, 15, 0), pat(60616, 0, 29, 3, 4, 60616, 0, 15, 0),
+    pat(14207, 0, 91, 4, 1, 51328, 0, 15, 0), pat(65260, 0, 9, 5, 4, 65260, 0, 15, 0), pat(311, 0, 107, 6, 1, 65224, 0, 15, 0), pat(4991, 0, 72, 7, 1, 60544, 0, 15, 0),
+    pat(51200, 0, 149, 8, 4, 51200, 0, 15, 0), pat(19, 0, 204, 9, 1, 65516, 0, 15, 0), pat(65152, 0, 50, 10, 4, 65152, 0, 15, 0), pat(6143, 0, 114, 11, 1, 59392, 0, 15, 0),
+    pat(23, 0, 496, 12, 1, 65512, 0, 15, 0), pat(255, 0, 17, 13, 1, 65280, 0, 15, 0), pat(65520, 0, 78, 14, 4, 65520, 0, 15, 0), pat(4095, 0, 39, 15, 1, 61440, 0, 15, 0),
+    pat(65393, 0, 252, 17, 1, 142, 0, 2, 0), pat(36607, 0, 828, 18, 1, 28928, 0, 8, 0), pat(2254, 0, 43, 19, 4, 2254, 0, 2, 0), pat(140, 0, 156, 20, 4, 140, 0, 2, 0),
+    pat(29456, 0, 116, 21, 4, 29456, 0, 8, 0), pat(52991, 0, 210, 22, 1, 12544, 0, 8, 0), pat(29489, 0, 476, 23, 1, 36046, 0, 15, 0), pat(2188, 0, 273, 24, 4, 2188, 0, 2, 0),
+    pat(52975, 0, 684, 25, 1, 12560, 0, 8, 0), pat(26214, 0, 359, 26, 4, 26214, 0, 2, 0), pat(61455, 0, 246, 29, 1, 4080, 0, 8, 0), pat(21845, 0, 195, 32, 1, 43690, 0, 15, 0),
+    pat(3855, 0, 694, 33, 1, 61680, 0, 15, 0), pat(14025, 0, 524, 52, 1, 51510, 0, 15, 0), pat(13056, 52224, 260, 4, 36, 13056, 52224, 8, 15), pat(255, 61440, 74, 8, 33, 3840, 61440, 8, 15),
+    pat(15, 61440, 32, 9, 33, 4080, 61440, 8, 15), pat(15, 240, 156, 10, 9, 240, 65280, 6, 15), pat(13107, 17476, 183, 11, 9, 17476, 34952, 6, 15), pat(26214, 34952, 15, 12, 36, 26214, 34952, 6, 15),
+    pat(52428, 8738, 745, 13, 24, 8738, 52428, 5, 15), pat(60928, 4369, 0, 20, 18, 238, 60928, 3, 15), pat(17476, 39321, 335, 35, 18, 8738, 17476, 5, 10), pat(61455, 3840, 902, 36, 33, 240, 3840, 6, 10),
+    pat(3264, 49164, 254, 57, 36, 3264, 49164, 10, 15), pat(240, 0, 36, 10, 4, 240, 65280, 6, 15), pat(17476, 0, 48, 11, 4, 17476, 34952, 6, 15), pat(307, 0, 61, 0, 1, 2252, 62976, 3, 15),
+    pat(52352, 0, 137, 2, 4, 52352, 13072, 15, 8), pat(61695, 0, 161, 8, 17, 3840, 61440, 8, 15), pat(8738, 0, 183, 13, 4, 8738, 52428, 5, 15), pat(65480, 0, 226, 1, 20, 36040, 29440, 3, 8),
+    pat(52430, 0, 281, 33, 20, 50176, 2254, 15, 3), pat(15363, 0, 302, 40, 1, 49212, 960, 15, 6), pat(238, 0, 307, 20, 4, 238, 60928, 3, 15), pat(30464, 0, 479, 21, 16, 34952, 30464, 3, 8),
+    pat(12291, 0, 495, 58, 1, 816, 52428, 8, 15), pat(206, 0, 593, 3, 16, 60416, 206, 15, 3), pat(65408, 0, 594, 32, 20, 4864, 60544, 8, 15), pat(28671, 0, 605, 59, 5, 24576, 36864, 13, 15),
+    pat(4915, 0, 799, 34, 1, 76, 60544, 3, 15), pat(4607, 0, 812, 20, 5, 238, 60928, 3, 15), pat(4972, 0, 988, 14, 4, 4972, 60544, 3, 15), pat(239, 0, 993, 31, 1, 35840, 29456, 15, 8),
+    pat(0, 0, 0, 0, 0, 52428, 0, 15, 0),
+]
+
+// ---- trits and quints
+
+/// Five trits as one number, the first one counting least, from their 8 bits in ASTC (section 23.12)
+@overflow(wrap)
+priv fn trits_in(T: u64) -> u64 {
+    let c = T & 31
+    let t3 = (T >> 5) & 3
+    let t4 = T >> 7
+    if ((T >> 2) & 7) == 7 { c = ((T >> 5) << 2) | (T & 3); t4 = 2; t3 = 2 }
+    else if t3 == 3 { t4 = 2; t3 = T >> 7 }
+    let t0 = c & 3
+    let t1: u64 = 2
+    let t2: u64 = 2
+    if (c & 3) == 3 { t1 = c >> 4; t0 = ((c >> 3) & 1) * 2 + ((c >> 2) & 1 & (1 - ((c >> 3) & 1))) }
+    else if ((c >> 2) & 3) != 3 { t2 = c >> 4; t1 = (c >> 2) & 3; t0 = ((c >> 1) & 1) * 2 + (c & 1 & (1 - ((c >> 1) & 1))) }
+    t0 + t1 * 3 + t2 * 9 + t3 * 27 + t4 * 81
+}
+@overflow(wrap)
+priv fn quints_in(Q: u64) -> u64 {
+    let low = Q & 1
+    if ((Q >> 1) & 3) == 3 && (Q >> 5) == 0 { return 4 + 4 * 5 + (low * 4 + (((Q >> 4) & 1) * 2 + ((Q >> 3) & 1)) * (1 - low)) * 25 }
+    let q2 = Q >> 5
+    let c = Q & 31
+    if ((Q >> 1) & 3) == 3 { q2 = 4; c = (((Q >> 3) & 3) << 3) | ((3 - (Q >> 5)) << 1) | low }
+    if (c & 7) == 5 { (c >> 3) + 4 * 5 + q2 * 25 } else { (c & 7) + (c >> 3) * 5 + q2 * 25 }
+}
+/// The other way round. The smallest number wins, so that the upper bits of an incomplete group are 0
+priv const TRITS: [u8; 256] = packed_trits()
+@overflow(wrap)
+priv fn packed_trits() -> [u8; 256] {
+    let t = [0u8; 256]
+    for i in 0..256u64 { t[trits_in(255 - i)] = (255 - i).to_u8() }
+    t
+}
+priv const QUINTS: [u8; 128] = packed_quints()
+@overflow(wrap)
+priv fn packed_quints() -> [u8; 128] {
+    let t = [0u8; 128]
+    for i in 0..128u64 { let n = quints_in(127 - i); if n < 125 { t[n] = (127 - i).to_u8() } }
+    t
+}
+/// The digits of a number, two bits per trit and three per quint
+priv const TRIT_DIGITS: [u16; 256] = trit_digits()
+@overflow(wrap)
+priv fn trit_digits() -> [u16; 256] {
+    let t = [0u16; 256]
+    for i in 0..256u64 { t[i] = (i % 3 | (i / 3 % 3 << 2) | (i / 9 % 3 << 4) | (i / 27 % 3 << 6) | (i / 81 % 3 << 8)).to_u16() }
+    t
+}
+priv const QUINT_DIGITS: [u16; 128] = quint_digits()
+@overflow(wrap)
+priv fn quint_digits() -> [u16; 128] {
+    let t = [0u16; 128]
+    for i in 0..128u64 { t[i] = (i % 5 | (i / 5 % 5 << 3) | (i / 25 % 5 << 6)).to_u16() }
+    t
+}
+
+/// The value from 0 to 255 of (trit or quint << bits | bits), section 23.13 with table 172
+@overflow(wrap)
+priv fn unpacked(v: u64, bits: u64, base: u64) -> u64 {
+    let m = v & ((1u64 << bits) - 1)
+    if base == 1 { return if bits == 8 { v } else if bits == 5 { (v << 3) | (v >> 2) } else { v * 17 } }
+    let a: u64 = if (m & 1) != 0 { 511 } else { 0 }
+    // the bits above the lowest one
+    let r = m >> 1
+    let b: u64 = 0
+    let c: u64 = 0
+    if base == 3 && bits == 2 { b = r * 0b100010110; c = 93 }
+    if base == 3 && bits == 4 { b = (r << 6) | r; c = 22 }
+    if base == 3 && bits == 6 { b = (r << 4) | (r >> 4); c = 5 }
+    if base == 5 && bits == 3 { b = (r << 7) | (r << 1) | (r >> 1); c = 26 }
+    if base == 5 && bits == 5 { b = (r << 5) | (r >> 3); c = 6 }
+    let t = ((v >> bits) * c + b) ^ a
+    (a & 128) | (t >> 2)
+}
+/// All of them, 256 for each kind of value
+priv const VALUES: [u8; 2048] = all_values()
+@overflow(wrap)
+priv fn all_values() -> [u8; 2048] {
+    let t = [0u8; 2048]
+    for k in 0..8u64 {
+        let base: u64 = if k < 3 { 3 } else if k < 5 { 5 } else { 1 }
+        let bits: u64 = if k == 0 { 2 } else if k == 1 { 4 } else if k == 2 { 6 } else if k == 3 { 3 } else { 5 }
+        if k == 6 { bits = 4 }
+        if k == 7 { bits = 8 }
+        for v in 0..base << bits { t[k * 256 + v] = unpacked(v, bits, base).to_u8() }
+    }
+    t
+}
+@inline(always)
+priv fn values_at(k: Kind) -> u64 { if k.base == 3 { if k.bits == 2 { 0 } else if k.bits == 4 { 256 } else { 512 } } else if k.base == 5 { if k.bits == 3 { 768 } else { 1024 } } else if k.bits == 5 { 1280 } else if k.bits == 4 { 1536 } else { 1792 } }
+
+// ---- bits
+
+@derive(Copy)
+priv struct Two { lo: u64, hi: u64 }
+
+/// `n` bits from bit `at` on, at most 64
+@inline(always)
+@overflow(wrap)
+priv fn field(b: Two, at: u64, n: u64) -> u64 {
+    let v = if at >= 64 { b.hi >> (at - 64) } else if at == 0 { b.lo } else if at + n <= 64 { b.lo >> at } else { (b.lo >> at) | (b.hi << (64 - at)) }
+    if n >= 64 { v } else { v & ((1u64 << n) - 1) }
+}
+@inline(always)
+@overflow(wrap)
+priv fn put(mut b: Two, v: u64, at: u64, n: u64) {
+    if at >= 64 { b.hi |= v << (at - 64) } else {
+        b.lo |= v << at
+        if at + n > 64 { b.hi |= v >> (64 - at) }
+    }
+}
+/// A 0 in front of bit `at`; what is there moves up
+@inline(always)
+@overflow(wrap)
+priv fn gap(x: u64, at: u64) -> u64 { let low = x & ((1u64 << at) - 1); ((x - low) << 1) | low }
+@inline(always)
+@overflow(wrap)
+priv fn close(x: u64, at: u64) -> u64 { let low = x & ((1u64 << at) - 1); ((x >> 1) & ~((1u64 << at) - 1)) | low }
+
+priv const THREE: [u16; 16] = [0, 7, 0o70, 0o77, 0o700, 0o707, 0o770, 0o777, 0o7000, 0o7007, 0o7070, 0o7077, 0o7700, 0o7707, 0o7770, 0o7777]
+/// 16 bits, each `n` times (2 or 3)
+@inline(always)
+@overflow(wrap)
+priv fn repeated(m: u64, n: u64) -> u64 {
+    if n == 3 { return THREE[m & 15].to_u64() | (THREE[(m >> 4) & 15].to_u64() << 12) | (THREE[(m >> 8) & 15].to_u64() << 24) | (THREE[(m >> 12) & 15].to_u64() << 36) }
+    let x = (m | (m << 8)) & 0x00ff00ff
+    x = (x | (x << 4)) & 0x0f0f0f0f
+    x = (x | (x << 2)) & 0x33333333
+    x = (x | (x << 1)) & 0x55555555
+    x * 3
+}
+
+/// What a block with weights says. v: values as they are stored, u: from 0 to 255; in both, low and high end of red, of green ... for each region.
+/// w: the weights with their upper bits, `wide` bits each; with two planes one after the other for each pixel. pattern: in PATTERNS. plane: the channel of the
+/// second plane
+@derive(Copy)
+priv struct Block { v: [u64; 18], u: [u64; 18], w: Two, pattern: u64, plane: u64 }
+
+@inline(always)
+@overflow(wrap)
+priv fn read_values(b: Two, k: Kind, mut r: Block) {
+    let n = k.regions * k.values
+    let mask = (1u64 << k.bits) - 1
+    let t = values_at(k)
+    let x = field(b, k.at + k.digits, n * k.bits)
+    if k.base == 1 {
+        for i in 0..n { let v = (x >> (i * k.bits)) & mask; r.v[i] = v; r.u[i] = VALUES[t + v].to_u64() }
+        return
+    }
+    let digits = field(b, k.at, k.digits)
+    let group: u64 = if k.base == 3 { 5 } else { 3 }
+    for i in 0..n {
+        let g = i / group
+        let j = i % group
+        let d: u64 = if k.base == 3 { (TRIT_DIGITS[(digits >> (g * 8)) & 255].to_u64() >> (j * 2)) & 3 } else { (QUINT_DIGITS[(digits >> (g * 7)) & 127].to_u64() >> (j * 3)) & 7 }
+        let v = (d << k.bits) | ((x >> (i * k.bits)) & mask)
+        r.v[i] = v
+        r.u[i] = VALUES[t + v].to_u64()
+    }
+}
+
+/// False if the pattern doesn't exist
+@inline(always)
+@overflow(wrap)
+priv fn read_weights(b: Two, k: Kind, mut r: Block) -> bool {
+    let from = k.at + k.digits + k.regions * k.values * k.bits
+    let long = k.wide << k.dual << 4
+    r.plane = 3
+    r.pattern = 0
+    if k.wide == 5 {
+        // 79 bits
+        let x = field(b, from, 64)
+        let y = field(b, from + 64, 15)
+        r.w = Two { lo: gap(x, 4), hi: (y << 1) | (x >> 63) }
+        return true
+    }
+    let x = field(b, from, long - (k.regions << k.dual))
+    if k.regions == 1 {
+        x = gap(x, k.wide - 1)
+        if k.dual == 1 {
+            x = gap(x, k.wide * 2 - 1)
+            if k.values != 4 { r.plane = field(b, k.at - 2, 2) }
+        }
+        r.w = Two { lo: x, hi: 0 }
+        return true
+    }
+    let wide_pattern: u64 = if k.regions == 3 { 4 } else { 5 }
+    let p = field(b, k.at - wide_pattern, wide_pattern)
+    if p >= k.count { return false }
+    p += k.first
+    r.pattern = p
+    // the anchor of a region is its first pixel, and one of them is pixel 0
+    let one = PATTERNS[p].one
+    let up = k.wide - 1
+    x = gap(x, up)
+    if k.regions == 2 {
+        let a = if (one & 1) != 0 { (~one).trailing_zeros() } else { one.trailing_zeros() }
+        x = gap(x, a * k.wide + up)
+    } else {
+        let two = PATTERNS[p].two
+        let zero = ~(one | two)
+        let all = one.trailing_zeros() + two.trailing_zeros() + zero.trailing_zeros()
+        let a = if one.trailing_zeros() > two.trailing_zeros() { one.trailing_zeros() } else { two.trailing_zeros() }
+        if zero.trailing_zeros() > a { a = zero.trailing_zeros() }
+        x = gap(x, (all - a) * k.wide + up)
+        x = gap(x, a * k.wide + up)
+    }
+    r.w = Two { lo: x, hi: 0 }
+    true
+}
+
+// ---- ASTC, 25.8.1
+
+/// A block of one color
+@inline(always)
+@overflow(wrap)
+priv fn plain_astc(rgba: u64) -> Two {
+    let x = (rgba & 255) | ((rgba & 0xff00) << 8) | ((rgba & 0xff0000) << 16) | ((rgba & 0xff000000) << 24)
+    Two { lo: 0xfffffffffffffdfc, hi: x * 257 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn astc_block(b: Two, m: u64) -> Two {
+    let k = KINDS[m]
+    let r = Block { v: [0; 18], u: [0; 18], w: Two { lo: 0, hi: 0 }, pattern: 0, plane: 0 }
+    if !read_weights(b, k, mut r) { return plain_astc(ERROR) }
+    read_values(b, k, mut r)
+    let long = k.wide << k.dual << 4
+    if k.cem != 4 {
+        // where the first end is brighter, ASTC would read another kind of color
+        for s in 0..k.regions {
+            let i = s * k.values
+            if r.u[i] + r.u[i + 2] + r.u[i + 4] > r.u[i + 1] + r.u[i + 3] + r.u[i + 5] {
+                for c in 0..k.values / 2 { let t = r.v[i + c * 2]; r.v[i + c * 2] = r.v[i + c * 2 + 1]; r.v[i + c * 2 + 1] = t }
+                if k.regions == 1 {
+                    if k.wide == 5 { r.w = Two { lo: ~r.w.lo, hi: r.w.hi ^ 0xffff } } else { r.w.lo = r.w.lo ^ (0xffffffffffffffff >> (64 - long)) }
+                } else {
+                    let q = PATTERNS[r.pattern]
+                    r.w.lo = r.w.lo ^ repeated(if s == 1 { q.one } else if s == 2 { q.two } else { 0xffff ^ q.one ^ q.two }, k.wide)
+                }
+            }
+        }
+    }
+    let o = Two { lo: k.astc, hi: 0 }
+    let at: u64 = 17
+    if k.regions == 1 { o.lo |= k.cem << 13 } else {
+        o.lo |= ((k.regions - 1) << 11) | (PATTERNS[r.pattern].seed << 13) | (k.cem << 25)
+        at = 29
+    }
+    let n = k.regions * k.values
+    if k.base == 1 {
+        let x: u64 = 0
+        for i in 0..n { x |= r.v[i] << (i * k.bits) }
+        put(mut o, x, at, n * k.bits)
+    } else {
+        let B = k.bits
+        let mask = (1u64 << B) - 1
+        let group: u64 = if k.base == 3 { 5 } else { 3 }
+        for g in 0..(n + group - 1) / group {
+            let d: u64 = 0
+            let scale: u64 = 1
+            let e = [0u64; 5]
+            for j in 0..group { let i = g * group + j; if i < n { let v = r.v[i]; e[j] = v & mask; d += (v >> B) * scale }; scale *= k.base }
+            if k.base == 3 {
+                let T = TRITS[d].to_u64()
+                put(mut o, e[0] | ((T & 3) << B) | (e[1] << (B + 2)) | (((T >> 2) & 3) << (B * 2 + 2)) | (e[2] << (B * 2 + 4)) | (((T >> 4) & 1) << (B * 3 + 4)) | (e[3] << (B * 3 + 5)) | (((T >> 5) & 3) << (B * 4 + 5)) | (e[4] << (B * 4 + 7)) | ((T >> 7) << (B * 5 + 7)), at, 8 + B * 5)
+                at += 8 + B * 5
+            } else {
+                let Q = QUINTS[d].to_u64()
+                put(mut o, e[0] | ((Q & 7) << B) | (e[1] << (B + 3)) | (((Q >> 3) & 3) << (B * 2 + 3)) | (e[2] << (B * 2 + 5)) | ((Q >> 5) << (B * 3 + 5)), at, 7 + B * 3)
+                at += 7 + B * 3
+            }
+        }
+    }
+    // the weights come from the other end, each with its lowest bit on top
+    o.hi |= r.w.lo.reverse_bits()
+    if k.wide == 5 { o.lo |= r.w.hi.reverse_bits() }
+    if k.dual == 1 { put(mut o, r.plane, 126 - long, 2) }
+    o
+}
+
+/// What damaged blocks become: magenta
+priv const ERROR: u64 = 0xffff00ff
+
+@inline(always)
+@overflow(wrap)
+priv fn load_block(src: [u8], at: u64) -> Two { Two { lo: std.bytes.load_u64_le(src, at), hi: std.bytes.load_u64_le(src, at + 8) } }
+
+
+@inline(always)
+@overflow(wrap)
+priv fn store_block(b: Two, mut out: [u8], at: u64) { std.bytes.store_u64_le_slice(mut out, at, b.lo); std.bytes.store_u64_le_slice(mut out, at + 8, b.hi) }
+
+/// `n` blocks from byte `from` of `src` to byte `at` of `out`
+@overflow(wrap)
+pub fn uastc_to_astc(src: [u8], from: u64, n: u64, mut out: [u8], at: u64) {
+    for i in 0..n {
+        let b = load_block(src, from + i * 16)
+        let m = MODES[b.lo & 127].to_u64()
+        let o = if m == SOLID { plain_astc((b.lo >> 5) & 0xffffffff) } else if m == 19 { plain_astc(ERROR) } 
+            // the mode as a constant, so that each one has code of its own
+            else if m == 0 { astc_block(b, 0) } else if m == 6 { astc_block(b, 6) } else if m == 10 { astc_block(b, 10) } else if m == 11 { astc_block(b, 11) }
+            else if m == 4 { astc_block(b, 4) } else if m == 5 { astc_block(b, 5) } else if m == 2 { astc_block(b, 2) } else if m == 1 { astc_block(b, 1) }
+            else if m == 3 { astc_block(b, 3) } else if m == 7 { astc_block(b, 7) } else if m == 9 { astc_block(b, 9) } else if m == 12 { astc_block(b, 12) }
+            else if m == 13 { astc_block(b, 13) } else if m == 14 { astc_block(b, 14) } else if m == 15 { astc_block(b, 15) } else if m == 16 { astc_block(b, 16) }
+            else if m == 17 { astc_block(b, 17) } else { astc_block(b, 18) }
+        store_block(o, mut out, at + i * 16)
+    }
+}
+
+// ---- pixels, 25.7
+
+/// Table 222, 32 for each number of bits
+priv const WEIGHTS: [u8; 192] = weights()
+@overflow(wrap)
+priv fn weights() -> [u8; 192] {
+    let t = [0u8; 192]
+    for bits in 1..6u64 { for i in 0..1u64 << bits {
+        let w: u64 = if bits == 1 { i * 63 } else if bits == 2 { i * 21 } else if bits == 3 { i * 9 } else if bits == 4 { (i << 2) | (i >> 2) } else { (i << 1) | (i >> 4) }
+        t[bits * 32 + i] = (if w > 32 { w + 1 } else { w }).to_u8()
+    } }
+    t
+}
+
+/// A block as 16 RGBA pixels, `pitch` bytes from row to row. False if its pattern doesn't exist
+@inline(always)
+@overflow(wrap)
+priv fn rgba_block(b: Two, m: u64, srgb: bool, mut out: [u8], at: u64, pitch: u64) -> bool {
+    let k = KINDS[m]
+    let none = Two { lo: 0, hi: 0 }
+    let r = Block { v: [0; 18], u: [0; 18], w: none, pattern: 0, plane: 0 }
+    if !read_weights(b, k, mut r) { return false }
+    read_values(b, k, mut r)
+    let low = [std.simd.i32x4.splat(0); 3]
+    let step = [std.simd.i32x4.splat(0); 3]
+    for s in 0..k.regions {
+        let l = [255i32; 4]
+        let h = [255i32; 4]
+        for c in 0..4 {
+            let i = s * k.values + 2 * (if k.values == 4 { if c == 3 { 1u64 } else { 0u64 } } else { c })
+            if c < 3 || k.values != 6 { l[c] = r.u[i].to_i32(); h[c] = r.u[i + 1].to_i32() }
+        }
+        let a = std.simd.i32x4.from_array(l)
+        let e = std.simd.i32x4.from_array(h)
+        let c = (a << 8) | (if srgb { std.simd.i32x4.splat(128) } else { a })
+        let d = (e << 8) | (if srgb { std.simd.i32x4.splat(128) } else { e })
+        low[s] = (c << 6) + std.simd.i32x4.splat(32)
+        step[s] = d - c
+    }
+    let mask = (1u64 << k.wide) - 1
+    let one = PATTERNS[r.pattern].one
+    let two = PATTERNS[r.pattern].two
+    let other = [false; 4]
+    if k.dual == 1 { other[r.plane & 3] = true }
+    let second = std.simd.boolx4.from_array(other)
+    let order = std.simd.u8x16.from_array([0u8, 4u8, 8u8, 12u8, 0u8, 4u8, 8u8, 12u8, 0u8, 4u8, 8u8, 12u8, 0u8, 4u8, 8u8, 12u8])
+    for i in 0..16 {
+        let s = if k.regions == 1 { 0u64 } else { ((one >> i) & 1) | (((two >> i) & 1) << 1) }
+        let z = i * k.wide << k.dual
+        let x = if k.wide == 5 && z > 59 { (r.w.lo >> z) | (r.w.hi << (64 - z)) } else { r.w.lo >> z }
+        if k.wide == 5 && z >= 64 { x = r.w.hi >> (z - 64) }
+        let w = std.simd.i32x4.splat(WEIGHTS[k.wide * 32 + (x & mask)].to_i32())
+        if k.dual == 1 { w = std.simd.i32x4.select(second, std.simd.i32x4.splat(WEIGHTS[k.wide * 32 + ((x >> k.wide) & mask)].to_i32()), w) }
+        let c = (low[s] + step[s] * w) >> 14
+        std.bytes.store_u32_le_slice(mut out, at + (i >> 2) * pitch + (i & 3) * 4, std.simd.u32x4.lane(as_words4(std.simd.u8x16.swizzle(as_bytes4(c), order)), 0))
+    }
+    true
+}
+
+@inline(always)
+priv fn as_bytes4(v: simd<i32, 4>) -> simd<u8, 16> { let t = [0u8; 16]; std.simd.i32x4.store(v, mut t, 0); std.simd.u8x16.load(t, 0) }
+@inline(always)
+priv fn as_words4(v: simd<u8, 16>) -> simd<u32, 4> { let t = [0u8; 16]; std.simd.u8x16.store(v, mut t, 0); std.simd.u32x4.load(t, 0) }
+
+@inline(always)
+@overflow(wrap)
+priv fn plain_rgba(color: u64, mut out: [u8], at: u64, pitch: u64) {
+    let v = std.simd.u32x4.splat(color.to_u32())
+    for y in 0..4 { std.simd.u32x4.store(v, mut out, at + y * pitch) }
+}
+
+/// A picture of `across` x `down` blocks as RGBA pixels. srgb: rounds as the specification asks for in sRGB textures
+@overflow(wrap)
+pub fn uastc_to_rgba(src: [u8], from: u64, across: u64, down: u64, srgb: bool, mut out: [u8], at: u64) {
+    let pitch = across * 16
+    for y in 0..down { for x in 0..across {
+        let b = load_block(src, from + (y * across + x) * 16)
+        let q = at + y * pitch * 4 + x * 16
+        let m = MODES[b.lo & 127].to_u64()
+        if m == SOLID { plain_rgba((b.lo >> 5) & 0xffffffff, mut out, q, pitch) }
+        else {
+            let good = if m == 19 { false }
+                else if m == 0 { rgba_block(b, 0, srgb, mut out, q, pitch) } else if m == 6 { rgba_block(b, 6, srgb, mut out, q, pitch) } else if m == 10 { rgba_block(b, 10, srgb, mut out, q, pitch) } else if m == 11 { rgba_block(b, 11, srgb, mut out, q, pitch) }
+                else if m == 4 { rgba_block(b, 4, srgb, mut out, q, pitch) } else if m == 5 { rgba_block(b, 5, srgb, mut out, q, pitch) } else if m == 2 { rgba_block(b, 2, srgb, mut out, q, pitch) } else if m == 1 { rgba_block(b, 1, srgb, mut out, q, pitch) }
+                else if m == 3 { rgba_block(b, 3, srgb, mut out, q, pitch) } else if m == 7 { rgba_block(b, 7, srgb, mut out, q, pitch) } else if m == 9 { rgba_block(b, 9, srgb, mut out, q, pitch) } else if m == 12 { rgba_block(b, 12, srgb, mut out, q, pitch) }
+                else if m == 13 { rgba_block(b, 13, srgb, mut out, q, pitch) } else if m == 14 { rgba_block(b, 14, srgb, mut out, q, pitch) } else if m == 15 { rgba_block(b, 15, srgb, mut out, q, pitch) } else if m == 16 { rgba_block(b, 16, srgb, mut out, q, pitch) }
+                else if m == 17 { rgba_block(b, 17, srgb, mut out, q, pitch) } else { rgba_block(b, 18, srgb, mut out, q, pitch) }
+            if !good { plain_rgba(ERROR, mut out, q, pitch) }
+        }
+    } }
+}
+
+// ---- BC7, 25.8.2. The weights keep their place, only the two ends of a region have to be rounded to what BC7 can store. An end that is off by l and one that is
+// off by h move a pixel of weight w by (1-w)l + wh. With d for what BC7 gets wrong there anyway, the squares summed over the region are
+// Al² + 2Blh + Ch² + 2Dl + 2Eh, so the best way to round comes from a few sums over the weights
+
+@derive(Copy)
+priv struct Sums { abc: simd<f32, 4>, d: simd<f32, 4>, e: simd<f32, 4> }
+
+/// 12 numbers for a pixel: A B C -, then what makes D and E: a constant, times the low end, times the high end.
+/// By sRGB, by weights (1 to 5 bits, and 6 for 3 bits that become 4), by weight
+priv const PARTS: [[f32; 4]; 1344] = parts()
+@overflow(wrap)
+priv fn parts() -> [[f32; 4]; 1344] {
+    let t = [[0f32; 4]; 1344]
+    for srgb in 0..2u64 { for class in 1..7u64 {
+        let bits: u64 = if class == 6 { 3 } else { class }
+        for i in 0..1u64 << bits {
+            let w = WEIGHTS[bits * 32 + i].to_f32() / 64.0f32
+            let index: u64 = if class == 6 { i * 2 + i / 4 } else if class == 5 { FIVE_TO_FOUR[i].to_u64() } else { i }
+            let v: f32 = if class > 3 { FOUR[index].to_f32() / 64.0f32 } else { w }
+            // BC7 rounds to the nearest number. UASTC cuts off, after making 16 bits of 8: half a step less, and up to one more. In sRGB it rounds, too
+            let cut: f32 = if srgb == 0 && i > 0 && i + 1 < 1u64 << bits { 1.0f32 } else { 0.0f32 }
+            let k = ((srgb * 7 + class) * 32 + i) * 3
+            t[k][0] = (1.0f32 - v) * (1.0f32 - v)
+            t[k][1] = 2.0f32 * v * (1.0f32 - v)
+            t[k][2] = v * v
+            for side in 0..2u64 {
+                let share = 2.0f32 * (if side == 0 { 1.0f32 - v } else { v })
+                t[k + 1 + side][0] = share * cut * 0.5f32
+                t[k + 1 + side][1] = share * (w - v - cut * (1.0f32 - w) / 256.0f32)
+                t[k + 1 + side][2] = share * (v - w - cut * w / 256.0f32)
+            }
+        }
+    } }
+    t
+}
+priv const FOUR: [u8; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64]
+
+/// Over the pixels in `mask`. x: weights of `bits` bits
+@inline(always)
+@overflow(wrap)
+priv fn sums(x: Two, bits: u64, class: u64, srgb: bool, mask: u64) -> Sums {
+    let base = ((if srgb { 7u64 } else { 0u64 }) + class) * 32
+    let r = Sums { abc: std.simd.f32x4.splat(0.0f32), d: std.simd.f32x4.splat(0.0f32), e: std.simd.f32x4.splat(0.0f32) }
+    for i in 0..16 {
+        if mask == 0xffff || ((mask >> i) & 1) != 0 {
+            let z = i * bits
+            let w = if bits == 5 { if z >= 64 { x.hi >> (z - 64) } else if z > 59 { (x.lo >> z) | (x.hi << (64 - z)) } else { x.lo >> z } } else { x.lo >> z }
+            let k = (base + (w & ((1u64 << bits) - 1))) * 3
+            r.abc = r.abc + std.simd.f32x4.from_array(PARTS[k])
+            r.d = r.d + std.simd.f32x4.from_array(PARTS[k + 1])
+            r.e = r.e + std.simd.f32x4.from_array(PARTS[k + 2])
+        }
+    }
+    r
+}
+
+/// A number of `bits` bits as 0 to 255
+@inline(always)
+@overflow(wrap)
+priv fn wide_color(x: simd<i32, 4>, bits: u64) -> simd<i32, 4> { if bits == 8 { x } else if bits == 7 { (x << 1) | (x >> 6) } else if bits == 6 { (x << 2) | (x >> 4) } else { (x << 3) | (x >> 2) } }
+
+/// The nearest numbers below and above. p: 0 or 1 if the lowest bit has to be that, otherwise 2
+@inline(always)
+@overflow(wrap)
+priv fn near(v: simd<i32, 4>, bits: u64, p: u64, mut up: simd<i32, 4>) -> simd<i32, 4> {
+    let one = std.simd.i32x4.splat(1)
+    let x = if bits == 8 { v } else if bits == 7 { v >> 1 } else if bits == 6 { v >> 2 } else { v >> 3 }
+    if bits != 8 { x = std.simd.i32x4.select(wide_color(x, bits) > v, x - one, x) }
+    let end = (1i32 << bits.to_i32()) - 1
+    if p == 2 { up = std.simd.i32x4.min(x + one, std.simd.i32x4.splat(end)); return x }
+    let parity = std.simd.i32x4.splat(p.to_i32())
+    let y = x - ((x ^ parity) & one)
+    up = std.simd.i32x4.min(y + std.simd.i32x4.splat(2), std.simd.i32x4.splat(end - 1 + p.to_i32()))
+    std.simd.i32x4.max(y, parity)
+}
+
+/// For numbers of up to 22 bits. std.simd.i32x4.to_f32 ends the compiler for wasm here (Blood 0.0.19)
+@inline(always)
+@overflow(wrap)
+priv fn small_float(x: simd<i32, 4>) -> simd<f32, 4> {
+    let t = [0u8; 16]
+    std.simd.i32x4.store(x + std.simd.i32x4.splat(0x4b400000), mut t, 0)
+    std.simd.f32x4.load(t, 0) - std.simd.f32x4.splat(12582912.0f32)
+}
+
+@derive(Copy)
+priv struct Ends { l: simd<i32, 4>, h: simd<i32, 4>, cost: f32 }
+
+@inline(always)
+@overflow(wrap)
+priv fn rounded_as(l: simd<i32, 4>, h: simd<i32, 4>, bits: u64, p: u64, q: u64, s: Sums, used: simd<f32, 4>) -> Ends {
+    let l1 = l
+    let h1 = h
+    let l0 = near(l, bits, p, mut l1)
+    let h0 = near(h, bits, q, mut h1)
+    let a = std.simd.f32x4.splat(std.simd.f32x4.lane(s.abc, 0))
+    let b = std.simd.f32x4.splat(std.simd.f32x4.lane(s.abc, 1))
+    let c = std.simd.f32x4.splat(std.simd.f32x4.lane(s.abc, 2))
+    let lf = small_float(l)
+    let hf = small_float(h)
+    let varies = used * std.simd.f32x4.select(l == h, std.simd.f32x4.splat(0.0f32), std.simd.f32x4.splat(1.0f32))
+    let d = (std.simd.f32x4.splat(std.simd.f32x4.lane(s.d, 0)) + std.simd.f32x4.splat(std.simd.f32x4.lane(s.d, 1)) * lf + std.simd.f32x4.splat(std.simd.f32x4.lane(s.d, 2)) * hf) * varies
+    let e = (std.simd.f32x4.splat(std.simd.f32x4.lane(s.e, 0)) + std.simd.f32x4.splat(std.simd.f32x4.lane(s.e, 1)) * lf + std.simd.f32x4.splat(std.simd.f32x4.lane(s.e, 2)) * hf) * varies
+    let e0 = small_float(wide_color(l0, bits) - l)
+    let e1 = small_float(wide_color(l1, bits) - l)
+    let f0 = small_float(wide_color(h0, bits) - h)
+    let f1 = small_float(wide_color(h1, bits) - h)
+    let ae0 = (a * e0 + d) * e0
+    let ae1 = (a * e1 + d) * e1
+    let cf0 = (c * f0 + e) * f0
+    let cf1 = (c * f1 + e) * f1
+    let be0 = b * e0
+    let be1 = b * e1
+    let k = ae0 + cf0 + be0 * f0
+    let x = l0
+    let y = h0
+    let t = ae1 + cf0 + be1 * f0
+    let m = t < k
+    k = std.simd.f32x4.min(k, t)
+    x = std.simd.i32x4.select(m, l1, x)
+    t = ae0 + cf1 + be0 * f1
+    m = t < k
+    k = std.simd.f32x4.min(k, t)
+    x = std.simd.i32x4.select(m, l0, x)
+    y = std.simd.i32x4.select(m, h1, y)
+    t = ae1 + cf1 + be1 * f1
+    m = t < k
+    k = std.simd.f32x4.min(k, t) * used
+    x = std.simd.i32x4.select(m, l1, x)
+    y = std.simd.i32x4.select(m, h1, y)
+    Ends { l: x, h: y, cost: std.simd.f32x4.reduce_add(k) }
+}
+
+/// How the lowest bits of the two ends may be: 0: as they like, 1: both the same for all channels, 2: one for each end, 3: both 1
+@inline(always)
+@overflow(wrap)
+priv fn rounded(l: simd<i32, 4>, h: simd<i32, 4>, bits: u64, how: u64, s: Sums, used: simd<f32, 4>) -> Ends {
+    if how == 0 { return rounded_as(l, h, bits, 2, 2, s, used) }
+    if how == 3 { return rounded_as(l, h, bits, 1, 1, s, used) }
+    let r = rounded_as(l, h, bits, 0, 0, s, used)
+    let t = rounded_as(l, h, bits, 1, 1, s, used)
+    if t.cost < r.cost { r = t }
+    if how == 2 {
+        t = rounded_as(l, h, bits, 0, 1, s, used)
+        if t.cost < r.cost { r = t }
+        t = rounded_as(l, h, bits, 1, 0, s, used)
+        if t.cost < r.cost { r = t }
+    }
+    r
+}
+
+/// The 16 lowest groups of two bits, four bits apart, and the other way round
+@inline(always)
+@overflow(wrap)
+priv fn apart(v: u64) -> u64 {
+    let x = (v | (v << 16)) & 0x0000ffff0000ffff
+    x = (x | (x << 8)) & 0x00ff00ff00ff00ff
+    x = (x | (x << 4)) & 0x0f0f0f0f0f0f0f0f
+    (x | (x << 2)) & 0x3333333333333333
+}
+@inline(always)
+@overflow(wrap)
+priv fn together(v: u64) -> u64 {
+    let x = v & 0x3333333333333333
+    x = (x | (x >> 2)) & 0x0f0f0f0f0f0f0f0f
+    x = (x | (x >> 4)) & 0x00ff00ff00ff00ff
+    x = (x | (x >> 8)) & 0x0000ffff0000ffff
+    (x | (x >> 16)) & 0xffffffff
+}
+/// Indices of 3 bits as such of 4 bits, table 231: 0 2 4 6 9 11 13 15
+@inline(always)
+@overflow(wrap)
+priv fn three_to_four(v: u64) -> u64 {
+    let x = (v & 0xffffff) | ((v & 0xffffff000000) << 8)
+    x = (x & 0x00000fff00000fff) | ((x & 0x00fff00000fff000) << 4)
+    x = (x & 0x003f003f003f003f) | ((x & 0x0fc00fc00fc00fc0) << 2)
+    x = (x & 0x0707070707070707) | ((x & 0x3838383838383838) << 1)
+    (x << 1) | ((x >> 2) & 0x1111111111111111)
+}
+/// Of 5 bits, the nearest weight
+priv const FIVE_TO_FOUR: [u8; 32] = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 6, 7, 8, 9, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15]
+
+/// For a color of 8 bits the two ends of 7 bits which give it at index 1: low | high << 8
+priv const BETWEEN: [u16; 256] = between()
+@overflow(wrap)
+priv fn between() -> [u16; 256] {
+    let t = [0u16; 256]
+    // the nearest pair comes last
+    for d in 0..8u64 { for l in 0..128u64 {
+        let h = l + 7 - d
+        if h < 128 { t[(((l << 1) | (l >> 6)) * 43 + ((h << 1) | (h >> 6)) * 21 + 32) >> 6] = (l | (h << 8)).to_u16() }
+    } }
+    t
+}
+/// One color, exact, in mode 5
+@inline(always)
+@overflow(wrap)
+priv fn plain_bc7(rgba: u64) -> Two {
+    let r = BETWEEN[rgba & 255].to_u64()
+    let g = BETWEEN[(rgba >> 8) & 255].to_u64()
+    let b = BETWEEN[(rgba >> 16) & 255].to_u64()
+    let a = (rgba >> 24) & 255
+    let c = (r & 127) | ((r >> 8) << 7) | ((g & 127) << 14) | ((g >> 8) << 21) | ((b & 127) << 28) | ((b >> 8) << 35)
+    Two { lo: 32 | (c << 8) | (a << 50) | (a << 58), hi: (a >> 6) | (0x2aaaaaab << 2) }
+}
+
+@inline(always)
+priv fn channels(v: [i32; 4]) -> simd<i32, 4> { std.simd.i32x4.from_array(v) }
+
+/// Two planes of weights: mode 5
+@inline(always)
+@overflow(wrap)
+priv fn two_planes(k: Kind, r: Block, srgb: bool) -> Two {
+    let l = [255i32; 4]
+    let h = [255i32; 4]
+    for c in 0..4 {
+        let i = 2 * (if k.values == 4 { if c == 3 { 1u64 } else { 0u64 } } else { c })
+        if c < 3 || k.values != 6 { l[c] = r.u[i].to_i32(); h[c] = r.u[i + 1].to_i32() }
+    }
+    // the channel of the second plane changes places with alpha
+    let c = r.plane & 3
+    let low = l[c].to_u64()
+    let high = h[c].to_u64()
+    l[c] = l[3]
+    h[c] = h[3]
+    let x: u64 = 0
+    let y: u64 = 0
+    if k.wide == 2 { x = together(r.w.lo); y = together(r.w.lo >> 2) } else {
+        // one bit per weight, two for each pixel
+        x = (r.w.lo & 0x55555555) * 3
+        y = ((r.w.lo >> 1) & 0x55555555) * 3
+    }
+    let e = rounded(channels(l), channels(h), 7, 0, sums(Two { lo: x, hi: 0 }, 2, 2, srgb, 0xffff), std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, 0.0f32]))
+    let p = std.simd.i32x4.to_array(e.l)
+    let q = std.simd.i32x4.to_array(e.h)
+    // the first index has no upper bit
+    if (x & 2) != 0 { let t = p; p = q; q = t; x = x ^ 0xffffffff }
+    if (y & 2) != 0 { let t = low; low = high; high = t; y = y ^ 0xffffffff }
+    let color: u64 = 0
+    for i in 0..3 { color |= (p[i].to_u64() | (q[i].to_u64() << 7)) << (i * 14) }
+    Two { lo: 32 | (((c + 1) & 3) << 6) | (color << 8) | (low << 50) | (high << 58), hi: (high >> 6) | (close(x, 1) << 2) | (close(y, 1) << 33) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bc7_block(b: Two, m: u64, srgb: bool, opaque: bool) -> Two {
+    let k = KINDS[m]
+    let r = Block { v: [0; 18], u: [0; 18], w: Two { lo: 0, hi: 0 }, pattern: 0, plane: 0 }
+    if !read_weights(b, k, mut r) { return plain_bc7(ERROR) }
+    read_values(b, k, mut r)
+    if k.dual == 1 { return two_planes(k, r, srgb) }
+    // mode, regions, bits per value with the shared one, whose bit that is, bits per index
+    let to: u64 = if m == 1 || m == 4 { 3 } else if m == 2 { 1 } else if m == 3 || m == 7 { 2 } else if m == 9 || m == 16 { 7 } else { 6 }
+    let regions: u64 = if to == 6 { 1 } else if to == 2 { 3 } else { 2 }
+    let bits: u64 = if to == 6 || to == 3 { 8 } else if to == 1 { 7 } else if to == 7 { 6 } else { 5 }
+    let how: u64 = if to == 2 { 0 } else if to == 1 { 1 } else if to == 6 && k.values == 6 && opaque { 3 } else { 2 }
+    let long: u64 = if to == 6 { 4 } else if to == 1 { 3 } else { 2 }
+    let alpha = to == 6 || to == 7
+    let x = r.w.lo
+    if to == 6 {
+        if k.wide == 2 { x = apart(x) * 5 } else if k.wide == 3 { x = three_to_four(x) } else if k.wide == 5 {
+            x = 0
+            for i in 0..16 {
+                let z = i * 5
+                let w = if z >= 64 { r.w.hi >> (z - 64) } else if z > 59 { (r.w.lo >> z) | (r.w.hi << (64 - z)) } else { r.w.lo >> z }
+                x |= FIVE_TO_FOUR[w & 31].to_u64() << (i * 4)
+            }
+        }
+    }
+    let q = PATTERNS[if m == 1 { 60 } else { r.pattern }]
+    let used = std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, if alpha { 1.0f32 } else { 0.0f32 }])
+    let class: u64 = if to == 6 && k.wide == 3 { 6 } else { k.wide }
+    let ends = [[0i32; 4]; 6]
+    for s in 0..regions {
+        let from = if m == 1 || regions == 1 { 0u64 } else { ((q.order >> (s * 2)) & 3) * k.values }
+        let l = [255i32; 4]
+        let h = [255i32; 4]
+        for c in 0..4 {
+            let i = from + 2 * (if k.values == 4 { if c == 3 { 1u64 } else { 0u64 } } else { c })
+            if c < 3 || k.values != 6 { l[c] = r.u[i].to_i32(); h[c] = r.u[i + 1].to_i32() }
+        }
+        let pixels = if regions == 1 { 0xffffu64 } else if s == 1 { q.bc_one } else if s == 2 { q.bc_two } else { 0xffff ^ q.bc_one ^ q.bc_two }
+        let mask = if regions == 1 { 0xffffffffffffffff } else { repeated(pixels, long) }
+        let e = rounded(channels(l), channels(h), bits, how, sums(r.w, k.wide, class, srgb, pixels), used)
+        let anchor = if s == 0 { 0u64 } else if s == 1 { q.anchor1 } else { q.anchor2 }
+        // the index there has no upper bit
+        let turned = ((x >> (anchor * long + long - 1)) & 1) != 0
+        if turned { x = x ^ mask }
+        ends[s * 2] = std.simd.i32x4.to_array(if turned { e.h } else { e.l })
+        ends[s * 2 + 1] = std.simd.i32x4.to_array(if turned { e.l } else { e.h })
+    }
+    let o = Two { lo: 1u64 << to, hi: 0 }
+    let at = to + 1
+    if regions > 1 {
+        o.lo |= q.bc << at
+        at += 6
+    }
+    let shared: u64 = if to == 2 { 0 } else { 1 }
+    let n = bits - shared
+    for c in 0..(if alpha { 4u64 } else { 3u64 }) {
+        let v: u64 = 0
+        for i in 0..regions * 2 { v |= (ends[i][c].to_u64() >> shared) << (i * n) }
+        put(mut o, v, at, regions * 2 * n)
+        at += regions * 2 * n
+    }
+    if shared == 1 {
+        let v: u64 = 0
+        if to == 1 { v = (ends[0][0].to_u64() & 1) | ((ends[2][0].to_u64() & 1) << 1); put(mut o, v, at, 2); at += 2 } else {
+            for i in 0..regions * 2 { v |= (ends[i][0].to_u64() & 1) << i }
+            put(mut o, v, at, regions * 2)
+            at += regions * 2
+        }
+    }
+    // from the last to the first
+    if regions == 3 {
+        let a = if q.anchor1 > q.anchor2 { q.anchor1 } else { q.anchor2 }
+        x = close(x, a * long + long - 1)
+        x = close(x, (q.anchor1 + q.anchor2 - a) * long + long - 1)
+    } else if regions == 2 { x = close(x, q.anchor1 * long + long - 1) }
+    put(mut o, close(x, long - 1), at, 128 - at)
+    o
+}
+
+/// `n` blocks from byte `from` of `src` to byte `at` of `out`
+/// srgb: the specification rounds pixels of sRGB textures in another way. opaque: blocks without alpha get one of exactly 255. Otherwise, for files without
+/// alpha, it may be 254 where that is better for the color
+@overflow(wrap)
+pub fn uastc_to_bc7(src: [u8], from: u64, n: u64, srgb: bool, opaque: bool, mut out: [u8], at: u64) {
+    for i in 0..n {
+        let b = load_block(src, from + i * 16)
+        let m = MODES[b.lo & 127].to_u64()
+        let o = if m == SOLID { plain_bc7((b.lo >> 5) & 0xffffffff) } else if m == 19 { plain_bc7(ERROR) }
+            else if m == 0 { bc7_block(b, 0, srgb, opaque) } else if m == 6 { bc7_block(b, 6, srgb, opaque) } else if m == 10 { bc7_block(b, 10, srgb, opaque) } else if m == 11 { bc7_block(b, 11, srgb, opaque) }
+            else if m == 4 { bc7_block(b, 4, srgb, opaque) } else if m == 5 { bc7_block(b, 5, srgb, opaque) } else if m == 2 { bc7_block(b, 2, srgb, opaque) } else if m == 1 { bc7_block(b, 1, srgb, opaque) }
+            else if m == 3 { bc7_block(b, 3, srgb, opaque) } else if m == 7 { bc7_block(b, 7, srgb, opaque) } else if m == 9 { bc7_block(b, 9, srgb, opaque) } else if m == 12 { bc7_block(b, 12, srgb, opaque) }
+            else if m == 13 { bc7_block(b, 13, srgb, opaque) } else if m == 14 { bc7_block(b, 14, srgb, opaque) } else if m == 15 { bc7_block(b, 15, srgb, opaque) } else if m == 16 { bc7_block(b, 16, srgb, opaque) }
+            else if m == 17 { bc7_block(b, 17, srgb, opaque) } else { bc7_block(b, 18, srgb, opaque) }
+        store_block(o, mut out, at + i * 16)
+    }
+}

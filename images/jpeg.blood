@@ -1,0 +1,1083 @@
+namespace blood_images
+
+/// JPEG entropy decoding on the CPU: progressive, and any baseline layout the GPU decoder does not take.
+/// Written from ITU T.81. Output is what the GPU stages read: a list of nonzero coefficients per block.
+priv const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+/// Words per Huffman table: 1024 for codes up to 10 bits (length << 8 | symbol), then per length the first
+/// left-aligned code beyond it (1024 + l) and symbol index minus first code (1042 + l), then the symbols (1060). From 1344 on, per
+/// `QUICK` bits of input what a whole AC symbol does if code and value fit in them: bits to skip | positions to advance << 6 |
+/// one if it is a coefficient << 14 | its value << 16. The end of a block advances by 128. 0: look at the first part.
+priv const QUICK: u64 = 11
+priv const TAB: u64 = 3392
+
+/// Bit reader: the top `have` bits of `acc` are valid. Stops at markers and then supplies zeros, `pad` of them so far.
+@derive(Copy)
+priv struct Bits { ip: u64, acc: u64, have: u64, pad: u64 }
+
+@inline(always)
+@overflow(wrap)
+priv fn fill(src: [u8], n: u64, mut b: Bits) {
+    if b.ip + 8 <= n {
+        let w = std.bytes.load_u64_be(src, b.ip)
+        let x = w ^ 0xffffffffffffffff
+        if ((x - 0x0101010101010101) & w & 0x8080808080808080) == 0 {
+            b.acc |= w >> b.have
+            b.ip += (63 - b.have) >> 3
+            b.have |= 56
+            return
+        }
+    }
+    while b.have <= 56 {
+        let v: u64 = 0
+        if b.ip < n {
+            v = src[b.ip].to_u64()
+            if v == 255 {
+                if b.ip + 1 < n && src[b.ip + 1] == 0u8 { b.ip += 2 } else { v = 0; b.pad += 8 }
+            } else { b.ip += 1 }
+        } else { b.pad += 8 }
+        b.acc |= v << (56 - b.have)
+        b.have += 8
+    }
+}
+
+/// Refill for a scan that `prepare` has been through: `ip` counts words. At least 33 bits are valid afterwards.
+@inline(always)
+@overflow(wrap)
+priv fn next(src: [u8], n: u64, mut b: Bits) {
+    if b.have <= 32 {
+        if b.ip + 4 <= n { b.acc |= std.bytes.load_u32_le(src, b.ip).to_u64() << (32 - b.have) }
+        b.ip += 4
+        b.have += 32
+    }
+}
+
+/// Makes a scan from `at` up to the marker at `end` ready for `next`: takes out the stuffing and turns the bytes of every word
+/// around, in place. Returns where it starts now. Up to 7 bytes behind `end` are lost, so all headers have to be read before.
+@overflow(wrap)
+priv fn prepare(mut src: [u8], at: u64, end: u64) -> u64 {
+    let start = at & 0xfffffffffffffffc
+    let i = at
+    let o = start
+    let ones = std.simd.u8x16.splat(255u8)
+    while i < end {
+        let stop = end
+        if i + 16 <= end {
+            let v = std.simd.u8x16.load(src, i)
+            let m = std.simd.boolx16.bitmask(v == ones)
+            if m == 0 {
+                std.simd.u8x16.store(v, mut src, o)
+                i += 16
+                o += 16
+                continue
+            }
+            stop = i + m.trailing_zeros().to_u64()
+        }
+        while i < stop && src[i] != 255u8 { src[o] = src[i]; i += 1; o += 1 }
+        if i < end && src[i] == 255u8 {
+            src[o] = 255u8
+            i += 1
+            o += 1
+            if i < end && src[i] == 0u8 { i += 1 }
+        }
+    }
+    let stop = (o + 7) & 0xfffffffffffffffc
+    while o < stop { src[o] = 0u8; o += 1 }
+    let turn = std.simd.u8x16.from_array([3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12])
+    let i = start
+    while i + 16 <= stop { std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(src, i), turn), mut src, i); i += 16 }
+    while i < stop {
+        let w = std.bytes.load_u32_le(src, i)
+        for k in 0..4u64 { src[i + k] = ((w >> (24 - k.to_u32() * 8)) & 255).to_u8() }
+        i += 4
+    }
+    start
+}
+
+/// At least 32 valid bits, from either kind of scan.
+@inline(always)
+@overflow(wrap)
+priv fn need(src: [u8], n: u64, mut b: Bits, clean: bool) {
+    if clean { next(src, src.len(), mut b) } else if b.have < 32 { fill(src, n, mut b) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bits(mut b: Bits, k: u64) -> u64 {
+    if k == 0 { return 0 }
+    let v = b.acc >> (64 - k)
+    b.acc = b.acc << k
+    b.have -= k
+    v
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bit(src: [u8], n: u64, mut b: Bits, clean: bool) -> bool {
+    if b.have == 0 { if clean { next(src, src.len(), mut b) } else { fill(src, n, mut b) } }
+    let v = b.acc >> 63
+    b.acc = b.acc << 1
+    b.have -= 1
+    v == 1
+}
+
+/// Next symbol. Needs 16 valid bits. 256 for an invalid code.
+@inline(always)
+@overflow(wrap)
+priv fn symbol(tab: [u32], t: u64, mut b: Bits) -> u64 {
+    let e = tab[t + (b.acc >> 54)].to_u64()
+    if e != 0 {
+        let l = e >> 8
+        b.acc = b.acc << l
+        b.have -= l
+        return e & 255
+    }
+    let c = (b.acc >> 48).to_u32()
+    for l in 11..17u64 {
+        if c < tab[t + 1024 + l] {
+            let i = (c >> (16 - l.to_u32())) + tab[t + 1042 + l]
+            b.acc = b.acc << l
+            b.have -= l
+            return tab[t + 1060 + (i & 255).to_u64()].to_u64()
+        }
+    }
+    256
+}
+
+/// The value of `s` magnitude bits as 32-bit two's complement.
+@inline(always)
+@overflow(wrap)
+priv fn extended(mut b: Bits, s: u64) -> u32 {
+    if s == 0 { return 0 }
+    let v = bits(mut b, s).to_u32()
+    let k = s.to_u32()
+    if v < (1u32 << (k - 1)) { v + 1 - (1u32 << k) } else { v }
+}
+
+@overflow(wrap)
+priv fn huffman(src: [u8], at: u64, mut tab: [u32], t: u64) -> u64 {
+    for i in 0..1060u64 { tab[t + i] = 0 }
+    let code: u32 = 0
+    let k: u64 = 0
+    for l in 1..17u64 {
+        let c = src[at + l - 1].to_u64()
+        let shift = 16 - l.to_u32()
+        tab[t + 1042 + l] = k.to_u32() - code
+        for _ in 0..c {
+            if k > 255 || code >= (1u32 << l.to_u32()) { return 0 }
+            let s = src[at + 16 + k].to_u32()
+            tab[t + 1060 + k] = s
+            if l <= 10 {
+                let first = (code << (10 - l.to_u32())).to_u64()
+                for j in 0..(1u64 << (10 - l)) { tab[t + first + j] = (l.to_u32() << 8) | s }
+            }
+            code += 1
+            k += 1
+        }
+        tab[t + 1024 + l] = code << shift
+        code = code << 1
+    }
+    k
+}
+
+/// The part of an AC table from 1344 on.
+@overflow(wrap)
+priv fn quick(mut tab: [u32], t: u64) {
+    for i in 0..1u64 << QUICK {
+        let e = tab[t + (i >> (QUICK - 10))].to_u64()
+        let l = e >> 8
+        let q = e & 15
+        let r = (e >> 4) & 15
+        let v: u32 = 0
+        if e != 0 && l + q <= QUICK {
+            if q > 0 {
+                let x = ((i >> (QUICK - l - q)) & ((1u64 << q) - 1)).to_u32()
+                let k = q.to_u32()
+                if x < (1u32 << (k - 1)) { x += 1 - (1u32 << k) }
+                v = (l + q).to_u32() | ((r + 1).to_u32() << 6) | (1u32 << 14) | (x << 16)
+            } else if r == 0 { v = l.to_u32() | (128u32 << 6) } else if r == 15 { v = l.to_u32() | (16u32 << 6) }
+        }
+        tab[t + 1344 + i] = v
+    }
+}
+
+/// Takes `more` correction bits and adds them to the `count` that `kept` holds so far.
+@inline(always)
+@overflow(wrap)
+priv fn collect(src: [u8], n: u64, mut b: Bits, clean: bool, more: u64, mut kept: u64, mut count: u64) {
+    let k = more
+    if k > 32 {
+        need(src, n, mut b, clean)
+        kept = (kept << 31) | (b.acc >> 33)
+        b.acc = b.acc << 31
+        b.have -= 31
+        count += 31
+        k -= 31
+    }
+    need(src, n, mut b, clean)
+    // two shifts, because k can be 0
+    kept = (kept << k) | (b.acc >> 1 >> (63 - k))
+    b.acc = b.acc << k
+    b.have -= k
+    count += k
+}
+
+/// The scan's parameters. `mode`: 0 baseline, 1 DC first, 2 DC refine, 3 AC first, 4 AC refine.
+@derive(Copy)
+priv struct Scan { mode: u64, from: u64, to: u64, low: u32 }
+
+@inline(always)
+@overflow(wrap)
+priv fn block(src: [u8], n: u64, mut b: Bits, clean: bool, s: Scan, tab: [u32], dc: u64, ac: u64, mut coef: [u16], mut mask: [u64], at: u64, mut pred: u32, mut eob: u64) -> bool {
+    let c = at * 64
+    let m = mask[at]
+    if s.mode == 2 {
+        if bit(src, n, mut b, clean) { coef[c] = coef[c] | (1u32 << s.low).to_u16() }
+        return true
+    }
+    if s.mode <= 1 {
+        need(src, n, mut b, clean)
+        let k = symbol(tab, dc, mut b)
+        if k > 15 { return false }
+        pred += extended(mut b, k)
+        coef[c] = ((pred << s.low) & 65535).to_u16()
+        m |= 1
+    }
+    if s.mode == 0 || s.mode == 3 {
+        if eob > 0 { eob -= 1; return true }
+        let z = if s.mode == 0 { 1u64 } else { s.from }
+        let to = if s.mode == 0 { 63u64 } else { s.to }
+        while z <= to {
+            need(src, n, mut b, clean)
+            let e = tab[ac + 1344 + (b.acc >> (64 - QUICK))]
+            if e != 0 {
+                let l = (e & 63).to_u64()
+                b.acc = b.acc << l
+                b.have -= l
+                z += ((e >> 6) & 255).to_u64()
+                if (e & 16384) != 0 {
+                    if z > 64 { return false }
+                    coef[c + z - 1] = ((e >> 16) << s.low & 65535).to_u16()
+                    m |= 1u64 << (z - 1)
+                }
+                continue
+            }
+            let rs = symbol(tab, ac, mut b)
+            let q = rs & 15
+            let r = rs >> 4
+            if q == 0 {
+                if r == 15 { z += 16; continue }
+                if r > 15 || s.mode == 0 && r > 0 { return false }
+                eob = (1u64 << r) + bits(mut b, r) - 1
+                break
+            }
+            z += r
+            if z > 63 { return false }
+            coef[c + z] = ((extended(mut b, q) << s.low) & 65535).to_u16()
+            m |= 1u64 << z
+            z += 1
+        }
+    } else if s.mode == 4 {
+        // Every bit here is hard to predict, so there are as few branches as possible: the corrections are collected first and added at the end
+        let plus = 1u32 << s.low
+        let old = (m >> s.from) << s.from & (0xffffffffffffffff >> (63 - s.to))
+        let z = s.from
+        let kept: u64 = 0
+        let count: u64 = 0
+        if eob == 0 {
+            while z <= s.to {
+                need(src, n, mut b, clean)
+                let rs = symbol(tab, ac, mut b)
+                let q = rs & 15
+                let r = rs >> 4
+                let fresh = plus
+                if q == 0 {
+                    if r > 15 { return false }
+                    if r < 15 { eob = (1u64 << r) + bits(mut b, r); break }
+                } else {
+                    fresh = (plus ^ (0u32 - (1 - (b.acc >> 63).to_u32()))) + (1 - (b.acc >> 63).to_u32())
+                    b.acc = b.acc << 1
+                    b.have -= 1
+                }
+                // the r-th empty place from here on, not counting the first
+                let free = (m ^ 0xffffffffffffffff) >> z
+                let empty = r
+                while r > 3 { free &= free - 1; r -= 1 }
+                let f1 = free & (free - 1)
+                if (r & 1) != 0 { free = f1 }
+                let f2 = free & (free - 1)
+                f2 &= f2 - 1
+                if (r & 2) != 0 { free = f2 }
+                let t = z + free.trailing_zeros()
+                if free == 0 || t > s.to {
+                    collect(src, n, mut b, clean, ((old >> z) << z).popcount(), mut kept, mut count)
+                    z = 64
+                    break
+                }
+                // all places passed that weren't empty; counting them this way is faster than with popcount
+                collect(src, n, mut b, clean, t - z - empty, mut kept, mut count)
+                if q != 0 { coef[c + t] = (fresh & 65535).to_u16(); m |= 1u64 << t }
+                z = t + 1
+            }
+        }
+        if eob > 0 {
+            if z <= s.to { collect(src, n, mut b, clean, ((old >> z) << z).popcount(), mut kept, mut count) }
+            eob -= 1
+        }
+        if kept != 0 {
+            kept = kept << (64 - count)
+            let w = old
+            while kept != 0 {
+                let i = c + w.trailing_zeros()
+                w &= w - 1
+                let on = 0u32 - (kept >> 63).to_u32()
+                kept = kept << 1
+                let v = coef[i].to_u32()
+                let sign = 0u32 - (v >> 15)
+                coef[i] = ((v + (((plus ^ sign) - sign) & on)) & 65535).to_u16()
+            }
+        }
+    }
+    mask[at] = m
+    true
+}
+
+/// Compact form of the coefficients, about a byte each, expanded again by a shader (`EXPAND` in src/jpeg.js of texopt). A block is its DC value in two
+/// bytes, then for every other coefficient zeros before it << 4 | value + 8. Beyond -7..7 the low half is 0 and the value follows: one
+/// byte, or -128 and two bytes. 0xf8 skips 16 zeros. A block takes at most 255 bytes. Returns the new end.
+@inline(always)
+@overflow(wrap)
+priv fn token(mut out: [u8], at: u64, run: u32, value: u32) -> u64 {
+    let v = value + 8 & 65535
+    // in this order it is a little faster
+    if v - 1 >= 15 {
+        out[at] = (run << 4 & 255).to_u8()
+        if (value + 127 & 65535) >= 255 {
+            out[at + 1] = 128u8
+            out[at + 2] = (value & 255).to_u8()
+            out[at + 3] = (value >> 8 & 255).to_u8()
+            return at + 4
+        }
+        out[at + 1] = (value & 255).to_u8()
+        return at + 2
+    }
+    out[at] = ((run << 4 | v) & 255).to_u8()
+    at + 1
+}
+
+/// A baseline file with one interleaved scan, straight to the output. False for bad data. `tokens`: the compact form in `out`, with the
+/// size of every block in `counts` and the start of every 64th in `bs`.
+@inline(always)
+@overflow(wrap)
+priv fn baseline(tokens: bool, src: [u8], f: Frame, r: Run, tab: [u32], mut en: [u32], mut bs: [u32], mut stream: [u8], mut counts: [u8], mut used: u64) -> bool {
+    let b = r.b
+    let n = src.len()
+    let op: u64 = 0
+    let nb = f.nb
+    let comp = [0u64; 8]
+    for i in 0..nb { comp[i] = if f.nc == 1 || i < f.ch[0] * f.cv[0] { 0u64 } else { i - f.ch[0] * f.cv[0] + 1 } }
+    let pred = r.pred
+    let out: u64 = 0
+    for _ in 0..f.mw * f.mh {
+        for i in 0..nb {
+            let c = comp[i]
+            let slot = i.to_u32() << 6
+            let start = op
+            if tokens {
+                if op + 256 > stream.len() { return false }
+                if (out & 63) == 0 { bs[out >> 6] = op.to_u32() }
+            } else {
+                if op + 80 > en.len() { return false }
+                bs[out] = op.to_u32()
+            }
+            next(src, n, mut b)
+            let k = symbol(tab, r.dc[c], mut b)
+            if k > 15 { return false }
+            pred[c] += extended(mut b, k)
+            if tokens {
+                stream[op] = (pred[c] & 255).to_u8()
+                stream[op + 1] = (pred[c] >> 8 & 255).to_u8()
+                op += 2
+            } else {
+                en[op] = slot | (pred[c] << 16)
+                op += 1
+            }
+            let ac = r.ac[c]
+            let z: u64 = 1
+            while z < 64 {
+                next(src, n, mut b)
+                let e = tab[ac + 1344 + (b.acc >> (64 - QUICK))]
+                if e != 0 {
+                    let l = (e & 63).to_u64()
+                    b.acc = b.acc << l
+                    b.have -= l
+                    z += ((e >> 6) & 255).to_u64()
+                    if (e & 16384) != 0 {
+                        if z > 64 { return false }
+                        if tokens { op = token(mut stream, op, (e >> 6 & 255) - 1, e >> 16) } else {
+                            en[op] = ZIGZAG[z - 1].to_u32() | slot | (e & 0xffff0000)
+                            op += 1
+                        }
+                    } else if tokens && z < 64 {
+                        stream[op] = 248u8
+                        op += 1
+                    }
+                    continue
+                }
+                let rs = symbol(tab, ac, mut b)
+                let q = rs & 15
+                if q == 0 {
+                    if rs == 0xf0 { z += 16; if tokens && z < 64 { stream[op] = 248u8; op += 1 }; continue }
+                    if rs != 0 { return false }
+                    break
+                }
+                z += rs >> 4
+                if z > 63 { return false }
+                let v = extended(mut b, q)
+                if tokens { op = token(mut stream, op, (rs >> 4).to_u32(), v) } else {
+                    en[op] = ZIGZAG[z].to_u32() | slot | (v << 16)
+                    op += 1
+                }
+                z += 1
+            }
+            if tokens { counts[out] = (op - start & 255).to_u8() }
+            out += 1
+        }
+    }
+    if !tokens { bs[out] = op.to_u32() }
+    used = op
+    true
+}
+
+@inline(never)
+priv fn baseline_tokens(src: [u8], f: Frame, r: Run, tab: [u32], mut en: [u32], mut bs: [u32], mut stream: [u8], mut counts: [u8], mut used: u64) -> bool { baseline(true, src, f, r, tab, mut en, mut bs, mut stream, mut counts, mut used) }
+
+@inline(never)
+priv fn baseline_entries(src: [u8], f: Frame, r: Run, tab: [u32], mut en: [u32], mut bs: [u32], mut stream: [u8], mut counts: [u8], mut used: u64) -> bool { baseline(false, src, f, r, tab, mut en, mut bs, mut stream, mut counts, mut used) }
+
+/// Where one scan stands, so that all scans of a file can advance together.
+@derive(Copy)
+priv struct Run { b: Bits, s: Scan, eob: u64, left: u64, restart: u64, end: u64, ns: u64, which: [u64; 3], dc: [u64; 3], ac: [u64; 3], pred: [u32; 3] }
+
+/// The next marker at or after `at` that is not a restart marker or stuffing; `n` if there is none.
+@overflow(wrap)
+priv fn marker(src: [u8], n: u64, at: u64) -> u64 {
+    let ip = at
+    while ip + 1 < n {
+        if ip + 8 <= n {
+            let w = std.bytes.load_u64_be(src, ip)
+            let x = w ^ 0xffffffffffffffff
+            if ((x - 0x0101010101010101) & w & 0x8080808080808080) == 0 { ip += 8; continue }
+        }
+        if src[ip] == 0xffu8 && src[ip + 1] != 0u8 && src[ip + 1] != 0xffu8 && (src[ip + 1] & 0xf8u8) != 0xd0u8 { return ip }
+        ip += 1
+    }
+    n
+}
+
+priv const MAX_SCANS: u64 = 64
+priv const MAX_TABLES: u64 = 64
+
+/// Layout of the image. `q`: per component the quantisers of zigzag positions 0, 1, 2 and 4.
+@derive(Copy)
+priv struct Frame { nc: u64, nb: u64, mw: u64, mh: u64, ch: [u64; 3], cv: [u64; 3], first: [u64; 3], bw: [u64; 3], bh: [u64; 3], q: [u32; 12] }
+
+@overflow(wrap)
+priv fn frame() -> Frame {
+    Frame { nc: 0, nb: 0, mw: 0, mh: 0, ch: [1u64; 3], cv: [1u64; 3], first: [0u64; 3], bw: [0u64; 3], bh: [0u64; 3], q: [0u32; 12] }
+}
+
+/// Reads all headers. Returns the number of scans, 0 if the file is not usable.
+@overflow(wrap)
+priv fn headers(src: [u8], n: u64, mut tab: [u32], mut runs: [Run], mut f: Frame) -> u64 {
+    if n < 4 || src.len() < n + 16 || src[0] != 0xffu8 || src[1] != 0xd8u8 || tab.len() < MAX_TABLES * TAB { return 0 }
+    // which table each of the 8 ids means at this point of the file
+    let current = [MAX_TABLES; 8]
+    let tables: u64 = 0
+    let id = [0u64; 3]
+    let qid = [0u64; 3]
+    let quant = [0u32; 16]
+    let progressive = false
+    let restart: u64 = 0
+    let scans: u64 = 0
+    let ip: u64 = 2
+    loop {
+        ip = marker(src, n, ip)
+        if scans > 0 && runs[scans - 1].end == 0 { runs[scans - 1].end = ip }
+        if ip + 4 > n { break }
+        let kind = src[ip + 1].to_u64()
+        if kind == 0xd9 { break }
+        let len = (src[ip + 2].to_u64() << 8) | src[ip + 3].to_u64()
+        let p = ip + 4
+        let end = ip + 2 + len
+        if len < 2 || end > n { return 0 }
+        ip = end
+        if kind == 0xc0 || kind == 0xc1 || kind == 0xc2 {
+            if f.nc != 0 || len < 11 || src[p] != 8u8 { return 0 }
+            progressive = kind == 0xc2
+            let h = (src[p + 1].to_u64() << 8) | src[p + 2].to_u64()
+            let w = (src[p + 3].to_u64() << 8) | src[p + 4].to_u64()
+            f.nc = src[p + 5].to_u64()
+            if w == 0 || h == 0 || (f.nc != 1 && f.nc != 3) || len != 8 + f.nc * 3 { return 0 }
+            for c in 0..f.nc {
+                id[c] = src[p + 6 + c * 3].to_u64()
+                qid[c] = (src[p + 8 + c * 3] & 3u8).to_u64()
+                if f.nc == 3 { f.ch[c] = (src[p + 7 + c * 3] >> 4).to_u64(); f.cv[c] = (src[p + 7 + c * 3] & 15u8).to_u64() }
+                f.first[c] = f.nb
+                f.nb += f.ch[c] * f.cv[c]
+            }
+            // chroma must be one block per MCU, luma at most 2x2
+            if f.ch[0] < 1 || f.ch[0] > 2 || f.cv[0] < 1 || f.cv[0] > 2 || f.ch[1] != 1 || f.cv[1] != 1 || f.ch[2] != 1 || f.cv[2] != 1 { return 0 }
+            f.mw = (w + 8 * f.ch[0] - 1) / (8 * f.ch[0])
+            f.mh = (h + 8 * f.cv[0] - 1) / (8 * f.cv[0])
+            for c in 0..f.nc {
+                f.bw[c] = ((w * f.ch[c] + f.ch[0] - 1) / f.ch[0] + 7) / 8
+                f.bh[c] = ((h * f.cv[c] + f.cv[0] - 1) / f.cv[0] + 7) / 8
+            }
+        } else if kind == 0xdb {
+            // only what the quarter-size image needs: zigzag positions 0, 1, 2 and 4
+            while p + 65 <= end {
+                let wide = (src[p] >> 4) != 0u8
+                let t = (src[p] & 3u8).to_u64()
+                if wide && p + 129 > end { return 0 }
+                for i in 0..4u64 {
+                    let z = if i == 3 { 4u64 } else { i }
+                    quant[t * 4 + i] = if wide { (src[p + 1 + z * 2].to_u32() << 8) | src[p + 2 + z * 2].to_u32() } else { src[p + 1 + z].to_u32() }
+                }
+                p += if wide { 129u64 } else { 65u64 }
+            }
+        } else if kind == 0xc4 {
+            while p + 17 <= end {
+                let h = src[p].to_u64()
+                if (h & 15) > 3 || h > 31 || tables == MAX_TABLES { return 0 }
+                let total: u64 = 0
+                for i in 0..16u64 { total += src[p + 1 + i].to_u64() }
+                if total > 256 || p + 17 + total > end { return 0 }
+                if huffman(src, p + 1, mut tab, tables * TAB) != total { return 0 }
+                if h > 15 { quick(mut tab, tables * TAB) }
+                current[(h >> 4) * 4 + (h & 15)] = tables
+                tables += 1
+                p += 17 + total
+            }
+        } else if kind == 0xdd {
+            if len < 4 { return 0 }
+            restart = (src[p].to_u64() << 8) | src[p + 1].to_u64()
+        } else if kind == 0xda {
+            if f.nc == 0 || scans == MAX_SCANS { return 0 }
+            let ns = src[p].to_u64()
+            if ns < 1 || ns > f.nc || len != 6 + ns * 2 { return 0 }
+            let r = runs[scans]
+            let from = src[p + 1 + ns * 2].to_u64()
+            let to = src[p + 2 + ns * 2].to_u64()
+            let approx = src[p + 3 + ns * 2].to_u64()
+            r.s = Scan { mode: 0, from, to, low: 0 }
+            if progressive {
+                if from > to || to > 63 || (from == 0 && to != 0) || (from > 0 && ns != 1) || (approx & 15) > 13 { return 0 }
+                r.s.low = (approx & 15).to_u32()
+                r.s.mode = (if from == 0 { 1u64 } else { 3u64 }) + (if (approx >> 4) != 0 { 1u64 } else { 0u64 })
+            }
+            for i in 0..ns {
+                let c: u64 = 0
+                while c < f.nc && id[c] != src[p + 1 + i * 2].to_u64() { c += 1 }
+                if c == f.nc { return 0 }
+                r.which[i] = c
+                let t = src[p + 2 + i * 2].to_u64()
+                let d = current[(t >> 4) & 3]
+                let a = current[4 + (t & 3)]
+                if (r.s.mode <= 1 && d == MAX_TABLES) || ((r.s.mode == 0 || r.s.mode >= 3) && a == MAX_TABLES) { return 0 }
+                r.dc[i] = (d & 63) * TAB
+                r.ac[i] = (a & 63) * TAB
+            }
+            r.b.ip = ip
+            r.end = 0
+            r.ns = ns
+            r.restart = restart
+            r.left = restart
+            runs[scans] = r
+            scans += 1
+        }
+    }
+    for c in 0..f.nc { for i in 0..4u64 { f.q[c * 4 + i] = quant[qid[c] * 4 + i] } }
+    scans
+}
+
+/// Decode the JPEG in the first `used_bytes` of `src` (16 more must be there; the scans are changed in place). A progressive file spreads every block over
+/// many scans. They are not decoded one after the other: each has its own reader, and all of them advance one row of MCUs at a
+/// time, so only that row is held in memory. `coef` (64 values per block) and `mask` (one word) hold one row of MCUs and may be
+/// dirty; `tab` holds 64 Huffman tables of 3392 words. Blocks are in MCU order, as in an interleaved baseline scan.
+/// `en`: coefficient position | block in MCU << 6 | value << 16. `bs`: where each block starts in `en`, plus the end.
+/// Returns the number of entries, or 0xffffffff.
+pub fn jpeg(mut src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], mut tab: [u32], mut en: [u32], mut bs: [u32]) -> u32 {
+    let a = [0u8; 1]
+    let b = [0u8; 1]
+    whole(mut src, used_bytes, mut coef, mut mask, mut tab, mut en, mut bs, mut a, mut b)
+}
+
+/// The same with the output in the compact form, see `token`. `starts`: the first byte of every 64th block, `counts`: bytes of each block. Returns the bytes in `out`.
+pub fn jpeg_tokens(mut src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], mut tab: [u32], mut starts: [u32], mut counts: [u8], mut out: [u8]) -> u32 {
+    let a = [0u32; 1]
+    whole(mut src, used_bytes, mut coef, mut mask, mut tab, mut a, mut starts, mut out, mut counts)
+}
+
+/// Tokens go to `stream`, if that has room for a block, else entries to `en`.
+@inline(never)
+@overflow(wrap)
+priv fn whole(mut src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], mut tab: [u32], mut en: [u32], mut bs: [u32], mut stream: [u8], mut counts: [u8]) -> u32 {
+    let n = used_bytes.to_u64()
+    let tokens = stream.len() > 255
+    let none = [0u64; 3]
+    let runs = [Run { b: Bits { ip: 0, acc: 0, have: 0, pad: 0 }, s: Scan { mode: 0, from: 0, to: 0, low: 0 }, eob: 0, left: 0, restart: 0, end: 0, ns: 0, which: none, dc: none, ac: none, pred: [0u32; 3] }; 64]
+    let f = frame()
+    let scans = headers(src, n, mut tab, mut runs, mut f)
+    if scans == 0 { return FAILED }
+    let nb = f.nb
+    let mw = f.mw
+    let mh = f.mh
+    let ch = f.ch
+    let cv = f.cv
+    let first = f.first
+    let bw = f.bw
+    let bh = f.bh
+    if mask.len() < mw * nb || coef.len() < mw * nb * 64 || bs.len() < (if tokens { mw * mh * nb + 63 >> 6 } else { mw * mh * nb + 1 }) || tokens && counts.len() < mw * mh * nb { return FAILED }
+    for k in 0..scans {
+        // order in the file, so what is lost behind a scan is never the start of another one
+        if runs[k].restart == 0 { runs[k].b.ip = prepare(mut src, runs[k].b.ip, runs[k].end) }
+    }
+    let r = runs[0]
+    let order = r.ns == f.nc
+    for k in 0..scans { if runs[k].ns > 1 { for i in 0..runs[k].ns { if runs[k].which[i] != i { order = false } } } }
+    if scans == 1 && r.s.mode == 0 && r.restart == 0 && order {
+        let used: u64 = 0
+        let ok = if tokens { baseline_tokens(src, f, r, tab, mut en, mut bs, mut stream, mut counts, mut used) } else { baseline_entries(src, f, r, tab, mut en, mut bs, mut stream, mut counts, mut used) }
+        return if ok { used.to_u32() } else { FAILED }
+    }
+    let op: u64 = 0
+    let out: u64 = 0
+    for my in 0..mh {
+        for i in 0..mw * nb { mask[i] = 0 }
+        for k in 0..scans {
+            let r = runs[k]
+            let single = r.ns == 1
+            let c0 = r.which[0]
+            // sampling factors are 1 or 2: shifts, because a division per block and scan is slow
+            let sx = ch[c0] - 1
+            let sy = cv[c0] - 1
+            let across = if single { bw[c0] } else { mw }
+            if (r.s.mode == 1 || r.s.mode == 2) && !single && r.restart == 0 && r.ns == f.nc && order {
+                if !row_dc(src, mut r, f, tab, mut coef, mut mask) { return FAILED }
+                runs[k] = r
+                continue
+            }
+            let y = if single { my << sy } else { my }
+            let stop = if single { if y + cv[c0] < bh[c0] { y + cv[c0] } else { bh[c0] } } else { my + 1 }
+            while y < stop {
+                if single && r.restart == 0 && r.s.mode >= 3 {
+                    let row = first[c0] + ((y & sy) << sx)
+                    if !(if r.s.mode == 3 { row_first(src, mut r, tab, mut coef, mut mask, row, nb, sx, across) } else { row_refine(src, mut r, tab, mut coef, mut mask, row, nb, sx, across) }) { return FAILED }
+                    y += 1
+                    continue
+                }
+                let x: u64 = 0
+                while x < across {
+                    // up to the next restart marker
+                    let to = across
+                    if r.restart != 0 {
+                        if r.left == 0 {
+                            let ip = r.b.ip
+                            while ip + 1 < n && !(src[ip] == 0xffu8 && src[ip + 1] != 0u8 && src[ip + 1] != 0xffu8) { ip += 1 }
+                            if ip + 1 >= n || (src[ip + 1] & 0xf8u8) != 0xd0u8 { return FAILED }
+                            r.b = Bits { ip: ip + 2, acc: 0, have: 0, pad: 0 }
+                            r.pred = [0u32; 3]
+                            r.eob = 0
+                            r.left = r.restart
+                        }
+                        if r.left < across - x { to = x + r.left }
+                        r.left -= to - x
+                    }
+                    if !stretch(src, n, r.restart == 0, tab, f, mut r, mut coef, mut mask, y, x, to) { return FAILED }
+                    x = to
+                }
+                y += 1
+            }
+            runs[k] = r
+        }
+        op = if tokens { emit_tokens(coef, mask, mw * nb, mut stream, mut counts, mut bs, op, out) } else { emit(coef, mask, mw * nb, nb, mut en, mut bs, op, out) }
+        if op == NONE { return FAILED }
+        out += mw * nb
+    }
+    if !tokens { bs[out] = op.to_u32() }
+    op.to_u32()
+}
+
+/// One row of blocks of a prepared scan of one component. `mode` is a constant in every call, so each kind of scan gets code
+/// of its own that fits the registers.
+@inline(always)
+@overflow(wrap)
+priv fn row_as(mode: u64, src: [u8], mut r: Run, tab: [u32], mut coef: [u16], mut mask: [u64], row: u64, nb: u64, sx: u64, across: u64) -> bool {
+    let b = r.b
+    let s = Scan { mode, from: r.s.from & 63, to: r.s.to & 63, low: r.s.low & 15 }
+    let eob = r.eob
+    let q = r.pred[0]
+    let dc = r.dc[0]
+    let ac = r.ac[0]
+    let x: u64 = 0
+    while x < across {
+        if mode == 3 && eob > 0 {
+            let k = if eob < across - x { eob } else { across - x }
+            eob -= k
+            x += k
+            continue
+        }
+        if !block(src, src.len(), mut b, true, s, tab, dc, ac, mut coef, mut mask, row + (x >> sx) * nb + (x & sx), mut q, mut eob) { return false }
+        x += 1
+    }
+    r.b = b
+    r.eob = eob
+    r.pred[0] = q
+    true
+}
+
+@inline(never)
+priv fn row_first(src: [u8], mut r: Run, tab: [u32], mut coef: [u16], mut mask: [u64], row: u64, nb: u64, sx: u64, across: u64) -> bool { row_as(3, src, mut r, tab, mut coef, mut mask, row, nb, sx, across) }
+
+@inline(never)
+priv fn row_refine(src: [u8], mut r: Run, tab: [u32], mut coef: [u16], mut mask: [u64], row: u64, nb: u64, sx: u64, across: u64) -> bool { row_as(4, src, mut r, tab, mut coef, mut mask, row, nb, sx, across) }
+
+/// One row of MCUs of a prepared scan of all components that holds DC values: the first bits, or one more.
+@inline(never)
+@overflow(wrap)
+priv fn row_dc(src: [u8], mut r: Run, f: Frame, tab: [u32], mut coef: [u16], mut mask: [u64]) -> bool {
+    let b = r.b
+    let low = r.s.low & 15
+    let n = src.len()
+    let comp = [0u64; 8]
+    let slots: u64 = 0
+    for i in 0..r.ns { let c = r.which[i]; for _ in 0..f.ch[c] * f.cv[c] { if slots < 8 { comp[slots] = i; slots += 1 } } }
+    if slots != f.nb { return false }
+    let at: u64 = 0
+    if r.s.mode == 1 {
+        let pred = r.pred
+        for _ in 0..f.mw {
+            for i in 0..slots {
+                let c = comp[i]
+                next(src, n, mut b)
+                let k = symbol(tab, r.dc[c], mut b)
+                if k > 15 { return false }
+                pred[c] += extended(mut b, k)
+                coef[at * 64] = ((pred[c] << low) & 65535).to_u16()
+                mask[at] = mask[at] | 1
+                at += 1
+            }
+        }
+        r.pred = pred
+    } else {
+        for _ in 0..f.mw {
+            next(src, n, mut b)
+            let v = b.acc
+            b.acc = b.acc << slots
+            b.have -= slots
+            for _ in 0..slots {
+                coef[at * 64] = coef[at * 64] | (((v >> 63) << low.to_u64()) & 65535).to_u16()
+                v = v << 1
+                at += 1
+            }
+        }
+    }
+    r.b = b
+    true
+}
+
+/// A row of blocks in the form that the GPU reads. Returns the new number of entries, or `NONE` if there is no room.
+@inline(never)
+@overflow(wrap)
+priv fn emit(coef: [u16], mask: [u64], blocks: u64, nb: u64, mut en: [u32], mut bs: [u32], from: u64, first: u64) -> u64 {
+    let op = from
+    let slot: u32 = 0
+    let last = (nb.to_u32() - 1) << 6
+    for i in 0..blocks {
+        bs[first + i] = op.to_u32()
+        let m = mask[i]
+        if op + 64 > en.len() { return NONE }
+        while m != 0 {
+            let z = m.trailing_zeros()
+            m &= m - 1
+            en[op] = ZIGZAG[z].to_u32() | slot | (coef[i * 64 + z].to_u32() << 16)
+            op += 1
+        }
+        slot = if slot == last { 0u32 } else { slot + 64 }
+    }
+    op
+}
+
+/// The same in the compact form, see `token`.
+@inline(never)
+@overflow(wrap)
+priv fn emit_tokens(coef: [u16], mask: [u64], blocks: u64, mut out: [u8], mut counts: [u8], mut starts: [u32], from: u64, first: u64) -> u64 {
+    let op = from
+    for i in 0..blocks {
+        let b = first + i
+        if (b & 63) == 0 { starts[b >> 6] = op.to_u32() }
+        if op + 256 > out.len() { return NONE }
+        let start = op
+        let v = if (mask[i] & 1) != 0 { coef[i * 64] } else { 0u16 }
+        out[op] = (v & 255u16).to_u8()
+        out[op + 1] = (v >> 8u16).to_u8()
+        op += 2
+        let m = mask[i] & 0xfffffffffffffffe
+        let next: u64 = 1
+        while m != 0 {
+            let z = m.trailing_zeros()
+            m &= m - 1
+            let run = z - next
+            while run > 15 { out[op] = 248u8; op += 1; run -= 16 }
+            op = token(mut out, op, run.to_u32(), coef[i * 64 + z].to_u32())
+            next = z + 1
+        }
+        counts[b] = (op - start & 255).to_u8()
+    }
+    op
+}
+
+/// Entry points into the scans, one per 128 pixels of every row of blocks. Two words each, three for scans of several components:
+/// byte position; first bit | (blocks left without data, or DC prediction) << 3; the other two predictions.
+@overflow(wrap)
+priv fn keep(src: [u8], b: Bits, r: Run, mut index: [u32], at: u64) {
+    // go back over the bytes that are read but not used yet
+    let real = if b.have > b.pad { b.have - b.pad } else { 0 }
+    let ip = b.ip
+    for _ in 0..(real + 7) >> 3 { ip -= if src[ip - 1] == 0u8 && src[ip - 2] == 0xffu8 { 2u64 } else { 1u64 } }
+    index[at] = ip.to_u32()
+    index[at + 1] = ((0u64 - real) & 7).to_u32() | ((if r.s.mode >= 3 { r.eob.to_u32() } else { r.pred[0] & 65535 }) << 3)
+    if r.ns > 1 { index[at + 2] = (r.pred[1] & 65535) | (r.pred[2] << 16) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn signed(v: u32) -> u32 { if (v & 32768) != 0 { v | 0xffff0000 } else { v & 65535 } }
+
+@overflow(wrap)
+priv fn resume(src: [u8], n: u64, mut r: Run, index: [u32], at: u64) {
+    let b = Bits { ip: index[at].to_u64(), acc: 0, have: 0, pad: 0 }
+    let w = index[at + 1]
+    let skip = (w & 7).to_u64()
+    if skip > 0 { fill(src, n, mut b); b.acc = b.acc << skip; b.have -= skip }
+    r.b = b
+    if r.s.mode >= 3 { r.eob = (w >> 3).to_u64() } else { r.pred[0] = signed(w >> 3) }
+    if r.ns > 1 { r.pred[1] = signed(index[at + 2]); r.pred[2] = signed(index[at + 2] >> 16) }
+}
+
+/// One scan's blocks from..to of row `y`, or its MCUs if it has several components. `clean`: the scan has been through `prepare`.
+@inline(never)
+@overflow(wrap)
+priv fn stretch(src: [u8], n: u64, clean: bool, tab: [u32], f: Frame, mut r: Run, mut coef: [u16], mut mask: [u64], y: u64, from: u64, to: u64) -> bool {
+    let b = r.b
+    let eob = r.eob
+    let single = r.ns == 1
+    let c0 = r.which[0]
+    let sx = f.ch[c0] - 1
+    let row = f.first[c0] + ((y & (f.cv[c0] - 1)) << sx)
+    let x = from
+    while x < to {
+        // a run of blocks this scan adds nothing to
+        if r.s.mode == 3 && eob > 0 {
+            let k = if eob < to - x { eob } else { to - x }
+            eob -= k
+            x += k
+            continue
+        }
+        for i in 0..r.ns {
+            let c = r.which[i]
+            let q = r.pred[i]
+            let at = if single { row + (x >> sx) * f.nb + (x & sx) } else { x * f.nb + f.first[c] }
+            for j in 0..if single { 1u64 } else { f.ch[c] * f.cv[c] } {
+                if !block(src, n, mut b, clean, r.s, tab, r.dc[i], r.ac[i], mut coef, mut mask, at + j, mut q, mut eob) { return false }
+            }
+            r.pred[i] = q
+        }
+        x += 1
+    }
+    r.b = b
+    r.eob = eob
+    true
+}
+
+/// How many blocks of a row belong to the first `x` MCUs, or MCUs if the scan has several components.
+@inline(always)
+@overflow(wrap)
+priv fn blocks_of(f: Frame, r: Run, x: u64) -> u64 {
+    if r.ns > 1 { return x }
+    let c = r.which[0]
+    let k = x << (f.ch[c] - 1)
+    if k < f.bw[c] { k } else { f.bw[c] }
+}
+
+/// Rows of the scan per row of MCUs, and words per entry.
+@inline(always)
+@overflow(wrap)
+priv fn rows(f: Frame, r: Run) -> u64 { if r.ns == 1 { f.cv[r.which[0]] } else { 1 } }
+
+@inline(always)
+@overflow(wrap)
+priv fn times(v: u16, q: u32, k: u32) -> u32 { signed(v.to_u32()) * q * k }
+
+@inline(always)
+@overflow(wrap)
+priv fn byte(v: u32) -> u8 { if v < 256 { v.to_u8() } else { if v < 0x80000000 { 255u8 } else { 0u8 } } }
+
+/// Arithmetic shift right.
+@inline(always)
+@overflow(wrap)
+priv fn sar(v: u32, k: u32) -> u32 { ((v + 0x80000000) >> k) - (0x80000000u32 >> k) }
+
+/// First look at a JPEG without restart markers: writes the entry points, and the image at a quarter of its size (RGBA, `mcus * 2 * h`
+/// pixels wide) straight from the four lowest frequencies of every block. Buffers as for `jpeg`. Returns the words of `index` used.
+@overflow(wrap)
+pub fn jpeg_open(src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], mut tab: [u32], mut index: [u32], mut small: [u8]) -> u32 {
+    let n = used_bytes.to_u64()
+    let none = [0u64; 3]
+    let runs = [Run { b: Bits { ip: 0, acc: 0, have: 0, pad: 0 }, s: Scan { mode: 0, from: 0, to: 0, low: 0 }, eob: 0, left: 0, restart: 0, end: 0, ns: 0, which: none, dc: none, ac: none, pred: [0u32; 3] }; 64]
+    let f = frame()
+    let scans = headers(src, n, mut tab, mut runs, mut f)
+    if scans == 0 { return FAILED }
+    let step = 16 / f.ch[0]
+    let across = (f.mw + step - 1) / step
+    let base = [0u64; 64]
+    let total: u64 = 0
+    for k in 0..scans {
+        if runs[k].restart != 0 { return FAILED }
+        base[k] = total
+        total += rows(f, runs[k]) * f.mh * across * (if runs[k].ns > 1 { 3u64 } else { 2u64 })
+    }
+    let wide = f.mw * f.ch[0] * 2
+    if index.len() < total || mask.len() < f.mw * f.nb || coef.len() < f.mw * f.nb * 64 || small.len() < wide * f.mh * f.cv[0] * 8 { return FAILED }
+    for my in 0..f.mh {
+        for i in 0..f.mw * f.nb { mask[i] = 0 }
+        for k in 0..scans {
+            let r = runs[k]
+            let h = rows(f, r)
+            let size = if r.ns > 1 { 3u64 } else { 2u64 }
+            for v in 0..h {
+                let y = my * h + v
+                if r.ns == 1 && y >= f.bh[r.which[0]] { continue }
+                for g in 0..across {
+                    keep(src, r.b, r, mut index, base[k] + (y * across + g) * size)
+                    let to = if (g + 1) * step < f.mw { (g + 1) * step } else { f.mw }
+                    if !stretch(src, n, false, tab, f, mut r, mut coef, mut mask, y, blocks_of(f, r, g * step), blocks_of(f, r, to)) { return FAILED }
+                }
+            }
+            runs[k] = r
+        }
+        // 2x2 pixels per block: the inverse transform of the four lowest frequencies, averaged over 4x4 pixels
+        for x in 0..f.mw {
+            let px = [0u32; 24]
+            for i in 0..f.nb {
+                let at = x * f.nb + i
+                let m = mask[at]
+                let c = if f.nc == 1 || i < f.ch[0] * f.cv[0] { 0u64 } else { i - f.ch[0] * f.cv[0] + 1 }
+                let d = if (m & 1) != 0 { times(coef[at * 64], f.q[c * 4], 1024) } else { 0u32 }
+                let a = if (m & 2) != 0 { times(coef[at * 64 + 1], f.q[c * 4 + 1], 928) } else { 0u32 }
+                let b = if (m & 4) != 0 { times(coef[at * 64 + 2], f.q[c * 4 + 2], 928) } else { 0u32 }
+                let e = if (m & 16) != 0 { times(coef[at * 64 + 4], f.q[c * 4 + 3], 841) } else { 0u32 }
+                px[i * 4] = d + a + b + e
+                px[i * 4 + 1] = d - a + b - e
+                px[i * 4 + 2] = d + a - b - e
+                px[i * 4 + 3] = d - a - b + e
+            }
+            let lumas = f.ch[0] * f.cv[0]
+            for v in 0..f.cv[0] * 2 {
+                let o = ((my * f.cv[0] * 2 + v) * wide + x * f.ch[0] * 2) * 4
+                for u in 0..f.ch[0] * 2 {
+                    let l = px[((v >> 1) * f.ch[0] + (u >> 1)) * 4 + (v & 1) * 2 + (u & 1)] + 1052672
+                    let s = (v >> (f.cv[0] - 1)) * 2 + (u >> (f.ch[0] - 1))
+                    let cb = if f.nc == 3 { sar(px[lumas * 4 + s], 4) } else { 0u32 }
+                    let cr = if f.nc == 3 { sar(px[lumas * 4 + 4 + s], 4) } else { 0u32 }
+                    small[o + u * 4] = byte(sar(l + sar(cr * 5743, 8), 13))
+                    small[o + u * 4 + 1] = byte(sar(l - sar(cb * 1410 + cr * 2925, 8), 13))
+                    small[o + u * 4 + 2] = byte(sar(l + sar(cb * 7258, 8), 13))
+                    small[o + u * 4 + 3] = 255u8
+                }
+            }
+        }
+    }
+    total.to_u32()
+}
+
+/// Decode `pages.len() / 2` rectangles of `pw` x `ph` MCUs through the entry points. `pages`: first column and row of each; the image repeats
+/// beyond its edges. Output as for `jpeg`, one image after the other: `bs` has pw * ph * blocks per MCU + 1 values each, all counting
+/// from the start of `en`. Returns the number of entries.
+@overflow(wrap)
+pub fn jpeg_pages(src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], mut tab: [u32], index: [u32], pages: [u32], pw: u32, ph: u32, mut en: [u32], mut bs: [u32]) -> u32 {
+    let n = used_bytes.to_u64()
+    let none = [0u64; 3]
+    let runs = [Run { b: Bits { ip: 0, acc: 0, have: 0, pad: 0 }, s: Scan { mode: 0, from: 0, to: 0, low: 0 }, eob: 0, left: 0, restart: 0, end: 0, ns: 0, which: none, dc: none, ac: none, pred: [0u32; 3] }; 64]
+    let f = frame()
+    let scans = headers(src, n, mut tab, mut runs, mut f)
+    if scans == 0 { return FAILED }
+    let step = 16 / f.ch[0]
+    let across = (f.mw + step - 1) / step
+    let base = [0u64; 64]
+    let total: u64 = 0
+    for k in 0..scans {
+        base[k] = total
+        total += rows(f, runs[k]) * f.mh * across * (if runs[k].ns > 1 { 3u64 } else { 2u64 })
+    }
+    let count = pages.len() / 2
+    let w = pw.to_u64()
+    let h = ph.to_u64()
+    if index.len() < total || mask.len() < f.mw * f.nb || coef.len() < f.mw * f.nb * 64 || bs.len() < count * (w * h * f.nb + 1) { return FAILED }
+    let op: u64 = 0
+    let out: u64 = 0
+    for i in 0..count {
+        let x0 = pages[i * 2].to_u64() % f.mw
+        let y0 = pages[i * 2 + 1].to_u64()
+        for j in 0..h {
+            let my = (y0 + j) % f.mh
+            for k in 0..f.mw * f.nb { mask[k] = 0 }
+            // the columns needed, in up to two or more pieces if the page wraps around
+            let done: u64 = 0
+            let from = x0
+            while done < w {
+                let to = if from + w - done < f.mw { from + w - done } else { f.mw }
+                let g = from / step
+                // a wrapped page can come back to a stretch that is already decoded
+                let fresh = done == 0 || to > x0 / step * step
+                if done == 0 || from == 0 && done < f.mw {
+                    let stop = if done > 0 && fresh { x0 / step * step } else { to }
+                    for k in 0..scans {
+                        let r = runs[k]
+                        let hh = rows(f, r)
+                        let size = if r.ns > 1 { 3u64 } else { 2u64 }
+                        for v in 0..hh {
+                            let y = my * hh + v
+                            if r.ns == 1 && y >= f.bh[r.which[0]] { continue }
+                            resume(src, n, mut r, index, base[k] + (y * across + g) * size)
+                            if stop > g * step && !stretch(src, n, false, tab, f, mut r, mut coef, mut mask, y, blocks_of(f, r, g * step), blocks_of(f, r, stop)) { return FAILED }
+                        }
+                    }
+                }
+                done += to - from
+                from = 0
+            }
+            for x in 0..w {
+                for s in 0..f.nb {
+                    let at = ((x0 + x) % f.mw) * f.nb + s
+                    bs[out] = op.to_u32()
+                    out += 1
+                    let m = mask[at]
+                    if op + 64 > en.len() { return FAILED }
+                    while m != 0 {
+                        let z = m.trailing_zeros()
+                        m &= m - 1
+                        en[op] = ZIGZAG[z].to_u32() | (s.to_u32() << 6) | (coef[at * 64 + z].to_u32() << 16)
+                        op += 1
+                    }
+                }
+            }
+        }
+        bs[out] = op.to_u32()
+        out += 1
+    }
+    op.to_u32()
+}

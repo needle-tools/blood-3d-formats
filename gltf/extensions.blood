@@ -1,0 +1,344 @@
+namespace blood_gltf
+
+// Extensions of glTF. known() has all that this package reads, and nothing else in it knows their names. A new one goes into that list, or a program
+// gives it to plan() without changing anything here. JavaScript has a list of its own for what has to happen outside of the plan, see extensions.js.
+
+/// A number of a material, or several under one key: where they go, and what they are if the file doesn't say. Clips can change them by themselves
+pub struct Number { key: str, word: u64, many: u64 = 1, usual: f32 = 0.0 }
+/// A texture of a material. slot: see TEXTURE_NAMES. alpha: whether that is read as well. scale: the word that gets its scale, for normal maps
+pub struct Slot { key: str, slot: u64, alpha: bool = false, scale: u64 = 0 }
+
+/// What an extension does. Everything except its name can stay away: a name alone says that a file may require it, and that there is nothing to do.
+/// `e` is always the object that the file has under the name, `at` the first word of the material in all materials
+pub struct Extension {
+    name: str,
+    /// Whether numbers and textures take the place of pbrMetallicRoughness
+    base: bool = false,
+    /// Comes before numbers and textures, and says whether those count
+    material: Option<fn(mut Builder, std.json.Value, mut [u32; 256], u64) -> Values> = .None,
+    /// Set in word 12 of a material that has it
+    flags: u32 = 0,
+    numbers: Vec<Number> = [],
+    textures: Vec<Slot> = [],
+    /// Its `source` is the image of a texture
+    image: bool = false,
+    /// Moves a texture on a surface
+    place: Option<fn(std.json.Value, mut Place)> = .None,
+    /// Each node of the scene that has it. The numbers are the node and its matrix
+    node: Option<fn(mut Builder, std.json.Value, std.json.Value, Stand)> = .None,
+    /// Its `attributes` say where the instances of a node are
+    instances: bool = false,
+    /// A part of a mesh, shown by node `index`
+    part: Option<fn(mut Builder, std.json.Value, std.json.Value, std.json.Value, u64) -> Claim> = .None,
+    /// The material of a part, given the variant that somebody wants. NONE: it needs none
+    wears: Option<fn(std.json.Value, std.json.Value, Option<u64>) -> Option<u64>> = .None,
+    /// Replaces meshes and textures later, so the plan says which ones of the file its parts are. Only for files that name it in extensionsUsed
+    sources: bool = false,
+    /// What the file has for itself, once everything else is there
+    file: Option<fn(mut Builder, std.json.Value, std.json.Value)> = .None,
+    /// Where the values of an animation go, from what its target has
+    target: Option<fn(mut Builder, [Extension], std.json.Value, std.json.Value) -> Option<Goal>> = .None,
+    /// The same for a pointer to one of its properties, if those aren't in `numbers`
+    pointer: Option<fn(mut Builder, [Extension], std.json.Value, str) -> Option<Goal>> = .None
+}
+/// Whether a material gets the numbers and textures that its extension lists
+@derive(Copy, Eq)
+pub enum Values { Read, Ignore }
+/// Who draws a part. Taken: its extension. Left: it's drawn as triangles, lines or points, as without the extension
+@derive(Copy, Eq)
+pub enum Claim { Taken, Left }
+/// Where a texture is: which coordinates, then turned, moved and scaled
+@derive(Copy)
+pub struct Place { set: u64, turn: f32 = 0.0, offset: [f32; 2] = [0.0; 2], scale: [f32; 2] = [1.0; 2] }
+/// A node of the scene: its number, its matrix, and whether an animation moves it or something above it
+@derive(Copy)
+pub struct Stand { node: u64, world: [f32; 16], moves: bool }
+
+/// All extensions that are known here. The order matters to materials: dispersion asks whether light passes through
+pub fn known() -> Vec<Extension> {
+    [
+        Extension { name: "KHR_texture_basisu", image: true },
+        Extension { name: "EXT_texture_webp", image: true },
+        Extension { name: "KHR_texture_transform", place: .Some(transform), pointer: .Some(transform_goal) },
+        Extension { name: "KHR_mesh_quantization" },
+        Extension { name: "KHR_materials_pbrSpecularGlossiness", base: true, flags: GLOSS | 16, numbers: [Number { key: "diffuseFactor", word: 0, many: 4, usual: 1.0 }, Number { key: "specularFactor", word: 24, many: 3, usual: 1.0 }, Number { key: "glossinessFactor", word: 9, usual: 1.0 }],
+            textures: [Slot { key: "diffuseTexture", slot: 0 }, Slot { key: "specularGlossinessTexture", slot: 1, alpha: true }] },
+        Extension { name: "KHR_materials_emissive_strength", material: .Some(emissive_strength), pointer: .Some(glow_goal) },
+        Extension { name: "KHR_materials_unlit", flags: 8 },
+        Extension { name: "KHR_materials_ior", material: .Some(ior), numbers: [Number { key: "ior", word: 16, usual: 1.5 }] },
+        Extension { name: "KHR_materials_transmission", material: .Some(transmission), numbers: [Number { key: "transmissionFactor", word: 17 }], textures: [Slot { key: "transmissionTexture", slot: 5 }] },
+        Extension { name: "KHR_materials_volume", numbers: [Number { key: "thicknessFactor", word: 18 }, Number { key: "attenuationDistance", word: 19 }, Number { key: "attenuationColor", word: 20, many: 3, usual: 1.0 }], textures: [Slot { key: "thicknessTexture", slot: 6 }] },
+        Extension { name: "KHR_materials_specular", material: .Some(specular), numbers: [Number { key: "specularFactor", word: 23, usual: 1.0 }, Number { key: "specularColorFactor", word: 24, many: 3, usual: 1.0 }],
+            textures: [Slot { key: "specularTexture", slot: 7, alpha: true }, Slot { key: "specularColorTexture", slot: 8 }] },
+        Extension { name: "KHR_materials_clearcoat", material: .Some(clearcoat), numbers: [Number { key: "clearcoatFactor", word: 27 }, Number { key: "clearcoatRoughnessFactor", word: 32 }],
+            textures: [Slot { key: "clearcoatTexture", slot: 9 }, Slot { key: "clearcoatRoughnessTexture", slot: 10 }, Slot { key: "clearcoatNormalTexture", slot: 11, scale: 33 }] },
+        Extension { name: "KHR_materials_sheen", flags: 16, numbers: [Number { key: "sheenColorFactor", word: 28, many: 3 }, Number { key: "sheenRoughnessFactor", word: 31 }], textures: [Slot { key: "sheenColorTexture", slot: 12 }, Slot { key: "sheenRoughnessTexture", slot: 13, alpha: true }] },
+        Extension { name: "KHR_materials_anisotropy", material: .Some(anisotropy), textures: [Slot { key: "anisotropyTexture", slot: 14 }], pointer: .Some(brush_goal) },
+        Extension { name: "KHR_materials_iridescence", material: .Some(iridescence), numbers: [Number { key: "iridescenceFactor", word: 209 }, Number { key: "iridescenceIor", word: 210, usual: 1.3 }, Number { key: "iridescenceThicknessMinimum", word: 211, usual: 100.0 }, Number { key: "iridescenceThicknessMaximum", word: 212, usual: 400.0 }],
+            textures: [Slot { key: "iridescenceTexture", slot: 15 }, Slot { key: "iridescenceThicknessTexture", slot: 16 }] },
+        Extension { name: "KHR_materials_dispersion", material: .Some(dispersion), numbers: [Number { key: "dispersion", word: 217 }] },
+        Extension { name: "KHR_materials_diffuse_transmission", material: .Some(diffuse_transmission), numbers: [Number { key: "diffuseTransmissionFactor", word: 213 }, Number { key: "diffuseTransmissionColorFactor", word: 214, many: 3, usual: 1.0 }],
+            textures: [Slot { key: "diffuseTransmissionColorTexture", slot: 18 }, Slot { key: "diffuseTransmissionTexture", slot: 17, alpha: true }] },
+        Extension { name: "KHR_materials_retroreflection", material: .Some(retroreflection), numbers: [Number { key: "retroreflectionFactor", word: 222 }], textures: [Slot { key: "retroreflectionTexture", slot: 19 }] },
+        Extension { name: "KHR_materials_volume_scatter", material: .Some(volume_scatter), numbers: [Number { key: "multiscatterColor", word: 218, many: 3 }, Number { key: "multiscatterColorFactor", word: 218, many: 3 }, Number { key: "scatterAnisotropy", word: 221 }] },
+        Extension { name: "KHR_materials_variants", wears: .Some(variant_wears), file: .Some(variants) },
+        Extension { name: "KHR_lights_punctual", node: .Some(light), pointer: .Some(light_goal) },
+        Extension { name: "KHR_node_visibility", node: .Some(visibility), pointer: .Some(visibility_goal) },
+        Extension { name: "EXT_mesh_gpu_instancing", instances: true },
+        Extension { name: "KHR_gaussian_splatting", part: .Some(cloud), wears: .Some(cloud_wears) },
+        Extension { name: "KHR_animation_pointer", target: .Some(pointer) },
+        Extension { name: "EXT_lights_image_based", file: .Some(own_light) },
+        Extension { name: "NEEDLE_progressive", sources: true },
+        // not in files: openers write it, see File.look()
+        Extension { name: LOOKS, material: .Some(look), flags: 16, textures: [Slot { key: "texture0", slot: 0, alpha: true }, Slot { key: "texture1", slot: 1, alpha: true }, Slot { key: "texture2", slot: 2, alpha: true }, Slot { key: "texture3", slot: 3, alpha: true }, Slot { key: "texture4", slot: 4, alpha: true }] },
+        // they don't change what one sees
+        Extension { name: "KHR_xmp_json_ld" },
+        Extension { name: "KHR_node_selectability" },
+        Extension { name: "KHR_node_hoverability" },
+    ]
+}
+
+/// These and those of a program
+priv fn with_known(more: Vec<Extension>) -> Vec<Extension> {
+    let all = known()
+    for x in more { all.retain { y => y.name != x.name } }
+    all.append_cloned(more)
+    all
+}
+priv fn no_more() -> Vec<Extension> { [] }
+
+/// What `v` has for an extension
+pub fn Extension.of(x: Extension, v: std.json.Value) -> Option<view std.json.Value> from { v } { match v.get_view("extensions") { .Some(e) => e.get_view(x.name), .None => .None } }
+
+// ---- materials
+
+/// A number of a material that is above zero, or that a clip changes. Without that, most extensions do nothing
+fn Builder.on(b: Builder, e: std.json.Value, key: str, word: u64) -> bool { real(e, key, 0.0) > 0.0 || Motion.live(b.motion, AS_IS, word) }
+
+/// Reads what the extensions of a material say
+@overflow(wrap)
+fn Builder.extend(mut b: Builder, all: [Extension], doc: std.json.Value, v: std.json.Value, mut m: [u32; 256], at: u64) {
+    if v.get_view("extensions") is .None { return }
+    for x in all {
+        if x.flags == 0 && x.material is .None && x.numbers.len() == 0 && x.textures.len() == 0 || x.base { continue }
+        let .Some(e) = x.of(v) else { continue }
+        if x.material is .Some(f) { if f(mut b, e, mut m, at) == .Ignore { continue } }
+        b.take(all, doc, x, e, mut m, false)
+    }
+}
+/// The same for one that takes the place of pbrMetallicRoughness. False: there is none. alpha: whether that of the base colour is read
+fn Builder.other_base(mut b: Builder, all: [Extension], doc: std.json.Value, v: std.json.Value, mut m: [u32; 256], alpha: bool) -> bool {
+    if v.get_view("extensions") is .None { return false }
+    for x in all { if x.base { if x.of(v) is .Some(e) { m[8] = 0; b.take(all, doc, x, e, mut m, alpha); return true } } }
+    false
+}
+/// Flags, numbers and textures as an extension lists them
+fn Builder.take(mut b: Builder, all: [Extension], doc: std.json.Value, x: Extension, e: std.json.Value, mut m: [u32; 256], alpha: bool) {
+    m[12] |= x.flags
+    for n in x.numbers { if n.many == 1 { m[n.word] = bits(real(e, n.key, n.usual)) } else { for k in 0..n.many { m[n.word + k] = bits(part(e, n.key, k, n.usual)) } } }
+    for t in x.textures { if b.texture(all, doc, e, t.key, t.slot, mut m, t.alpha || alpha && t.slot == 0) is .Some(i) { if t.scale != 0 { m[t.scale] = bits(real(i, "scale", 1.0)) } } }
+}
+
+/// A material with a shader of its own: `look` says which one, from 1 on, `numbers` is what it reads. texture0 and texture4 are colours, the others data. A texture with `exact` keeps its numbers, without compression.
+/// across: how many times a texture goes over the object, for NEEDLE_progressive. With atlases that's how many pictures it has in a row
+pub const LOOKS: str = "NEEDLE_look"
+priv fn look(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> Values {
+    let which = real(e, "look", 0.0)
+    if !(which >= 1.0 && which < 65536.0) { return .Ignore }
+    m[LOOK] = which.to_u32()
+    m[LOOK + 1] = b.numbers.len().to_u32()
+    if e.get_view("numbers") is .Some(l) { for i in 0..l.len() { b.numbers.push(bits(part(e, "numbers", i, 0.0))) } }
+    m[LOOK + 2] = b.numbers.len().to_u32() - m[LOOK + 1]
+    m[LOOK + 3] = bits(real(e, "across", 4.0))
+    m[STANDS] = real(e, "stands", 0.0).clamp(0.0, 2.0).to_u32()
+    .Read
+}
+priv fn emissive_strength(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> Values {
+    let strong = real(e, "emissiveStrength", 1.0)
+    for k in 4..7u64 { m[k] = bits(f32.from_bits(m[k]) * strong) }
+    .Read
+}
+priv fn ior(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> Values {
+    m[12] |= 16
+    let n = real(e, "ior", 1.5)
+    if n >= 1.0 || n == 0.0 { .Read } else { .Ignore }
+}
+priv fn transmission(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> Values { if b.on(e, "transmissionFactor", at + 17) { m[12] |= 48 }; .Read }
+priv fn specular(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> Values {
+    if (m[12] & GLOSS) != 0 { return .Ignore }
+    m[12] |= 16
+    .Read
+}
+priv fn clearcoat(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> Values {
+    if !b.on(e, "clearcoatFactor", at + 27) { return .Ignore }
+    m[12] |= 16
+    .Read
+}
+priv fn anisotropy(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> Values {
+    let strong = real(e, "anisotropyStrength", 0.0)
+    if !(strong > 0.0 || Motion.live(b.motion, BRUSH, at + 207)) { return .Ignore }
+    m[12] |= 80
+    let turn = real(e, "anisotropyRotation", 0.0).to_f64()
+    m[207] = bits(strong * turn.cos().to_f32())
+    m[208] = bits(strong * turn.sin().to_f32())
+    .Read
+}
+priv fn iridescence(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> Values {
+    if !b.on(e, "iridescenceFactor", at + 209) { return .Ignore }
+    m[12] |= 144
+    .Read
+}
+priv fn dispersion(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> Values {
+    if (m[12] & 32) == 0 || !b.on(e, "dispersion", at + 217) { return .Ignore }
+    m[12] |= SPREAD
+    .Read
+}
+priv fn diffuse_transmission(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> Values {
+    if !b.on(e, "diffuseTransmissionFactor", at + 213) { return .Ignore }
+    m[12] |= TRANSLUCENT | 16
+    .Read
+}
+priv fn retroreflection(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> Values {
+    if (m[12] & (GLOSS | 8)) != 0 || !b.on(e, "retroreflectionFactor", at + 222) { return .Ignore }
+    m[12] |= RETRO | 16
+    .Read
+}
+/// The text of the draft says multiscatterColorFactor, its schema and the files multiscatterColor
+priv fn volume_scatter(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> Values {
+    let key = if e.get_view("multiscatterColorFactor") is .Some(_) { "multiscatterColorFactor" } else { "multiscatterColor" }
+    let some = Motion.live(b.motion, AS_IS, at + 218)
+    for k in 0..3u64 { let c = part(e, key, k, 0.0); m[218 + k] = bits(c); if c > 0.0 { some = true } }
+    m[221] = bits(real(e, "scatterAnisotropy", 0.0))
+    if some && (m[12] & TRANSLUCENT) != 0 && f32.from_bits(m[18]) > 0.0 && f32.from_bits(m[19]) > 0.0 { m[12] |= CLOUDY } else if some && (m[12] & 32) != 0 { b.notes |= SCATTER }
+    .Ignore
+}
+
+priv fn transform(e: std.json.Value, mut p: Place) {
+    p.set = number_or(e, "texCoord", p.set)
+    p.turn = real(e, "rotation", 0.0)
+    for k in 0..2u64 { p.offset[k] = part(e, "offset", k, 0.0); p.scale[k] = part(e, "scale", k, 1.0) }
+}
+
+// ---- variants
+
+/// The material that a variant of the file has for a part
+priv fn variant_wears(p: std.json.Value, e: std.json.Value, variant: Option<u64>) -> Option<u64> {
+    let .Some(v) = variant else { return .None }
+    for i in 0..length(e, "mappings") { if item(e, "mappings", i) is .Some(m) { for k in 0..length(m, "variants") { if item(m, "variants", k) is .Some(x) { if whole(x) is .Some(q) { if q == v { return .Some(number_or(m, "material", NONE.to_u64())) } } } } } }
+    .None
+}
+priv fn variants(mut b: Builder, doc: std.json.Value, e: std.json.Value) {
+    for i in 0..length(e, "variants") { if item(e, "variants", i) is .Some(v) { let _ = say(mut b.names, v.get_view("name"), mut b.variants) } }
+}
+
+// ---- nodes and parts
+
+priv fn light(mut b: Builder, doc: std.json.Value, e: std.json.Value, at: Stand) {
+    let .Some(all) = extension(doc, "KHR_lights_punctual") else { return }
+    let .Some(i) = number(e, "light") else { return }
+    let .Some(l) = item(all, "lights", i) else { return }
+    let k = b.lamps.len() / 16
+    lamp(l, at.world, at.node, mut b.lamps)
+    if b.lamps.len() / 16 > k { Motion.lamp(mut b.motion, k, i, at.node, at.moves) }
+}
+priv fn visibility(mut b: Builder, doc: std.json.Value, e: std.json.Value, at: Stand) {
+    if e.get_view("visible") is .Some(x) { if x.as_bool() is .Some(on) { if !on { b.veils[at.node * 2] = 0; b.veiled = true } } }
+}
+priv fn cloud(mut b: Builder, doc: std.json.Value, p: std.json.Value, e: std.json.Value, index: u64) -> Claim {
+    if !is_splats(p, e) { b.notes |= OTHER_SPLATS; return .Left }
+    if b.splats(doc, p, e, index) { return .Taken }
+    b.notes |= BROKEN
+    .Left
+}
+priv fn cloud_wears(p: std.json.Value, e: std.json.Value, variant: Option<u64>) -> Option<u64> { if is_splats(p, e) { .Some(NONE.to_u64()) } else { .None } }
+
+/// The light that the scene has under EXT_lights_image_based
+priv fn own_light(mut b: Builder, doc: std.json.Value, all: std.json.Value) {
+    let .Some(s) = item(doc, "scenes", b.scene) else { return }
+    let .Some(e) = extension(s, "EXT_lights_image_based") else { return }
+    let .Some(i) = number(e, "light") else { return }
+    b.own_light = image_light(doc, item(all, "lights", i), mut b.names)
+    if b.own_light.len() == 0 { b.notes |= BROKEN }
+}
+
+// ---- what clips change
+
+priv fn pointer(mut b: Builder, all: [Extension], doc: std.json.Value, e: std.json.Value) -> Option<Goal> {
+    let .Some(q) = e.get_view("pointer") else { return .None }
+    let .Some(text) = q.as_str_view() else { return .None }
+    b.pointed(all, doc, text)
+}
+@overflow(wrap)
+priv fn transform_goal(mut b: Builder, all: [Extension], doc: std.json.Value, pointer: str) -> Option<Goal> {
+    let c = cuts(pointer)
+    let n = c.len() - 1
+    if n < 7 || piece(pointer, c, 1) != "materials" { return .None }
+    let .Some(i) = index_of(piece(pointer, c, 2)) else { return .None }
+    let .Some(m) = item(doc, "materials", i) else { return .None }
+    let .Some(slot) = slot_of(all, piece(pointer, c, n - 4)) else { return .None }
+    let g = Motion.prop(mut b.motion, TRANSFORM, i * MATERIAL + 36 + slot * 8, 5)
+    let e = follow(m, pointer, c, 3, n - 1)
+    Motion.fill(mut b.motion, g.at, 2, e, "offset", 0.0)
+    Motion.fill(mut b.motion, g.at + 2, 2, e, "scale", 1.0)
+    Motion.fill(mut b.motion, g.at + 4, 1, e, "rotation", 0.0)
+    Goal.named(g, piece(pointer, c, n - 1), ["offset", "scale", "rotation"], [2, 2, 1])
+}
+/// Colour and strength of what a material emits. Also for the colour alone, which is no extension
+@overflow(wrap)
+priv fn glow_goal(mut b: Builder, all: [Extension], doc: std.json.Value, pointer: str) -> Option<Goal> {
+    let c = cuts(pointer)
+    if c.len() < 5 || piece(pointer, c, 1) != "materials" { return .None }
+    let .Some(i) = index_of(piece(pointer, c, 2)) else { return .None }
+    let .Some(m) = item(doc, "materials", i) else { return .None }
+    let g = Motion.prop(mut b.motion, GLOW, i * MATERIAL + 4, 4)
+    Motion.fill(mut b.motion, g.at, 3, .Some(m), "emissiveFactor", 0.0)
+    Motion.fill(mut b.motion, g.at + 3, 1, extension(m, "KHR_materials_emissive_strength"), "emissiveStrength", 1.0)
+    Goal.named(g, piece(pointer, c, c.len() - 2), ["emissiveFactor", "emissiveStrength"], [3, 1])
+}
+@overflow(wrap)
+priv fn brush_goal(mut b: Builder, all: [Extension], doc: std.json.Value, pointer: str) -> Option<Goal> {
+    let c = cuts(pointer)
+    if c.len() < 5 || piece(pointer, c, 1) != "materials" { return .None }
+    let .Some(i) = index_of(piece(pointer, c, 2)) else { return .None }
+    let .Some(m) = item(doc, "materials", i) else { return .None }
+    let name = piece(pointer, c, c.len() - 2)
+    if name != "anisotropyStrength" && name != "anisotropyRotation" { return .None }
+    let e = extension(m, "KHR_materials_anisotropy")
+    let g = Motion.prop(mut b.motion, BRUSH, i * MATERIAL + 207, 2)
+    Motion.fill(mut b.motion, g.at, 1, e, "anisotropyStrength", 0.0)
+    Motion.fill(mut b.motion, g.at + 1, 1, e, "anisotropyRotation", 0.0)
+    Goal.named(g, name, ["anisotropyStrength", "anisotropyRotation"], [1, 1])
+}
+priv fn light_goal(mut b: Builder, all: [Extension], doc: std.json.Value, pointer: str) -> Option<Goal> {
+    let c = cuts(pointer)
+    let n = c.len() - 1
+    if n < 6 || !pointer.starts_with("/extensions/KHR_lights_punctual/lights/") { return .None }
+    let .Some(i) = index_of(piece(pointer, c, 4)) else { return .None }
+    let .Some(lights) = extension(doc, "KHR_lights_punctual") else { return .None }
+    let .Some(l) = item(lights, "lights", i) else { return .None }
+    let g = Motion.prop(mut b.motion, LAMP, i, 7)
+    let spot = l.get_view("spot")
+    Motion.fill(mut b.motion, g.at, 3, .Some(l), "color", 1.0)
+    Motion.fill(mut b.motion, g.at + 3, 1, .Some(l), "intensity", 1.0)
+    Motion.fill(mut b.motion, g.at + 4, 1, .Some(l), "range", 0.0)
+    Motion.fill(mut b.motion, g.at + 5, 1, spot, "outerConeAngle", 0.7853982)
+    Motion.fill(mut b.motion, g.at + 6, 1, spot, "innerConeAngle", 0.0)
+    Goal.named(g, piece(pointer, c, n - 1), ["color", "intensity", "range", "outerConeAngle", "innerConeAngle"], [3, 1, 1, 1, 1])
+}
+priv fn visibility_goal(mut b: Builder, all: [Extension], doc: std.json.Value, pointer: str) -> Option<Goal> {
+    let c = cuts(pointer)
+    if c.len() != 7 || piece(pointer, c, 1) != "nodes" || piece(pointer, c, 5) != "visible" { return .None }
+    let .Some(i) = index_of(piece(pointer, c, 2)) else { return .None }
+    let .Some(q) = item(doc, "nodes", i) else { return .None }
+    let g = Motion.prop(mut b.motion, VEIL, i * 2, 1)
+    b.motion.values[g.at.to_u64()] = bits(1.0)
+    if extension(q, "KHR_node_visibility") is .Some(e) { if e.get_view("visible") is .Some(x) { if x.as_bool() is .Some(on) { if !on { b.motion.values[g.at.to_u64()] = 0 } } } }
+    .Some(g)
+}
+
+/// Which slot of a material a texture with this key has
+priv fn slot_of(all: [Extension], key: str) -> Option<u64> {
+    for i in 0..TEXTURE_NAMES.len() { if TEXTURE_NAMES[i] == key { return .Some(i) } }
+    for x in all { for t in x.textures { if t.key == key { return .Some(t.slot) } } }
+    .None
+}

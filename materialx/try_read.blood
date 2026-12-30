@@ -1,0 +1,28 @@
+/// Reads documents and says what becomes of them: try_read <file.mtlx>... With --text also the shaders
+namespace materialx.try_read
+
+fn main() -> u8 needs { std.sys.Host } {
+    let all = std.os.args()
+    let text = false
+    for a in all { if a == "--text" { text = true } }
+    let bad: u8 = 0
+    for a in all {
+        if a.starts_with("--") { continue }
+        let b = try { std.sys.Fs.read(a)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("$a: can't be read"); return 2u8 } }
+        let t = std.perf.now_ns()
+        try {
+            let d = materialx.Document.read(b) { _n => Option<Vec<u8>>.None }?
+            let names = d.materials()
+            if names.len() == 0 { names.push("") }
+            for n in names {
+                let m = materialx.Document.read(b) { _n => Option<Vec<u8>>.None }?.material(n, [])?
+                let ms = (std.perf.now_ns() - t).to_f64() / 1000000.0
+                std.sys.Stdio.eprintln("$a ${m.name}: flags ${m.flags}, ${m.words.len()} words, ${m.images.len()} images, ${if m.graph is .Some(g) { "graph of ${g.pixel.len()}, ${g.data.len()} numbers" } else { "no graph" }}, $ms ms")
+                for x in m.notes { std.sys.Stdio.eprintln("  $x") }
+                if text { for w in m.words { std.sys.Stdio.eprintln("  ${w.0} ${f32.from_bits(w.1)}") }; if m.graph is .Some(g) { std.sys.Stdio.eprintln("${g.helpers}${g.pixel}--- ray\n${g.ray}") } }
+                t = std.perf.now_ns()
+            }
+        } catch { materialx.Bad.Text { at, what } => { std.sys.Stdio.eprintln("$a: $what (byte $at)"); bad = 1 }, materialx.Bad.Material(n) => { std.sys.Stdio.eprintln("$a: no material \"$n\""); bad = 1 } }
+    }
+    bad
+}

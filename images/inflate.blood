@@ -1,0 +1,791 @@
+namespace blood_images
+
+/// Inflate (RFC 1950/1951), tuned for PNG scanlines: up to three literals per table lookup.
+///
+/// Table entries: bits 0-5 how many bits to skip, lowest because the next lookup waits for them, 6-7 number of literals.
+/// With literals, bits 8-31 are their bytes, the first one lowest. Without, bits 30-31 are the kind:
+/// 1 length or distance (8-22 base, 23-26 length of the code; bits 0-5 also count the extra bits),
+/// 2 longer code (8-29 offset of its 8 or 32 entries), 3 end of block, or invalid with bit 8.
+priv const LIT_BITS: u64 = 12
+priv const DIST_BITS: u64 = 10
+priv const LIT_MASK: u64 = 4095
+priv const DIST_MASK: u64 = 1023
+priv const FAILED: u32 = 0xffffffff
+priv const NONE: u64 = 0xffffffffffffffff
+priv const INVALID: u32 = 0xc0000100
+priv const END: u32 = 0xc0000000
+
+priv const LEN_BASE: [u16; 32] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258, 0, 0, 0]
+priv const LEN_EXTRA: [u8; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0, 0, 0, 0]
+priv const DIST_BASE: [u16; 32] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577, 0, 0]
+priv const ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+/// Row d repeats the first d bytes over 16.
+priv const REPEAT: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+    0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0,
+    0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3,
+    0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0,
+    0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3,
+    0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1,
+    0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 1, 2, 3, 4,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0, 1,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0,
+]
+
+@inline(always)
+@overflow(wrap)
+priv fn reversed(code: u32, len: u32) -> u64 {
+    let r: u32 = 0
+    let c = code
+    for _ in 0..len.to_u64() { r = (r << 1) | (c & 1); c = c >> 1 }
+    r.to_u64()
+}
+
+@overflow(wrap)
+priv fn symbol_entry(s: u32, l: u32, dist: bool) -> u32 {
+    let i = s.to_u64()
+    if dist {
+        if s > 29 { return INVALID | l }
+        let extra: u32 = if s < 4 { 0 } else { (s >> 1) - 1 }
+        return (1u32 << 30) | (DIST_BASE[i].to_u32() << 8) | (l << 23) | (l + extra)
+    }
+    if s < 256 { return (s << 8) | 64 | l }
+    if s == 256 { return END | l }
+    if s > 285 { return INVALID | l }
+    (1u32 << 30) | (LEN_BASE[i - 257].to_u32() << 8) | (l << 23) | (l + LEN_EXTRA[i - 257].to_u32())
+}
+
+/// Build a decoding table. False when the code is over-subscribed, or incomplete with more than one symbol.
+@overflow(wrap)
+priv fn build(lengths: [u8], mut table: [u32], bits: u64, dist: bool) -> bool {
+    let count = [0u32; 16]
+    let used: u32 = 0
+    for l in lengths { if l > 0u8 { count[l.to_u64()] += 1; used += 1 } }
+    let next = [0u32; 16]
+    let code: u32 = 0
+    let space: u32 = 0
+    for b in 1..16u64 {
+        code = (code + count[b - 1]) << 1
+        next[b] = code
+        space += count[b] << (15 - b.to_u32())
+    }
+    if space > 32768 { return false }
+    if space < 32768 && used > 1 { return false }
+    let size: u64 = 1 << bits
+    let sub: u64 = 15 - bits
+    let free = size
+    for i in 0..size { table[i] = INVALID }
+    for s in 0..lengths.len() {
+        let l = lengths[s].to_u64()
+        if l == 0 { continue }
+        let r = reversed(next[l], l.to_u32())
+        next[l] += 1
+        let e = symbol_entry(s.to_u32(), l.to_u32(), dist)
+        if l <= bits {
+            let step: u64 = 1 << l
+            let i = r
+            while i < size { table[i] = e; i += step }
+        } else {
+            let head = r & (size - 1)
+            if (table[head] >> 30) != 2 {
+                table[head] = (2u32 << 30) | (free.to_u32() << 8)
+                for i in 0..(1u64 << sub) { table[free + i] = INVALID }
+                free += 1 << sub
+            }
+            let at = ((table[head] >> 8) & 0x3fffff).to_u64()
+            let i = r >> bits
+            while i < (1u64 << sub) { table[at + i] = e; i += 1u64 << (l - bits) }
+        }
+    }
+    if !dist {
+        // Join short literals. Going down, table[i >> length] is still a single entry or a finished
+        // one; only single ones are joined, so go through a copy of the singles' fields.
+        let i = size
+        while i > 0 {
+            i -= 1
+            let a = table[i]
+            if (a & 192) == 0 { continue }
+            let la = (a & 63).to_u64()
+            let b = table[i >> la]
+            if i >> la == i || (b & 192) == 0 { continue }
+            // `b` was visited later or not at all (i >> la < i), so it is still single.
+            let lb = (b & 63).to_u64()
+            if la + lb > bits { continue }
+            let two = (a & 0xff00) | ((b & 0xff00) << 8)
+            let c = table[i >> (la + lb)]
+            let lc = (c & 63).to_u64()
+            if i >> (la + lb) < i && (c & 192) != 0 && la + lb + lc <= bits {
+                table[i] = two | ((c & 0xff00) << 16) | 192 | (la + lb + lc).to_u32()
+            } else {
+                table[i] = two | 128 | (la + lb).to_u32()
+            }
+        }
+    }
+    true
+}
+
+/// A read position. `ip * 8 - have` is the next unread bit.
+@derive(Copy)
+priv struct At { ip: u64, acc: u64, have: u64 }
+
+@inline(always)
+@overflow(wrap)
+priv fn refill(src: [u8], mut a: At) {
+    a.acc |= std.bytes.load_u64_le(src, a.ip) << a.have
+    a.ip += (63 - a.have) >> 3
+    a.have |= 56
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn take(mut a: At, n: u64) -> u64 {
+    let v = a.acc & ((1u64 << n) - 1)
+    a.acc = a.acc >> n
+    a.have -= n
+    v
+}
+
+@overflow(wrap)
+priv fn at_bit(src: [u8], bit: u64) -> At {
+    let a = At { ip: bit >> 3, acc: 0, have: 0 }
+    refill(src, mut a)
+    let _ = take(mut a, bit & 7)
+    a
+}
+
+/// Read a dynamic block's code lengths and build both tables. `a` is just past the 3 header bits.
+@overflow(wrap)
+priv fn dynamic(src: [u8], n: u64, mut a: At, mut lit: [u32], mut dist: [u32]) -> bool {
+    if a.ip > n + 8 { return false }
+    refill(src, mut a)
+    let nl = take(mut a, 5) + 257
+    let nd = take(mut a, 5) + 1
+    let nc = take(mut a, 4) + 4
+    if nl > 286 || nd > 30 { return false }
+    let cl = [0u8; 19]
+    let count = [0u32; 8]
+    let space: u32 = 0
+    for i in 0..nc {
+        if a.have < 3 { refill(src, mut a) }
+        let l = take(mut a, 3)
+        cl[ORDER[i].to_u64()] = l.to_u8()
+        if l > 0 { count[l] += 1; space += 128u32 >> l.to_u32() }
+    }
+    if space != 128 { return false }
+    let map = [0u8; 128]
+    let next = [0u32; 8]
+    let code: u32 = 0
+    for b in 1..8u64 { code = (code + count[b - 1]) << 1; next[b] = code }
+    for s in 0..19u64 {
+        let l = cl[s].to_u64()
+        if l == 0 { continue }
+        let k = reversed(next[l], l.to_u32())
+        next[l] += 1
+        while k < 128 { map[k] = (s | (l << 5)).to_u8(); k += 1u64 << l }
+    }
+    let lens = [0u8; 320]
+    let prev: u8 = 0
+    let i: u64 = 0
+    while i < nl + nd {
+        if a.ip > n + 8 { return false }
+        refill(src, mut a)
+        let e = map[a.acc & 127].to_u64()
+        let _ = take(mut a, e >> 5)
+        let s = e & 31
+        if s < 16 { prev = s.to_u8(); lens[i] = prev; i += 1; continue }
+        let run: u64 = 0
+        if s == 16 { if i == 0 { return false }; run = 3 + take(mut a, 2) }
+        else if s == 17 { prev = 0u8; run = 3 + take(mut a, 3) }
+        else { prev = 0u8; run = 11 + take(mut a, 7) }
+        if i + run > nl + nd { return false }
+        for k in 0..run { lens[i + k] = prev }
+        i += run
+    }
+    if lens[256] == 0u8 { return false }
+    build(lens[0..nl], mut lit, LIT_BITS, false) && build(lens[nl..nl + nd], mut dist, DIST_BITS, true)
+}
+
+/// Repeat what lies `d` units back for `n` units (bytes, or 16-bit when `wide`). Writes up to 31 bytes past the end.
+@inline(always)
+@overflow(wrap)
+priv fn copy(mut out: [u8], to_unit: u64, back: u64, units: u64, wide: bool) {
+    let shift: u64 = if wide { 1 } else { 0 }
+    let at = to_unit << shift
+    let d = back << shift
+    let end = at + (units << shift)
+    if d >= 16 {
+        while at < end {
+            std.simd.u8x16.store(std.simd.u8x16.load(out, at - d), mut out, at)
+            at += 16
+        }
+    } else {
+        let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(out, at - d), std.simd.u8x16.load(REPEAT, d * 16))
+        let step = 16 - 16 % d
+        while at < end {
+            std.simd.u8x16.store(v, mut out, at)
+            at += step
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn literals(mut out: [u8], op: u64, e: u32, wide: bool) {
+    if wide {
+        let v = std.simd.u32x4.from_array([((e >> 8) & 255) | (e & 0xff0000), e >> 24, 0, 0])
+        std.simd.u32x4.store(v, mut out, op * 2)
+    } else {
+        std.simd.u32x4.store(std.simd.u32x4.splat(e >> 8), mut out, op)
+    }
+}
+
+@inline(always)
+priv fn splits_here(header: u64) -> bool { (header & 7) == 4 }
+
+/// Decode blocks from `a` until the final one, or until a non-final dynamic block starts at or after bit
+/// `stop`. Writes units from `from` up to `limit`; copies may reach back to unit 0. Returns the end, or
+/// `NONE`. Afterwards `a` is where decoding stopped and `ended` tells whether the stream ended.
+/// With `pausing` it also returns once `mark` units are there. `inside` (0 no, 1 yes, 2 in the final block) says
+/// whether that was within a block; the next call then goes on with the same tables.
+@inline(always)
+@overflow(wrap)
+priv fn decode(src: [u8], n: u64, mut a: At, stop: u64, mut out: [u8], from: u64, limit: u64, wide: bool, mut ended: bool, mut lit: [u32], mut dist: [u32], pausing: bool, mark: u64, mut inside: u32) -> u64 {
+    let op = from
+    loop {
+        if pausing && op >= mark { return op }
+        if a.ip > n + 8 { return NONE }
+        let last: u64 = 0
+        let kind: u64 = 4
+        if pausing && inside != 0 {
+            last = (inside - 1).to_u64()
+            inside = 0
+        } else {
+            refill(src, mut a)
+            if a.ip * 8 - a.have >= stop && splits_here(a.acc) { return op }
+            last = take(mut a, 1)
+            kind = take(mut a, 2)
+        }
+        if kind == 3 { return NONE }
+        if kind == 0 {
+            let ip = a.ip - (a.have >> 3)
+            if ip + 4 > n { return NONE }
+            let head = std.bytes.load_u32_le(src, ip)
+            if (head & 0xffff) != ((head >> 16) ^ 0xffff) { return NONE }
+            let m = (head & 0xffff).to_u64()
+            ip += 4
+            if ip + m > n || op + m > limit { return NONE }
+            if wide { for i in 0..m { out[(op + i) * 2] = src[ip + i]; out[(op + i) * 2 + 1] = 0u8 } }
+            else { for i in 0..m { out[op + i] = src[ip + i] } }
+            op += m
+            a = At { ip: ip + m, acc: 0, have: 0 }
+        } else {
+            if kind == 1 {
+                let lens = [8u8; 288]
+                for i in 144..256u64 { lens[i] = 9u8 }
+                for i in 256..280u64 { lens[i] = 7u8 }
+                if !build(lens, mut lit, LIT_BITS, false) { return NONE }
+                let lens = [5u8; 32]
+                if !build(lens, mut dist, DIST_BITS, true) { return NONE }
+            } else if kind == 2 && !dynamic(src, n, mut a, mut lit, mut dist) { return NONE }
+            let ip = a.ip
+            let acc = a.acc
+            let have = a.have
+            loop {
+                if pausing && op >= mark {
+                    if op > limit { return NONE }
+                    a = At { ip, acc, have }
+                    inside = 1 + last.to_u32()
+                    return op
+                }
+                if ip > n + 8 { return NONE }
+                acc |= std.bytes.load_u64_le(src, ip) << have; ip += (63 - have) >> 3; have |= 56
+                let e = lit[acc & LIT_MASK]
+                // Up to four lookups of at most 12 bits fit before the next refill, then a copy needs 48.
+                if (e & 192) != 0 {
+                    literals(mut out, op, e, wide)
+                    op += ((e >> 6) & 3).to_u64()
+                    let l = (e & 63).to_u64()
+                    acc = acc >> l; have -= l
+                    e = lit[acc & LIT_MASK]
+                    if (e & 192) != 0 {
+                        literals(mut out, op, e, wide)
+                        op += ((e >> 6) & 3).to_u64()
+                        let l = (e & 63).to_u64()
+                        acc = acc >> l; have -= l
+                        e = lit[acc & LIT_MASK]
+                        if (e & 192) != 0 {
+                            literals(mut out, op, e, wide)
+                            op += ((e >> 6) & 3).to_u64()
+                            let l = (e & 63).to_u64()
+                            acc = acc >> l; have -= l
+                            e = lit[acc & LIT_MASK]
+                            if (e & 192) != 0 {
+                                literals(mut out, op, e, wide)
+                                op += ((e >> 6) & 3).to_u64()
+                                let l = (e & 63).to_u64()
+                                acc = acc >> l; have -= l
+                                if op > limit { return NONE }
+                                continue
+                            }
+                        }
+                    }
+                    if have < 48 {
+                        if ip > n + 8 { return NONE }
+                        acc |= std.bytes.load_u64_le(src, ip) << have; ip += (63 - have) >> 3; have |= 56
+                    }
+                }
+                if (e >> 30) == 2 {
+                    e = lit[((e >> 8) & 0x3fffff).to_u64() + ((acc >> LIT_BITS) & 7)]
+                    if (e & 192) != 0 {
+                        literals(mut out, op, e, wide)
+                        op += ((e >> 6) & 3).to_u64()
+                        let l = (e & 63).to_u64()
+                        acc = acc >> l; have -= l
+                        if op > limit { return NONE }
+                        continue
+                    }
+                }
+                let l = (e & 63).to_u64()
+                if (e >> 30) == 3 {
+                    if (e & 256) != 0 { return NONE }
+                    acc = acc >> l; have -= l
+                    break
+                }
+                let len = ((e >> 8) & 0x7fff).to_u64() + ((acc & ((1u64 << l) - 1)) >> ((e >> 23) & 15).to_u64())
+                acc = acc >> l; have -= l
+                let d = dist[acc & DIST_MASK]
+                if (d >> 30) == 2 { d = dist[((d >> 8) & 0x3fffff).to_u64() + ((acc >> DIST_BITS) & 31)] }
+                if (d >> 30) != 1 { return NONE }
+                let l = (d & 63).to_u64()
+                let back = ((d >> 8) & 0x7fff).to_u64() + ((acc & ((1u64 << l) - 1)) >> ((d >> 23) & 15).to_u64())
+                acc = acc >> l; have -= l
+                if back > op || op + len > limit { return NONE }
+                copy(mut out, op, back, len, wide)
+                op += len
+            }
+            if op > limit { return NONE }
+            a = At { ip, acc, have }
+        }
+        if last == 1 { ended = true; return op }
+    }
+}
+
+/// `decode` into bytes, once for everybody.
+@inline(never)
+@overflow(wrap)
+priv fn bytes(src: [u8], n: u64, mut a: At, mut out: [u8], from: u64, limit: u64, mut ended: bool, mut lit: [u32], mut dist: [u32], mark: u64, mut inside: u32) -> u64 {
+    decode(src, n, mut a, NONE, mut out, from, limit, false, mut ended, mut lit, mut dist, true, mark, mut inside)
+}
+
+/// Inflate the zlib stream in the first `used_bytes` of `src` into `out`. `size` is the expected length.
+/// `src` needs 16 readable bytes after the stream and `out` 64 after `size`. Returns the length, or
+/// 0xffffffff for bad data. The checksum is not verified.
+@overflow(wrap)
+pub fn inflate(src: [u8], used_bytes: u32, mut out: [u8], size: u32) -> u32 {
+    let n = used_bytes.to_u64()
+    let want = size.to_u64()
+    if n < 6 || src.len() < n + 16 || out.len() < want + 64 { return FAILED }
+    if (src[0] & 15u8) != 8u8 || (src[1] & 32u8) != 0u8 { return FAILED }
+    let a = at_bit(src, 16)
+    let ended = false
+    let lit = [0u32; 6400]
+    let dist = [0u32; 2048]
+    let inside: u32 = 0
+    let op = bytes(src, n, mut a, mut out, 0, want, mut ended, mut lit, mut dist, NONE, mut inside)
+    if op != want || !ended { return FAILED }
+    size
+}
+
+/// Inflate the part of a deflate stream that starts at bit `first` (exactly there when `known`, else at the
+/// first dynamic block from there on), up to the first such block at or after bit `stop`. `out` holds 16-bit
+/// units: 32768 placeholders (0x8000 | index into the unknown history), then the data, where copies from
+/// before the start leave placeholders. `result`: data units, start bit, end bit, whether the stream ended.
+@overflow(wrap)
+pub fn inflate_part(src: [u8], used_bytes: u32, first: u32, known: u32, stop: u32, mut out: [u8], mut result: [u32]) -> u32 {
+    let n = used_bytes.to_u64()
+    if src.len() < n + 16 || out.len() < 65536 + 128 || result.len() < 4 { return FAILED }
+    let limit = (out.len() - 64) / 2
+    for i in 0..32768u64 { out[i * 2] = (i & 255).to_u8(); out[i * 2 + 1] = (128 | (i >> 8)).to_u8() }
+    let bit = first.to_u64()
+    let end = n * 8
+    let lit = [0u32; 6400]
+    let dist = [0u32; 2048]
+    let inside: u32 = 0
+    while bit < end {
+        let a = at_bit(src, bit)
+        if known == 0 {
+            // Cheap rejections first: header 100, then the two counts. `dynamic` checks the rest.
+            if !splits_here(a.acc) || ((a.acc >> 3) & 31) > 29 || ((a.acc >> 8) & 31) > 29 { bit += 1; continue }
+        }
+        let ended = false
+        let op = decode(src, n, mut a, if stop == 0 { NONE } else { stop.to_u64() }, mut out, 32768, limit, true, mut ended, mut lit, mut dist, false, 0, mut inside)
+        if op != NONE {
+            result[0] = (op - 32768).to_u32()
+            result[1] = bit.to_u32()
+            result[2] = (a.ip * 8 - a.have).to_u32()
+            result[3] = if ended { 1 } else { 0 }
+            return 0
+        }
+        if known != 0 { return FAILED }
+        bit += 1
+    }
+    FAILED
+}
+
+/// Turn `units` 16-bit units into bytes, filling placeholders from the 32768 bytes of `history`.
+@overflow(wrap)
+pub fn resolve(from: [u8], units: u32, history: [u8], mut to: [u8]) -> u32 {
+    let n = units.to_u64()
+    if from.len() < n * 2 || history.len() < 32768 || to.len() < n { return FAILED }
+    let pick = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 0, 2, 4, 6, 8, 10, 12, 14])
+    let i: u64 = 0
+    while i < n {
+        if i + 24 <= n {
+            let any = std.bytes.load_u64_le(from, i * 2) | std.bytes.load_u64_le(from, i * 2 + 8) | std.bytes.load_u64_le(from, i * 2 + 16) | std.bytes.load_u64_le(from, i * 2 + 24)
+            if (any & 0x8000800080008000) == 0 {
+                std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(from, i * 2), pick), mut to, i)
+                std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(from, i * 2 + 16), pick), mut to, i + 8)
+                i += 16
+                continue
+            }
+        }
+        let stop = if i + 16 <= n { i + 16 } else { n }
+        while i < stop {
+            let hi = from[i * 2 + 1].to_u64()
+            let lo = from[i * 2].to_u64()
+            to[i] = if hi >= 128 { history[((hi & 127) << 8) | lo] } else { from[i * 2] }
+            i += 1
+        }
+    }
+    0
+}
+
+@inline(always)
+priv fn as_bytes(v: simd<u32, 4>) -> simd<u8, 16> {
+    let t = [0u8; 16]
+    std.simd.u32x4.store(v, mut t, 0)
+    std.simd.u8x16.load(t, 0)
+}
+
+@inline(always)
+priv fn as_words(v: simd<u8, 16>) -> simd<u32, 4> {
+    let t = [0u8; 16]
+    std.simd.u8x16.store(v, mut t, 0)
+    std.simd.u32x4.load(t, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn byte_mask(f: u8, a: bool, b: bool) -> u32 {
+    let on = (a && (f == 1u8 || f == 3u8 || f == 4u8)) || (b && (f == 2u8 || f == 3u8 || f == 4u8)) || (!a && !b && f == 4u8)
+    if on { 0xffffffff } else { 0 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pixel(b: [u8], at: u64, n: u64) -> u32 {
+    if n == 4 { return std.bytes.load_u32_le(b, at) }
+    if n == 3 { return b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) }
+    if n == 2 { return b[at].to_u32() | (b[at + 1].to_u32() << 8) }
+    b[at].to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_pixel(v: u32, mut b: [u8], at: u64, n: u64) {
+    for k in 0..n { b[at + k] = ((v >> (k * 8).to_u32()) & 255).to_u8() }
+}
+
+/// The predicted bytes. m: per row, which neighbours its filter uses (x left, y above, z above left, v average).
+@inline(always)
+@overflow(wrap)
+priv fn predict(a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>, m: [simd<u8, 16>; 4], avg: bool) -> simd<u8, 16> {
+    let zero = std.simd.u8x16.splat(0u8)
+    let x = a & m[0]
+    let y = b & m[1]
+    let z = c & m[2]
+    // |y - z|, |x - z|, and |x + y - 2z| without leaving 8 bits: a difference when z lies between, else a sum
+    let yz = std.simd.u8x16.sat_sub(y, z)
+    let zy = std.simd.u8x16.sat_sub(z, y)
+    let xz = std.simd.u8x16.sat_sub(x, z)
+    let zx = std.simd.u8x16.sat_sub(z, x)
+    let pa = std.simd.u8x16.max(yz, zy)
+    let pb = std.simd.u8x16.max(xz, zx)
+    let up = std.simd.u8x16.sat_add(yz, xz)
+    let down = std.simd.u8x16.sat_add(zy, zx)
+    let pc = std.simd.u8x16.max(std.simd.u8x16.sat_sub(up, down), std.simd.u8x16.sat_sub(down, up))
+    let bc = std.simd.u8x16.select(std.simd.u8x16.max(pb, pc) == pc, y, z)
+    let least = std.simd.u8x16.min(pb, pc)
+    let p = std.simd.u8x16.select(std.simd.u8x16.max(pa, least) == least, x, bc)
+    if avg {
+        let half = std.simd.u8x16.wrapping_add(x & y, as_bytes((as_words(x ^ y) >> 1) & std.simd.u32x4.splat(0x7f7f7f7f)))
+        return std.simd.u8x16.select(m[3] == zero, p, half)
+    }
+    p
+}
+
+/// `v` with row k's pixel in front.
+@inline(always)
+priv fn front(v: simd<u8, 16>, k: u32) -> simd<u8, 16> { std.simd.u8x16.alignr(v, v, k * 4) }
+
+/// How four pixels of `n` bytes become one per word, where the bytes above a smaller pixel are zero, and back.
+@overflow(wrap)
+priv fn orders(n: u64) -> [simd<u8, 16>; 2] {
+    let apart = [255u8; 16]
+    let together = [255u8; 16]
+    for i in 0..4 { for c in 0..n { apart[i * 4 + c] = (i * n + c).to_u8(); together[i * n + c] = (i * 4 + c).to_u8() } }
+    [std.simd.u8x16.load(apart, 0), std.simd.u8x16.load(together, 0)]
+}
+
+@inline(always)
+priv fn pixels(b: [u8], at: u64, apart: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.swizzle(std.simd.u8x16.load(b, at), apart) }
+
+/// The opposite. Always writes 16 bytes: what is too much belongs to the next pixels of the row.
+@inline(always)
+priv fn put_pixels(v: simd<u8, 16>, mut b: [u8], at: u64, together: simd<u8, 16>) { std.simd.u8x16.store(std.simd.u8x16.swizzle(v, together), mut b, at) }
+
+/// Rows become columns, words at a time.
+@inline(always)
+priv fn turn(v: [simd<u8, 16>; 4]) -> [simd<u8, 16>; 4] {
+    let a = as_words(v[0])
+    let b = as_words(v[1])
+    let c = as_words(v[2])
+    let d = as_words(v[3])
+    [column(a, b, c, d, 0), column(a, b, c, d, 1), column(a, b, c, d, 2), column(a, b, c, d, 3)]
+}
+
+@inline(always)
+priv fn column(a: simd<u32, 4>, b: simd<u32, 4>, c: simd<u32, 4>, d: simd<u32, 4>, k: u64) -> simd<u8, 16> {
+    as_bytes(std.simd.u32x4.from_array([std.simd.u32x4.lane(a, k), std.simd.u32x4.lane(b, k), std.simd.u32x4.lane(c, k), std.simd.u32x4.lane(d, k)]))
+}
+
+/// Which neighbours the filters of the four rows from `at` on use, see predict().
+@inline(never)
+@overflow(wrap)
+priv fn masks(src: [u8], at: u64, g: u64) -> [simd<u8, 16>; 4] {
+    let f = [src[at], src[at + g], src[at + g * 2], src[at + g * 3]]
+    [
+        as_bytes(std.simd.u32x4.from_array([byte_mask(f[0], true, false), byte_mask(f[1], true, false), byte_mask(f[2], true, false), byte_mask(f[3], true, false)])),
+        as_bytes(std.simd.u32x4.from_array([byte_mask(f[0], false, true), byte_mask(f[1], false, true), byte_mask(f[2], false, true), byte_mask(f[3], false, true)])),
+        as_bytes(std.simd.u32x4.from_array([byte_mask(f[0], false, false), byte_mask(f[1], false, false), byte_mask(f[2], false, false), byte_mask(f[3], false, false)])),
+        as_bytes(std.simd.u32x4.from_array([if f[0] == 3u8 { 0xffffffff } else { 0 }, if f[1] == 3u8 { 0xffffffff } else { 0 }, if f[2] == 3u8 { 0xffffffff } else { 0 }, if f[3] == 3u8 { 0xffffffff } else { 0 }])),
+    ]
+}
+
+/// Near the ends of eight rows: the pixels of step `s`, one per row, where the rows have one.
+@inline(never)
+@overflow(wrap)
+priv fn step_in(src: [u8], at: u64, g: u64, s: u64, w: u64, n: u64, mut r: [u32; 8]) {
+    for k in 0..8 { if s >= k && s - k < w { r[k] = pixel(src, at + g * k + (s - k) * n, n) } }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn step_out(r: [u32; 8], mut out: [u8], o: u64, row: u64, s: u64, w: u64, n: u64) {
+    for k in 0..8 { if s >= k && s - k < w { put_pixel(r[k], mut out, o + row * k + (s - k) * n, n) } }
+}
+
+/// Eight rows at once in two groups of four. Each row is one pixel behind the row above, so that a pixel's left, upper and upper-left
+/// neighbours are always done. `from`: first of the rows in `src` (filter byte first), `o`: in `out`. Sub, Up and None are Paeth with some
+/// neighbours set to zero. A pixel waits for its left neighbour, so that a processor has time for both groups. The pixel above the second
+/// group comes from the first one's last step. The size of a pixel is no constant: a copy of all this for each took 100 KB in WebAssembly.
+@inline(always)
+@overflow(wrap)
+priv fn eight_rows(src: [u8], from: u64, mut out: [u8], o: u64, w: u64, n: u64, avg: bool, top: bool) {
+    let row = w * n
+    let g = row + 1
+    let order = orders(n)
+    let apart = order[0]
+    let together = order[1]
+    let m = masks(src, from, g)
+    let m2 = masks(src, from + g * 4, g)
+    let a = std.simd.u8x16.splat(0u8)
+    let c = a
+    let a2 = a
+    let c2 = a
+    let s: u64 = 0
+    while s < w + 7 {
+        // away from the ends, four steps read and write whole vectors: four pixels of every row, turned so that a vector has one of each
+        while s >= 7 && s + 20 < w {
+            let i = from + 1 + s * n
+            let d = g - n
+            let r = turn([pixels(src, i, apart), pixels(src, i + d, apart), pixels(src, i + d * 2, apart), pixels(src, i + d * 3, apart)])
+            let r2 = turn([pixels(src, i + d * 4, apart), pixels(src, i + d * 5, apart), pixels(src, i + d * 6, apart), pixels(src, i + d * 7, apart)])
+            let up = if top { std.simd.u8x16.splat(0u8) } else { pixels(out, o - row + s * n, apart) }
+
+            let b0 = std.simd.u8x16.alignr(front(up, 1), a, 12)
+            let e0 = std.simd.u8x16.alignr(a, a2, 12)
+            let a0 = std.simd.u8x16.wrapping_add(r[0], predict(a, b0, c, m, avg))
+            let f0 = std.simd.u8x16.wrapping_add(r2[0], predict(a2, e0, c2, m2, avg))
+            let b1 = std.simd.u8x16.alignr(front(up, 2), a0, 12)
+            let e1 = std.simd.u8x16.alignr(a0, f0, 12)
+            let a1 = std.simd.u8x16.wrapping_add(r[1], predict(a0, b1, b0, m, avg))
+            let f1 = std.simd.u8x16.wrapping_add(r2[1], predict(f0, e1, e0, m2, avg))
+            let b2 = std.simd.u8x16.alignr(front(up, 3), a1, 12)
+            let e2 = std.simd.u8x16.alignr(a1, f1, 12)
+            let a2_ = std.simd.u8x16.wrapping_add(r[2], predict(a1, b2, b1, m, avg))
+            let f2 = std.simd.u8x16.wrapping_add(r2[2], predict(f1, e2, e1, m2, avg))
+            let b3 = std.simd.u8x16.alignr(up, a2_, 12)
+            let e3 = std.simd.u8x16.alignr(a2_, f2, 12)
+            a = std.simd.u8x16.wrapping_add(r[3], predict(a2_, b3, b2, m, avg))
+            a2 = std.simd.u8x16.wrapping_add(r2[3], predict(f2, e3, e2, m2, avg))
+            c = b3
+            c2 = e3
+
+            let t = turn([a0, a1, a2_, a])
+            let u = turn([f0, f1, f2, a2])
+            let q = o + s * n
+            let e = row - n
+            put_pixels(t[0], mut out, q, together)
+            put_pixels(t[1], mut out, q + e, together)
+            put_pixels(t[2], mut out, q + e * 2, together)
+            put_pixels(t[3], mut out, q + e * 3, together)
+            put_pixels(u[0], mut out, q + e * 4, together)
+            put_pixels(u[1], mut out, q + e * 5, together)
+            put_pixels(u[2], mut out, q + e * 6, together)
+            put_pixels(u[3], mut out, q + e * 7, together)
+            s += 4
+        }
+        let r = [0u32; 8]
+        step_in(src, from + 1, g, s, w, n, mut r)
+        let up: u32 = if !top && s < w { pixel(out, o - row + s * n, n) } else { 0 }
+        let b = std.simd.u8x16.alignr(as_bytes(std.simd.u32x4.splat(up)), a, 12)
+        let b2 = std.simd.u8x16.alignr(a, a2, 12)
+        a = std.simd.u8x16.wrapping_add(as_bytes(std.simd.u32x4.from_array([r[0], r[1], r[2], r[3]])), predict(a, b, c, m, avg))
+        a2 = std.simd.u8x16.wrapping_add(as_bytes(std.simd.u32x4.from_array([r[4], r[5], r[6], r[7]])), predict(a2, b2, c2, m2, avg))
+        c = b
+        c2 = b2
+        let d = std.simd.u32x4.to_array(as_words(a))
+        let d2 = std.simd.u32x4.to_array(as_words(a2))
+        step_out([d[0], d[1], d[2], d[3], d2[0], d2[1], d2[2], d2[3]], mut out, o, row, s, w, n)
+        s += 1
+    }
+}
+
+@overflow(wrap)
+priv fn rows_of(src: [u8], from: u64, w: u64, h: u64, n: u64, mut out: [u8], o: u64, first: bool) {
+    let row = w * n
+    let y: u64 = 0
+    while y + 8 <= h {
+        let at = from + y * (row + 1)
+        let avg = false
+        for k in 0..8 { if src[at + (row + 1) * k] == 3u8 { avg = true } }
+        if avg { eight_rows(src, at, mut out, o + y * row, w, n, true, first && y == 0) } else { eight_rows(src, at, mut out, o + y * row, w, n, false, first && y == 0) }
+        y += 8
+    }
+    while y < h {
+        let at = from + y * (row + 1)
+        let above = !first || y > 0
+        let q = o + y * row
+        let f = src[at]
+        for i in 0..row {
+            let a: i32 = if i >= n && f != 2u8 { out[q + i - n].to_i32() } else { 0 }
+            let b: i32 = if above && f != 1u8 { out[q - row + i].to_i32() } else { 0 }
+            let c: i32 = if above && i >= n { out[q - row + i - n].to_i32() } else { 0 }
+            let p: i32 = 0
+            if f == 1u8 { p = a }
+            if f == 2u8 { p = b }
+            if f == 3u8 { p = (a + b) >> 1 }
+            if f == 4u8 {
+                let pa = if b > c { b - c } else { c - b }
+                let pb = if a > c { a - c } else { c - a }
+                let e = a + b - c - c
+                let pc = if e < 0 { 0 - e } else { e }
+                p = if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+            }
+            out[q + i] = ((src[at + 1 + i].to_i32() + p) & 255).to_u8()
+        }
+        y += 1
+    }
+}
+
+/// false: a row has a filter that doesn't exist
+@overflow(wrap)
+priv fn unfilter_rows(src: [u8], from: u64, w: u64, h: u64, n: u64, mut out: [u8], o: u64, first: bool) -> bool {
+    let y: u64 = 0
+    while y < h { if src[from + y * (w * n + 1)] > 4u8 { return false }; y += 1 }
+    rows_of(src, from, w, h, n, mut out, o, first)
+    true
+}
+
+/// Undo the PNG row filters: `h` rows of a filter byte and `w` pixels of `n` bytes -> rows without filter bytes.
+@overflow(wrap)
+pub fn unfilter(src: [u8], w: u32, h: u32, n: u32, mut out: [u8]) -> u32 {
+    let W = w.to_u64()
+    let H = h.to_u64()
+    let N = n.to_u64()
+    if W == 0 || W > 65536 || H > 65536 || N == 0 || N > 4 || src.len() < (W * N + 1) * H + 4 || out.len() < W * N * H + 4 { return FAILED }
+    if unfilter_rows(src, 0, W, H, N, mut out, 0, true) { 0 } else { FAILED }
+}
+
+/// The next rows of a PNG, so that everything on the way stays in the CPU cache. `src`: the zlib stream in the first
+/// `used_bytes`, 16 more readable. `win`: at least 32768 + 65536 + 1024 bytes, 5 rows and a chunk. `rows`: as long as `win` and
+/// one row. `state`: 16 words, zero before the first call; `lit` and `dist`: 6400 and 2048 words that stay between calls. Returns how many rows now lie in `rows` after its
+/// first row, 0 after the last, or 0xffffffff for bad data.
+@overflow(wrap)
+pub fn png_rows(src: [u8], used_bytes: u32, w: u32, h: u32, n: u32, mut win: [u8], mut rows: [u8], mut state: [u32], mut lit: [u32], mut dist: [u32]) -> u32 {
+    let len = used_bytes.to_u64()
+    let W = w.to_u64()
+    let H = h.to_u64()
+    let N = n.to_u64()
+    let row = W * N
+    if W == 0 || W > 65536 || H > 65536 || N == 0 || N > 4 || state.len() < 16 || lit.len() < 6400 || dist.len() < 2048 || len < 6 || src.len() < len + 16 { return FAILED }
+    if win.len() < 32768 + 65536 + 1024 + (row + 1) * 5 || rows.len() < win.len() + row { return FAILED }
+    let mark = win.len() - 65536 - 1024
+    let a = At { ip: state[0].to_u64(), have: state[1].to_u64(), acc: state[2].to_u64() | (state[3].to_u64() << 32) }
+    let op = state[4].to_u64()
+    let at = state[5].to_u64()
+    let y = state[6].to_u64()
+    let inside = state[7]
+    let ended = state[8] != 0
+    if y >= H { return 0 }
+    if a.ip == 0 {
+        if (src[0] & 15u8) != 8u8 || (src[1] & 32u8) != 0u8 { return FAILED }
+        a = at_bit(src, 16)
+    }
+    if a.ip > len + 16 || a.have > 63 || op > win.len() || at > op { return FAILED }
+    if y > 0 {
+        // the last row goes in front: the next one refers to it
+        let last = state[9].to_u64() * row
+        if last + row > rows.len() { return FAILED }
+        let i: u64 = 0
+        while i + 16 <= row { std.simd.u8x16.store(std.simd.u8x16.load(rows, last + i), mut rows, i); i += 16 }
+        while i < row { rows[i] = rows[last + i]; i += 1 }
+    }
+    // room: keep the history and what is not used yet
+    if at > 0 {
+        let keep = if op > 32768 && op - 32768 < at { op - 32768 } else if op > 32768 { at } else { 0 }
+        if keep >= 16 {
+            let i = keep
+            while i < op { std.simd.u8x16.store(std.simd.u8x16.load(win, i), mut win, i - keep); i += 16 }
+            op -= keep
+            at -= keep
+        }
+    }
+    if !ended {
+        op = bytes(src, len, mut a, mut win, op, win.len() - 64, mut ended, mut lit, mut dist, mark, mut inside)
+        if op == NONE { return FAILED }
+    }
+    let have = (op - at) / (row + 1)
+    if have > H - y { return FAILED }
+    if ended && (have != H - y || at + have * (row + 1) != op) { return FAILED }
+    if !ended {
+        // eight at a time, or four; the last ones wait for the end of the stream
+        have = have & (if have >= 8 { 0xfffffffffffffff8 } else { 0xfffffffffffffffc })
+        if have == 0 { return FAILED }
+    }
+    if !unfilter_rows(win, at, W, have, N, mut rows, row, y == 0) { return FAILED }
+    state[9] = have.to_u32()
+    at += have * (row + 1)
+    y += have
+    state[0] = a.ip.to_u32(); state[1] = a.have.to_u32(); state[2] = (a.acc & 0xffffffff).to_u32(); state[3] = (a.acc >> 32).to_u32()
+    state[4] = op.to_u32(); state[5] = at.to_u32(); state[6] = y.to_u32(); state[7] = inside; state[8] = if ended { 1 } else { 0 }
+    have.to_u32()
+}

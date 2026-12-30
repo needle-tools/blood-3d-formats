@@ -1,0 +1,358 @@
+namespace blood_gltf
+
+// The part of the plan that files with animations have at its end. The GPU doesn't get it. An animation changes values, which start out as the file has them.
+// Rules turn the values into words of the plan. Everything that moves comes parents first, so that one pass over the nodes is enough. web/animate.js of blood-renderer does all of this.
+//
+// Word 41 of the head is the first word of a table: first word and number of entries of
+//  0 clips: first byte and length of the name in the text, first channel, channels
+//  1 channels: rows of the times and of the values in list 2, how to get from one key to the next (0 step, 1 linear, 2 cubic, plus 4 for rotations), first value, values
+//  2 accessors: 13 words as for sparse ones, then values of one, and type | normalized << 16
+//  3 values
+//  4 rules: kind, first value, word of the plan, how many
+//  5 nodes that move: number, that of the parent or NONE, first of ten values (translation, rotation, scale) or NONE, then the matrix if there are no values
+//  6 instances that move: row of the crowd, node
+//  7 lights that move: number, node
+//  8 draws that move: number, middle before any node
+
+/// What an animation changes, except nodes. `index` is a word of the materials, or the number of a light.
+@derive(Copy)
+priv struct Prop { kind: u32, index: u64, words: u64, at: u32 }
+
+// kinds of rules
+priv const AS_IS: u32 = 0
+priv const TRANSFORM: u32 = 1 // offset, scale, rotation of a texture
+priv const GLOW: u32 = 2 // colour, strength
+priv const BRUSH: u32 = 3 // strength, rotation
+priv const WEIGHTS: u32 = 4 // one in eight words
+priv const LAMP: u32 = 5 // colour, intensity, range, outer and inner angle
+priv const LENS: u32 = 6 // of a camera, as it is
+priv const VEIL: u32 = 7 // whether a node is visible
+
+/// Words of an accessor and of a node that moves.
+priv const KEYS: u64 = 15
+priv const MOVING: u64 = 19
+
+priv struct Motion { hides: bool, names: Vec<u8>, clips: Vec<u32>, channels: Vec<u32>, keys: Vec<u32>, key_of: Vec<u32>, values: Vec<u32>, rules: Vec<u32>, nodes: Vec<u32>, owners: Vec<u32>, lamps: Vec<u32>, middles: Vec<u32>, trs: Vec<u32>, weights: Vec<u32>, props: Vec<Prop>, own: u64, moves: bool }
+
+/// Where values go: first one, how many, whether they are a rotation.
+@derive(Copy)
+priv struct Goal { at: u32, size: u64, turn: bool }
+
+priv fn still() -> Motion {
+    Motion { hides: false, names: Vec.new<u8>(), clips: Vec.new<u32>(), channels: Vec.new<u32>(), keys: Vec.new<u32>(), key_of: Vec.new<u32>(), values: Vec.new<u32>(), rules: Vec.new<u32>(), nodes: Vec.new<u32>(), owners: Vec.new<u32>(), lamps: Vec.new<u32>(), middles: Vec.new<u32>(), trs: Vec.new<u32>(), weights: Vec.new<u32>(), props: Vec.new<Prop>(), own: 0, moves: false }
+}
+
+/// First value of what an animation does to a node, or NONE.
+priv fn Motion.trs_of(m: Motion, node: u64) -> u32 { if node < m.trs.len() { m.trs[node] } else { NONE } }
+fn Motion.weights_of(m: Motion, node: u64) -> u32 { if node < m.weights.len() { m.weights[node] } else { NONE } }
+
+/// Whether an animation changes this property. Then a material needs the code for it, even if it starts at zero.
+fn Motion.live(m: Motion, kind: u32, index: u64) -> bool {
+    for i in 0..m.props.len() { if m.props[i].kind == kind && m.props[i].index == index { return true } }
+    false
+}
+
+/// The values of a property, new ones if no animation had it before. The caller fills them.
+fn Motion.prop(mut m: Motion, kind: u32, index: u64, words: u64) -> Goal {
+    for i in 0..m.props.len() { let p = m.props[i]; if p.kind == kind && p.index == index { return Goal { at: p.at, size: words, turn: false } } }
+    let at = m.values.len().to_u32()
+    for k in 0..words { m.values.push(0) }
+    m.props.push(Prop { kind, index, words, at })
+    if kind == VEIL { m.hides = true }
+    if kind != LAMP && kind != LENS { m.rules.push(kind); m.rules.push(at); m.rules.push(index.to_u32()); m.rules.push(words.to_u32()) }
+    Goal { at, size: words, turn: false }
+}
+
+/// Some of the values of a goal.
+@overflow(wrap)
+fn Goal.part(g: Goal, from: u64, size: u64) -> Option<Goal> { .Some(Goal { at: g.at + from.to_u32(), size, turn: false }) }
+
+@overflow(wrap)
+priv fn index_of(s: str) -> Option<u64> {
+    let n: u64 = 0
+    if s.len() == 0 || s.len() > 9 { return .None }
+    for i in 0..s.len() { let c = s.byte(i).to_u64(); if c < 48 || c > 57 { return .None }; n = n * 10 + c - 48 }
+    .Some(n)
+}
+
+/// Where the parts of a pointer start, and one more at the end. str.split and str.ends_with would make gltf.wasm 40 KB larger.
+@overflow(wrap)
+priv fn cuts(pointer: str) -> Vec<u64> {
+    let r: Vec<u64> = Vec.with_capacity<u64>(12)
+    r.push(0)
+    for i in 0..pointer.len() { if pointer.byte(i) == 47 { r.push(i + 1) } }
+    r.push(pointer.len() + 1)
+    r
+}
+@overflow(wrap)
+priv fn piece(pointer: str, c: Vec<u64>, i: u64) -> view str from { pointer } { pointer[c[i]..c[i + 1] - 1] }
+
+/// The weights of a mesh: they count for all nodes that have it and no weights of their own. Those share their values
+@overflow(wrap)
+priv fn Builder.mesh_goal(mut b: Builder, doc: std.json.Value, mesh: u64) -> Option<Goal> {
+    let r: Option<Goal> = .None
+    for i in 0..b.motion.trs.len() { if item(doc, "nodes", i) is .Some(q) { if number_or(q, "mesh", NONE.to_u64()) == mesh && length(q, "weights") == 0 {
+        if r is .Some(g) { if b.motion.weights[i] == NONE { b.motion.weights[i] = g.at } } else { r = Builder.node_goal(mut b, doc, i, "weights") }
+    } } }
+    r
+}
+/// Translation, rotation and scale of a matrix. What is skewed has none that are right
+@overflow(wrap)
+priv fn apart(m: [f32; 16]) -> [f32; 10] {
+    let r = [0.0f32; 10]
+    let c = m
+    for k in 0..3u64 {
+        r[k] = m[12 + k]
+        r[7 + k] = (m[k * 4] * m[k * 4] + m[k * 4 + 1] * m[k * 4 + 1] + m[k * 4 + 2] * m[k * 4 + 2]).sqrt()
+    }
+    if m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) + m[8] * (m[1] * m[6] - m[2] * m[5]) < 0.0 { r[7] = 0.0 - r[7] }
+    for k in 0..3u64 { for l in 0..3u64 { c[k * 4 + l] = if r[7 + k] != 0.0 { m[k * 4 + l] / r[7 + k] } else if k == l { 1.0 } else { 0.0 } } }
+    // from the largest of the four, so that nothing gets divided by almost zero
+    let sizes = [1.0 + c[0] - c[5] - c[10], 1.0 - c[0] + c[5] - c[10], 1.0 - c[0] - c[5] + c[10], 1.0 + c[0] + c[5] + c[10]]
+    let q: u64 = 3
+    for k in 0..3u64 { if sizes[k] > sizes[q] { q = k } }
+    let s = (if sizes[q] > 0.0 { sizes[q] } else { 1.0 }).sqrt() * 2.0
+    let (x, y, z) = (c[6] - c[9], c[8] - c[2], c[1] - c[4])
+    let (a, d, e) = (c[1] + c[4], c[8] + c[2], c[6] + c[9])
+    let v = if q == 3 { [x, y, z, 0.0f32] } else if q == 0 { [0.0f32, a, d, x] } else if q == 1 { [a, 0.0f32, e, y] } else { [d, e, 0.0f32, z] }
+    for k in 0..4u64 { r[3 + k] = if k == q { s * 0.25 } else { v[k] / s } }
+    r
+}
+
+@overflow(wrap)
+priv fn Builder.node_goal(mut b: Builder, doc: std.json.Value, node: u64, path: str) -> Option<Goal> {
+    if node >= b.motion.trs.len() { b.notes |= BROKEN; return .None }
+    let .Some(n) = item(doc, "nodes", node) else { return .None }
+    if path == "weights" {
+        let .Some(mesh) = item(doc, "meshes", number_or(n, "mesh", NONE.to_u64())) else { b.notes |= BROKEN; return .None }
+        let .Some(p) = item(mesh, "primitives", 0) else { return .None }
+        let size = length(p, "targets")
+        if size == 0 { b.notes |= BROKEN; return .None }
+        if b.motion.weights[node] == NONE {
+            b.motion.weights[node] = b.motion.values.len().to_u32()
+            for k in 0..size { b.motion.values.push(bits(if length(n, "weights") > k { part(n, "weights", k, 0.0) } else { part(mesh, "weights", k, 0.0) })) }
+        }
+        return .Some(Goal { at: b.motion.weights[node], size, turn: false })
+    }
+    let k = if path == "translation" { 0u64 } else if path == "rotation" { 3u64 } else if path == "scale" { 7u64 } else { return .None }
+    if b.motion.trs[node] == NONE {
+        b.motion.trs[node] = b.motion.values.len().to_u32()
+        let at = b.motion.trs[node]
+        for i in 0..10u64 { b.motion.values.push(0) }
+        Motion.fill(mut b.motion, at, 3, .Some(n), "translation", 0.0)
+        Motion.fill(mut b.motion, at + 3, 4, .Some(n), "rotation", 0.0)
+        Motion.fill(mut b.motion, at + 7, 3, .Some(n), "scale", 1.0)
+        if length(n, "rotation") != 4 { b.motion.values[at.to_u64() + 6] = bits(1.0) }
+        // the parts that a clip doesn't move come from the matrix
+        if length(n, "matrix") == 16 { let ten = apart(single(local(n))); for i in 0..10u64 { b.motion.values[at.to_u64() + i] = bits(ten[i]) } }
+    }
+    .Some(Goal { at: b.motion.trs[node] + k.to_u32(), size: if k == 3 { 4 } else { 3 }, turn: k == 3 })
+}
+
+/// Whether the last parts of a pointer are these.
+@overflow(wrap)
+priv fn ends_in(pointer: str, name: str) -> bool {
+    if pointer.len() <= name.len() { return false }
+    let from = pointer.len() - name.len()
+    if pointer.byte(from - 1) != 47 { return false }
+    for i in 0..name.len() { if pointer.byte(from + i) != name.byte(i) { return false } }
+    true
+}
+
+/// The object that parts `i` to `to` of a pointer lead to.
+priv fn follow(v: std.json.Value, pointer: str, c: Vec<u64>, i: u64, to: u64) -> Option<view std.json.Value> from { v } {
+    match v.get_view(piece(pointer, c, i)) { .Some(x) => if i + 1 >= to { .Some(x) } else { follow(x, pointer, c, i + 1, to) }, .None => .None }
+}
+
+/// Properties of materials that belong to no extension, with what they belong to if that matters. Two numbers each: first word in the material, how many words.
+priv const NAMES: [str; 6] = ["metallicFactor", "roughnessFactor", "alphaCutoff", "normalTexture/scale", "occlusionTexture/strength", "baseColorFactor"]
+priv const WORDS: [u64; 12] = [8, 1, 9, 1, 7, 1, 10, 1, 11, 1, 0, 4]
+/// By slot. The others belong to extensions
+priv const TEXTURE_NAMES: [str; 5] = ["baseColorTexture", "metallicRoughnessTexture", "normalTexture", "occlusionTexture", "emissiveTexture"]
+
+/// Values at the start: what `v` has under `key`, a number or a list of them.
+@overflow(wrap)
+fn Motion.fill(mut m: Motion, at: u32, size: u64, v: Option<view std.json.Value>, key: str, other: f32) {
+    let .Some(x) = v else { for k in 0..size { m.values[at.to_u64() + k] = bits(other) }; return }
+    for k in 0..size { m.values[at.to_u64() + k] = bits(if size == 1 { real(x, key, other) } else { part(x, key, k, other) }) }
+}
+
+/// The part of a goal that `name` stands for.
+fn Goal.named(g: Goal, name: str, names: [str], sizes: [u64]) -> Option<Goal> {
+    let from: u64 = 0
+    for i in 0..names.len() { if names[i] == name { return Goal.part(g, from, sizes[i]) }; from += sizes[i] }
+    .None
+}
+
+/// What a pointer means. What belongs to an extension, that one knows
+@overflow(wrap)
+fn Builder.pointed(mut b: Builder, all: [Extension], doc: std.json.Value, pointer: str) -> Option<Goal> {
+    let c = cuts(pointer)
+    let n = c.len() - 1
+    if n < 4 || c[1] != 1 { return .None }
+    let last = n
+    for k in 1..n - 1 { if piece(pointer, c, k) == "extensions" { last = k + 1 } }
+    if last < n { return b.pointed_beyond(all, doc, pointer, c, last) }
+    let name = piece(pointer, c, n - 1)
+    let kind = piece(pointer, c, 1)
+    let .Some(i) = index_of(piece(pointer, c, 2)) else { return .None }
+    if kind == "cameras" && n == 5 {
+        let .Some(q) = item(doc, "cameras", i) else { return .None }
+        let flat = piece(pointer, c, 3) == "orthographic"
+        let .Some(v) = q.get_view(if flat { "orthographic" } else { "perspective" }) else { return .None }
+        let g = Motion.prop(mut b.motion, LENS, i, 4)
+        for k in 0..4u64 { Motion.fill(mut b.motion, g.at + k.to_u32(), 1, .Some(v), optics(flat)[k], 0.0) }
+        return Goal.named(g, name, optics(flat), [1, 1, 1, 1])
+    }
+    if kind == "meshes" && (n == 4 && name == "weights" || n == 5 && piece(pointer, c, 3) == "weights") {
+        let .Some(g) = Builder.mesh_goal(mut b, doc, i) else { return .None }
+        if n == 4 { return .Some(g) }
+        if index_of(name) is .Some(k) { if k < g.size { return Goal.part(g, k, 1) } }
+        return .None
+    }
+    if kind == "nodes" {
+        if n == 4 { return Builder.node_goal(mut b, doc, i, name) }
+        if n == 5 && piece(pointer, c, 3) == "weights" { if index_of(name) is .Some(k) { if Builder.node_goal(mut b, doc, i, "weights") is .Some(g) { if k < g.size { return Goal.part(g, k, 1) } } } }
+        return .None
+    }
+    if kind != "materials" { return .None }
+    let .Some(m) = item(doc, "materials", i) else { return .None }
+    let at = i * MATERIAL
+    if name == "emissiveFactor" { return glow_goal(mut b, all, doc, pointer) }
+    // these start with what the material has, see Motion.write
+    for k in 0..NAMES.len() { if ends_in(pointer, NAMES[k]) { return .Some(Motion.prop(mut b.motion, AS_IS, at + WORDS[k * 2], WORDS[k * 2 + 1])) } }
+    .None
+}
+
+/// The same for something in an extension: part `at` of the pointer is its name
+@overflow(wrap)
+priv fn Builder.pointed_beyond(mut b: Builder, all: [Extension], doc: std.json.Value, pointer: str, c: Vec<u64>, at: u64) -> Option<Goal> {
+    let name = piece(pointer, c, at)
+    let key: view str = pointer[std.num.min(c[at + 1], pointer.len())..pointer.len()]
+    for x in all {
+        if x.name != name { continue }
+        if x.pointer is .Some(f) { return f(mut b, all, doc, pointer) }
+        if piece(pointer, c, 1) != "materials" || at != 4 { return .None }
+        let .Some(i) = index_of(piece(pointer, c, 2)) else { return .None }
+        if item(doc, "materials", i) is .None { return .None }
+        for n in x.numbers { if n.key == key { return .Some(Motion.prop(mut b.motion, AS_IS, i * MATERIAL + n.word, n.many)) } }
+        for t in x.textures { if t.scale != 0 && key == "${t.key}/scale" { return .Some(Motion.prop(mut b.motion, AS_IS, i * MATERIAL + t.scale, 1)) } }
+    }
+    .None
+}
+
+/// The row of an accessor with times or values, or NONE.
+@overflow(wrap)
+fn Builder.keys(mut b: Builder, doc: std.json.Value, i: u64) -> u32 {
+    if i >= b.motion.key_of.len() { return NONE }
+    if b.motion.key_of[i] != NONE { return b.motion.key_of[i] }
+    let .Some(a) = access(doc, i) else { return NONE }
+    let one = a.size * width(a.component)
+    if one * a.count > 0x40000000 { return NONE }
+    let r = changes(doc, a)
+    r[3] = one.to_u32()
+    let n = (b.motion.keys.len() / KEYS).to_u32()
+    for k in 0..13u64 { b.motion.keys.push(r[k]) }
+    b.motion.keys.push(a.size.to_u32())
+    b.motion.keys.push(a.component | (if a.normalized { 65536u32 } else { 0u32 }))
+    b.motion.key_of[i] = n
+    n
+}
+
+@overflow(wrap)
+priv fn Builder.channel(mut b: Builder, all: [Extension], doc: std.json.Value, clip: std.json.Value, c: std.json.Value) {
+    let .Some(t) = c.get_view("target") else { b.notes |= BROKEN; return }
+    let .Some(s) = item(clip, "samplers", number_or(c, "sampler", NONE.to_u64())) else { b.notes |= BROKEN; return }
+    let .Some(x) = t.get_view("path") else { b.notes |= BROKEN; return }
+    let .Some(path) = x.as_str_view() else { b.notes |= BROKEN; return }
+    let goal: Option<Goal> = .None
+    if path == "pointer" {
+        for x in all { if x.target is .Some(f) { if x.of(t) is .Some(e) { goal = f(mut b, all, doc, e) } } }
+    } else {
+        // without a node there is nothing to do, which is allowed
+        let .Some(node) = number(t, "node") else { return }
+        goal = Builder.node_goal(mut b, doc, node, path)
+    }
+    let .Some(g) = goal else { b.notes |= ANIMATION; return }
+    let mode: u32 = if is_text(s, "interpolation", "STEP") { 0 } else if is_text(s, "interpolation", "CUBICSPLINE") { 2 } else { 1 }
+    let times = Builder.keys(mut b, doc, number_or(s, "input", NONE.to_u64()))
+    let values = Builder.keys(mut b, doc, number_or(s, "output", NONE.to_u64()))
+    if times == NONE || values == NONE { b.notes |= BROKEN; return }
+    let i = times.to_u64() * KEYS
+    let o = values.to_u64() * KEYS
+    let need = b.motion.keys[i + 1].to_u64() * g.size * (if mode == 2 { 3u64 } else { 1u64 })
+    if b.motion.keys[i + 13] != 1 || b.motion.keys[i + 14] != 5126 || b.motion.keys[o + 1].to_u64() * b.motion.keys[o + 13].to_u64() < need { b.notes |= BROKEN; return }
+    let row = [times, values, mode | (if g.turn { 4u32 } else { 0u32 }), g.at, g.size.to_u32()]
+    for k in 0..5u64 { b.motion.channels.push(row[k]) }
+}
+
+/// Reads all animations. Comes before everything else, because it matters to materials, nodes and draws whether they are animated.
+@overflow(wrap)
+fn Builder.animations(mut b: Builder, all: [Extension], doc: std.json.Value) {
+    let n = length(doc, "animations")
+    if n == 0 { return }
+    b.motion.trs = Vec.filled<u32>(length(doc, "nodes"), NONE)
+    b.motion.weights = Vec.filled<u32>(length(doc, "nodes"), NONE)
+    b.motion.key_of = Vec.filled<u32>(length(doc, "accessors"), NONE)
+    for i in 0..n { if item(doc, "animations", i) is .Some(a) {
+        let before = b.motion.names.len()
+        let first = b.motion.channels.len() / 5
+        if a.get_view("name") is .Some(x) { if x.as_str_view() is .Some(s) { b.motion.names.push_str(s) } }
+        for k in 0..length(a, "channels") { if item(a, "channels", k) is .Some(c) { Builder.channel(mut b, all, doc, a, c) } }
+        b.motion.clips.push(before.to_u32())
+        b.motion.clips.push((b.motion.names.len() - before).to_u32())
+        b.motion.clips.push(first.to_u32())
+        b.motion.clips.push((b.motion.channels.len() / 5 - first).to_u32())
+    } }
+}
+
+/// Notes a node on the way through the scene. Returns whether it moves.
+fn Motion.pass(mut m: Motion, node: u64, parent: u32, above: bool, here: [f32; 16]) -> bool {
+    let at = m.trs_of(node)
+    if !above && at == NONE { return false }
+    m.nodes.push(node.to_u32())
+    m.nodes.push(parent)
+    m.nodes.push(at)
+    for k in 0..16u64 { m.nodes.push(bits(here[k])) }
+    true
+}
+
+/// Lights are numbered as they come. `light`: which one of the file.
+@overflow(wrap)
+fn Motion.lamp(mut m: Motion, number: u64, light: u64, node: u64, moves: bool) {
+    if moves { m.lamps.push(number.to_u32()); m.lamps.push(node.to_u32()) }
+    for i in 0..m.props.len() { let p = m.props[i]; if p.kind == LAMP && p.index == light { m.rules.push(LAMP); m.rules.push(p.at); m.rules.push((number * 16).to_u32()); m.rules.push(1) } }
+}
+
+/// at: the first word that can change, in the list of cameras. `which`: number of the camera in the file, which several nodes can have.
+@overflow(wrap)
+fn Motion.camera(mut m: Motion, at: u32, which: u64) {
+    for i in 0..m.props.len() { let p = m.props[i]; if p.kind == LENS && p.index == which { m.rules.push(LENS); m.rules.push(p.at); m.rules.push(at); m.rules.push(4) } }
+}
+
+/// Puts the lists behind the rest of the plan.
+@overflow(wrap)
+fn Motion.write(mut m: Motion, materials: Vec<u32>, names: u32, mut out: Vec<u32>) {
+    if m.clips.len() == 0 { return }
+    for i in 0..m.props.len() { let p = m.props[i]; if p.kind == AS_IS { for k in 0..p.words { m.values[p.at.to_u64() + k] = materials[p.index + k] } } }
+    for i in 0..m.clips.len() / 4 { m.clips[i * 4] += names }
+    for i in 0..m.rules.len() / 4 { let kind = m.rules[i * 4]; m.rules[i * 4 + 2] += if kind == WEIGHTS { out[18] } else if kind == LAMP { out[33] } else if kind == LENS { out[43] } else if kind == VEIL { out[45] } else { out[6] } }
+    let at = out.len()
+    out[41] = at.to_u32()
+    for i in 0..18u64 { out.push(0) }
+    list(mut out, at, m.clips, 4)
+    list(mut out, at + 2, m.channels, 5)
+    list(mut out, at + 4, m.keys, KEYS)
+    list(mut out, at + 6, m.values, 1)
+    list(mut out, at + 8, m.rules, 4)
+    list(mut out, at + 10, m.nodes, MOVING)
+    list(mut out, at + 12, m.owners, 2)
+    list(mut out, at + 14, m.lamps, 2)
+    list(mut out, at + 16, m.middles, 4)
+}
+
+priv fn list(mut out: Vec<u32>, head: u64, of: Vec<u32>, row: u64) {
+    out[head] = out.len().to_u32()
+    out[head + 1] = (of.len() / row).to_u32()
+    out.append_copy(of)
+}

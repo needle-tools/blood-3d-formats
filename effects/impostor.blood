@@ -158,7 +158,7 @@ fn File.impostors(mut f: File) {
             slots.push(",\"texture0\":{\"index\":${index(e, "baseColor")}},\"texture1\":{\"index\":${index(e, "normalDepth")}${if how.compact { "" } else { ",\"exact\":true" }}}")
             if how.compact { slots.push(",\"texture2\":{\"index\":${index(e, "geometry")},\"exact\":true}") } else if how.orm { slots.push(",\"texture2\":{\"index\":${index(e, "material")}}") }
             if how.glow && !how.compact { slots.push(",\"texture4\":{\"index\":${index(e, "emissive")}}") }
-            l.materials.push(parsed("{\"name\":\"impostor\",\"alphaMode\":\"MASK\",\"doubleSided\":true,\"pbrMetallicRoughness\":{},\"emissiveFactor\":[${if how.glow { "1,1,1" } else { "0,0,0" }}],\"extensions\":{\"BRB_look\":{\"look\":${f.look(impostor(how).graph())},\"across\":${numbers[0]},\"numbers\":${numbers_of(numbers)}$slots}}}"))
+            l.materials.push(parsed("{\"name\":\"impostor\",\"alphaMode\":\"MASK\",\"doubleSided\":true,\"pbrMetallicRoughness\":{},\"emissiveFactor\":[${if how.glow { "1,1,1" } else { "0,0,0" }}],\"extensions\":{\"NEEDLE_look\":{\"look\":${f.look(impostor(how).graph())},\"across\":${numbers[0]},\"numbers\":${numbers_of(numbers)}$slots}}}"))
             parts[k] = parsed("{\"attributes\":{\"POSITION\":$place,\"NORMAL\":$at,\"TANGENT\":${at + 1},\"TEXCOORD_0\":${at + 2}},\"indices\":${at + 3},\"material\":$material}")
             mine = true
         }

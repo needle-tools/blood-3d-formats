@@ -1,21 +1,26 @@
 #!/usr/bin/env bash
-# Builds gltf.wasm, meshopt.wasm, draco.wasm, image-light.wasm, effects.wasm and splats.wasm. Needs Blood 0.0.19 and wasm-ld.
+# Builds the packages as WebAssembly: ./build.sh [folder [name]...]. The folder is wasm/ if you don't name one, and the names are those of the files, by default all of them:
+# gltf, images, ktx2, draco, meshopt, splats, image-light and effects. Needs Blood 0.0.19 and wasm-ld.
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" && here=$PWD; cd "$OLDPWD"
+mkdir -p "${1:-$here/wasm}" && out="$(cd "${1:-$here/wasm}" && pwd)"; [ $# = 0 ] || shift
+[ $# -gt 0 ] || set -- gltf images ktx2 draco meshopt splats image-light effects
 blood="${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}"
-# from cabi/, because Blood makes it 9 KB larger from here
-cd cabi
-"$blood" build blood_gltf.cabi --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o ../gltf.wasm
-cd ../meshopt
-"$blood" build blood_meshopt.cabi --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o ../meshopt.wasm
-cd ../draco
-"$blood" build blood_draco.cabi --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o ../draco.wasm
-cd ../image-light
-"$blood" build blood_image_light.cabi --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o ../image-light.wasm
-cd ../splats
-"$blood" build blood_splats.cabi --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o ../splats.wasm
-cd ../effects
-"$blood" build blood_effects.cabi --target wasm32-unknown-unknown --emit cdylib --release --opt z -o ../effects.wasm
-cd ..
-# in a repository of its own, the decoders of the textures are here as well
-if [ -x decoders/build.sh ]; then decoders/build.sh; fi
+# a cache of their own: with one that has been in use for a while, the same source can give other bytes
+db="$(mktemp -d)"; trap 'rm -rf "$db"' EXIT
+one() { # name, folder to build in (which changes the size a little), package, optimization
+  cd "$here/$2"; "$blood" build "$3" --db "$db/$1" --target wasm32-unknown-unknown --emit cdylib --release --opt "$4" -o "$out/$1.wasm" || { echo "$1 failed" >&2; return 1; }
+}
+jobs=()
+for n in "$@"; do
+  case $n in
+    gltf) one gltf gltf/cabi blood_gltf.cabi 3 ;;
+    images) one images . blood_images.cabi 2 ;;
+    ktx2) one ktx2 ktx2 blood_ktx2 2 ;;
+    draco|meshopt|splats) one $n $n blood_$n.cabi 3 ;;
+    image-light) one image-light image-light blood_image_light.cabi 3 ;;
+    effects) one effects effects blood_effects.cabi z ;;
+    *) echo "there is no $n" >&2; exit 2 ;;
+  esac & jobs+=($!)
+done
+bad=0; for j in "${jobs[@]}"; do wait "$j" || bad=1; done; exit $bad

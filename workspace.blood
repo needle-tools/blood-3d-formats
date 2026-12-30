@@ -1,2 +1,2 @@
-/// blood-gltf and the decoders of its textures.
-Workspace { members: [".", "cabi", "decoders", "decoders/cabi", "decoders/ktx2", "draco", "draco/cabi", "effects", "effects/cabi", "image-light", "image-light/cabi", "materialx", "meshopt", "meshopt/cabi", "splats", "splats/cabi"] }
+/// Everything that a glTF file can hold, one package for each format.
+Workspace { members: ["gltf", "gltf/cabi", "images", "images/cabi", "ktx2", "draco", "draco/cabi", "meshopt", "meshopt/cabi", "splats", "splats/cabi", "image-light", "image-light/cabi", "materialx", "effects", "effects/cabi"] }

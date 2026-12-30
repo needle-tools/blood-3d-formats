@@ -4,7 +4,7 @@ namespace materialx
 /// A graph as it's used at one place. caller: the element that has its inputs, or NONE. up: where that element is. def: the nodedef with the usual values
 @derive(Copy)
 priv struct Scope { graph: u32, caller: u32, up: u32, def: u32 }
-/// file: as in the document, with its fileprefix. srgb: whether the numbers in it have the curve of sRGB. mode: how it's read, in the bits that plan.blood has for samplers
+/// file: as in the document, with its fileprefix. srgb: whether the numbers in it have the curve of sRGB. mode: how it's read, in the bits that gltf/plan.blood has for samplers
 /// slot: which texture of the shader it is
 pub struct Image { pub file: str, pub srgb: bool, pub mode: u32, pub slot: u32 }
 /// room: how many images there may be
