@@ -1,0 +1,13 @@
+namespace blood_jpeg.cabi
+
+@export("jpeg")
+pub fn jpeg(mut src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], mut tab: [u32], mut en: [u32], mut bs: [u32]) -> u32 { blood_jpeg.jpeg(mut src, used_bytes, mut coef, mut mask, mut tab, mut en, mut bs) }
+
+@export("jpeg_tokens")
+pub fn jpeg_tokens(mut src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], mut tab: [u32], mut starts: [u32], mut counts: [u8], mut out: [u8]) -> u32 { blood_jpeg.jpeg_tokens(mut src, used_bytes, mut coef, mut mask, mut tab, mut starts, mut counts, mut out) }
+
+@export("jpeg_open")
+pub fn jpeg_open(src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], mut tab: [u32], mut index: [u32], mut small: [u8]) -> u32 { blood_jpeg.jpeg_open(src, used_bytes, mut coef, mut mask, mut tab, mut index, mut small) }
+
+@export("jpeg_pages")
+pub fn jpeg_pages(src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], mut tab: [u32], index: [u32], pages: [u32], pw: u32, ph: u32, mut en: [u32], mut bs: [u32]) -> u32 { blood_jpeg.jpeg_pages(src, used_bytes, mut coef, mut mask, mut tab, index, pages, pw, ph, mut en, mut bs) }

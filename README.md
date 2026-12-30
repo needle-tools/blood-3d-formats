@@ -46,36 +46,55 @@ fn blocks(file: [u8]) -> Option<Vec<u8>> {
 
 ## Packages
 
+Files and compression:
+
 | Package | Folder | |
 | --- | --- | --- |
 | `blood_gltf` | [`gltf/`](gltf) | Reads the JSON. Programs can add extensions of their own |
-| `blood_images` | [`images/`](images) | JPEG, PNG, WebP, Radiance HDR and OpenEXR |
+| `blood_jpeg` | [`jpeg/`](jpeg) | Baseline and progressive JPEG, as coefficients for a GPU |
+| `blood_png` | [`png/`](png) | The rows of PNG files |
+| `blood_webp` | [`webp/`](webp) | Lossy and lossless WebP, with alpha |
 | `blood_ktx2` | [`ktx2/`](ktx2) | KTX2 with UASTC, ETC1S, HDR, cube maps and prefiltered environments, as blocks for the GPU or as pixels |
+| `blood_hdr` | [`hdr/`](hdr) | Radiance HDR |
+| `blood_exr` | [`exr/`](exr) | OpenEXR |
 | `blood_draco` | [`draco/`](draco) | `KHR_draco_mesh_compression`, with the same values as Google's decoder |
 | `blood_meshopt` | [`meshopt/`](meshopt) | `EXT_meshopt_compression` and `KHR_meshopt_compression` |
-| `blood_splats` | [`splats/`](splats) | Packs and sorts Gaussian splats (`KHR_gaussian_splatting`) |
-| `blood_image_light` | [`image-light/`](image-light) | Makes lighting from `EXT_lights_image_based` |
+| `blood_deflate` | [`deflate/`](deflate) | deflate and zlib, for PNG, OpenEXR and KTX2 |
 | `materialx` | [`materialx/`](materialx) | Turns MaterialX materials into numbers and WGSL |
-| `blood_effects` | [`effects/`](effects) | Meshes and shaders for `NEEDLE_hull_effect` and Needle's impostors |
 
-Add one with its own `--name` and `--path`. None of them can access files or the network. `blood_ktx2` also adds `blood_images`, and `blood_effects` adds `materialx`. The others stand alone.
+glTF extensions, in folders with their names:
 
-`blood_images` does the part of the work that needs a CPU. WebP files come out as pixels. For JPEG files it gives you the coefficients, so that a GPU can do the rest.
+| Package | Folder | |
+| --- | --- | --- |
+| `blood_splats` | [`KHR_gaussian_splatting/`](KHR_gaussian_splatting) | Packs and sorts Gaussian splats |
+| `blood_image_light` | [`EXT_lights_image_based/`](EXT_lights_image_based) | Makes lighting from cube maps |
+| `needle_hull_effect` | [`NEEDLE_hull_effect/`](NEEDLE_hull_effect) | Ice, flames, outlines and nine other effects |
+| `needle_mesh_impostor` | [`NEEDLE_mesh_impostor/`](NEEDLE_mesh_impostor) | Octahedral impostors |
+| `needle_box_impostor` | [`NEEDLE_box_impostor/`](NEEDLE_box_impostor) | Boxes with pictures |
+| `needle_pixel_impostor` | [`NEEDLE_pixel_impostor/`](NEEDLE_pixel_impostor) | Voxels |
+
+`blood_gltf` itself reads the extensions that only add numbers or textures. The four `NEEDLE_` packages change the file: their `open()` replaces the extension with meshes and materials. They share [`gltf-edit/`](gltf-edit), which you can use for extensions of your own.
+
+Add a package with its own `--name` and `--path`, and Blood also adds what it needs. None of them can access files or the network.
 
 ## WebAssembly and C
 
-Every folder except `materialx/` has a `cabi` package that exports its functions. `./build.sh` builds them as WebAssembly to `wasm/`, or only the ones you name: `./build.sh wasm ktx2 draco`.
+Most folders have a `cabi` package that exports their functions. `./build.sh` builds these as WebAssembly to `wasm/`, or only the ones you name: `./build.sh wasm ktx2 draco`.
 
 | | Size | With gzip |
 | --- | --: | --: |
-| `gltf.wasm` | 307 KB | 118 KB |
-| `images.wasm` | 242 KB | 91 KB |
+| `gltf.wasm` | 298 KB | 116 KB |
 | `ktx2.wasm` | 279 KB | 95 KB |
-| `draco.wasm` | 164 KB | 62 KB |
+| `draco.wasm` | 163 KB | 62 KB |
+| `webp.wasm` | 159 KB | 55 KB |
+| `jpeg.wasm` | 50 KB | 19 KB |
 | `meshopt.wasm` | 38 KB | 11 KB |
-| `splats.wasm` | 18 KB | 8 KB |
-| `image-light.wasm` | 19 KB | 7 KB |
-| `effects.wasm` | 505 KB | 205 KB |
+| `png.wasm` | 29 KB | 12 KB |
+| `exr.wasm` | 22 KB | 9 KB |
+| `deflate.wasm` | 16 KB | 7 KB |
+| `hdr.wasm` | 7 KB | 3 KB |
+| `EXT_lights_image_based.wasm` | 19 KB | 7 KB |
+| `KHR_gaussian_splatting.wasm` | 18 KB | 8 KB |
 
 For a native library: `blood build blood_draco.cabi --emit cdylib`.
 
@@ -112,4 +131,4 @@ If a file isn't read correctly, please open an issue and attach it.
 
 ## License
 
-[MIT](LICENSE), © Needle Tools GmbH, with these exceptions: [`draco/`](draco) follows Google's Draco and has its [Apache 2.0 license](draco/LICENSE), [`materialx/`](materialx) contains definitions from MaterialX (Apache 2.0) and noise from Open Shading Language (BSD), and the WebP decoder in [`images/`](images) follows libwebp (BSD). [NOTICE.md](NOTICE.md) names everything that comes from others.
+[MIT](LICENSE), © Needle Tools GmbH, with these exceptions: [`draco/`](draco) follows Google's Draco and has its [Apache 2.0 license](draco/LICENSE), [`materialx/`](materialx) contains definitions from MaterialX (Apache 2.0) and noise from Open Shading Language (BSD), and the WebP decoder in [`webp/`](webp) follows libwebp (BSD). [NOTICE.md](NOTICE.md) names everything that comes from others.

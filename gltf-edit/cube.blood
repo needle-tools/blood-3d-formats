@@ -1,0 +1,66 @@
+/// What boxes and voxels have in common: a cube whose far sides start the pixels, which then follow their ray inside of it. After three-mesh-effects 0.4.0 by Needle (MIT, see NOTICE.md)
+namespace gltf_edit
+
+// The words of a cube, from q on: 0-2 its middle, 3-5 half its size, 6-14 its axes, all in the space of the mesh
+/// How many words of the material come before the first cube
+pub const HEAD: u64 = 24
+
+/// The matrix of a node, and places in its space
+pub const NODE: str = "fn fc_node(i:u32)->mat4x4f{let a=F.at.x+i*16u;return mat4x4f(num4(a),num4(a+4u),num4(a+8u),num4(a+12u));}
+pub fn fc_turn(M:mat4x4f)->mat3x3f{return mat3x3f(cross(M[1].xyz,M[2].xyz),cross(M[2].xyz,M[0].xyz),cross(M[0].xyz,M[1].xyz));}
+pub fn fc_local(M:mat4x4f,at:vec3f)->vec3f{let C=fc_turn(M);let d=dot(M[0].xyz,C[0]);return (at-M[3].xyz)*C/select(d,1e-20,d==0.);}
+pub fn fc_out(M:mat4x4f,n:vec3f)->vec3f{let C=fc_turn(M);return normalize(C*n)*select(1.,-1.,dot(M[0].xyz,C[0])<0.);}
+pub fn fc_flat()->bool{return F.clip[0].w==0.&&F.clip[1].w==0.&&F.clip[2].w==0.;}
+pub fn fc_back()->vec3f{return normalize(vec3f(F.view[0].z,F.view[1].z,F.view[2].z));}
+"
+/// All corners are in the middle of the object, so that nothing without this shader sees the cube. o.uv has the corner and the number of the cube, and gets the place in the space of the mesh. o.color gets
+/// where the ray starts. The far sides move closer along their rays until nothing in the cube is nearer, since what is in front of them doesn't run the shader for pixels
+pub const CUBE: str = "let q=p+24u+u32(o.uv.w+.5)*STRIDEu;let h=num3(q+3u);let a=o.uv.xyz*h;let l=num3(q)+num3(q+6u)*a.x+num3(q+9u)*a.y+num3(q+12u)*a.z;
+let M=fc_node(o.id.z);let w=(M*vec4f(l,1.)).xyz;let c=(M*vec4f(num3(q),1.)).xyz-F.eye.xyz;let back=fc_back();let far=length(c);
+let r=length((M*vec4f(num3(q+6u)*h.x,0.)).xyz)+length((M*vec4f(num3(q+9u)*h.y,0.)).xyz)+length((M*vec4f(num3(q+12u)*h.z,0.)).xyz);
+let z0=(F.clip*vec4f(F.eye.xyz,1.)).z;let z1=(F.clip*vec4f(F.eye.xyz-back,1.)).z;let near=1.01*abs(z0)/max(abs(z1-z0),1e-20);
+let k=min(max(max((far-r)/(far+r),.3),near/max(-dot(c,back)-r,near)),1.);
+if(fc_flat()){o.color=vec4f(fc_local(M,w+back*(far+r)),1.);let e=vec4f(F.clip[0].z,F.clip[1].z,F.clip[2].z,F.clip[3].z);let z=dot(e,vec4f(w,1.));o.world=w+back*min(2.*r,.99*max(z,0.)/max(-dot(e.xyz,back),1e-20));}else{o.color=vec4f(fc_local(M,F.eye.xyz),1.);o.world=F.eye.xyz+(w-F.eye.xyz)*k;}
+o.uv=vec4f(l,o.uv.w);
+"
+
+/// One cube for each group of `stride` words, as a part of a mesh. numbers: those of its material
+pub fn cubes(mut l: Lists, mut b: Vec<u8>, buffer: u64, numbers: [f32], stride: u64, material: u64) -> std.json.Value {
+    let many = (numbers.len() - HEAD) / stride
+    let (from, low, high) = (b.len(), [f32.INFINITY; 3], [0.0f32 - f32.INFINITY; 3])
+    let one: f32 = 1.0
+    for i in 0..many {
+        let q = HEAD + i * stride
+        for k in 0..3u64 { let r = numbers[q + 3] * numbers[q + 6 + k].abs() + numbers[q + 4] * numbers[q + 9 + k].abs() + numbers[q + 5] * numbers[q + 12 + k].abs(); low[k] = low[k].min(numbers[q + k] - r); high[k] = high[k].max(numbers[q + k] + r) }
+        for c in 0..8u64 { for v in [0.0f32, 0.0, 0.0, if c % 2 == 0 { 0.0 - one } else { one }, if c / 2 % 2 == 0 { 0.0 - one } else { one }, if c / 4 == 0 { 0.0 - one } else { one }, i.to_f32()] { word(mut b, v.to_bits()) } }
+    }
+    let end = b.len()
+    // turned inside out: the far sides are there wherever the camera is
+    for i in 0..many { for k in [0u64, 2, 6, 0, 6, 4, 5, 7, 3, 5, 3, 1, 4, 5, 1, 4, 1, 0, 2, 3, 7, 2, 7, 6, 0, 1, 3, 0, 3, 2, 6, 7, 5, 6, 5, 4] { word(mut b, (i * 8 + k).to_u32()) } }
+    let v = l.views.len()
+    l.views.push(parsed("{\"buffer\":$buffer,\"byteOffset\":$from,\"byteLength\":${end - from},\"byteStride\":28}"))
+    l.views.push(parsed("{\"buffer\":$buffer,\"byteOffset\":$end,\"byteLength\":${b.len() - end}}"))
+    let a = l.accessors.len()
+    l.accessors.push(parsed("{\"bufferView\":$v,\"componentType\":5126,\"count\":${many * 8},\"type\":\"VEC3\",\"min\":[${low[0]},${low[1]},${low[2]}],\"max\":[${high[0]},${high[1]},${high[2]}]}"))
+    for at in [12u64, 20] { l.accessors.push(parsed("{\"bufferView\":$v,\"byteOffset\":$at,\"componentType\":5126,\"count\":${many * 8},\"type\":\"VEC2\"}")) }
+    l.accessors.push(parsed("{\"bufferView\":${v + 1},\"componentType\":5125,\"count\":${many * 36},\"type\":\"SCALAR\"}"))
+    parsed("{\"attributes\":{\"POSITION\":$a,\"TEXCOORD_0\":${a + 1},\"TEXCOORD_1\":${a + 2}},\"indices\":${a + 3},\"material\":$material}")
+}
+
+/// A texture of the file, but read without smaller versions of it and without repeating. None: the file doesn't have it
+pub fn File.clear(f: File, mut textures: Vec<std.json.Value>, mut samplers: Vec<std.json.Value>, e: std.json.Value, name: str) -> Option<u64> {
+    let .Some(x) = e.get_view(name) else { return .None }
+    let .Some(i) = whole(x, "index") else { return .None }
+    if i >= textures.len() { return .None }
+    if samplers.len() == length(f.doc, "samplers") { samplers.push(parsed("{\"magFilter\":9729,\"minFilter\":9729,\"wrapS\":33071,\"wrapT\":33071}")) }
+    textures.push(changed(textures[i], [("sampler", parsed("${samplers.len() - 1}"))]))
+    .Some(textures.len() - 1)
+}
+/// This many numbers of a list. None: they aren't all there
+pub fn floats(e: std.json.Value, key: str, n: u64) -> Option<Vec<f32>> {
+    if length(e, key) != n { return .None }
+    let r: Vec<f32> = []
+    for i in 0..n { match item(e, key, i) { .Some(x) => match x.as_f64() { .Some(v) => r.push(v.to_f32()), .None => { return .None } }, .None => { return .None } } }
+    for v in r { if !(v.abs() < f32.INFINITY) { return .None } }
+    .Some(r)
+}

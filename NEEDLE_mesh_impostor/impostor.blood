@@ -1,0 +1,171 @@
+/// NEEDLE_mesh_impostor: an object as pictures from many sides, which a card shows that turns to the camera. Each picture also has depth, so that rays find the right place in it
+namespace needle_mesh_impostor
+
+pub const IMPOSTOR: str = "NEEDLE_mesh_impostor"
+
+// After three-mesh-effects 0.4.0 by Needle (MIT, see NOTICE.md). Its numbers:
+// 0 pictures in a row, 1 pixels of one, 2 pixels around it that are free, 3 radius, 4 mapping (0 the upper half, 1 all sides, 2 one side), 5-7 that side, 8-10 and 11-13 the box, 14 the alpha that counts,
+// 15 blend zone, 16 steps, 17 steps to refine, 18 occlusion, 19 roughness, 20 metal, from 21 on four for each picture: what it shows of its plane
+
+/// The card gets there with all corners in the middle, i.uv.xy says which one, and normal and tangent are the axes y and x. It moves closer by the radius, so that it doesn't cut into what is next to the object.
+/// i.uv.xy is then the place on a plane through the middle, i.color.xyz the camera, both in the space of the object
+priv const CARD: str = "let e=F.eye.xyz-o.world;let s=length(o.tangent.xyz);let X=o.tangent.xyz/s;let Y=normalize(o.normal);let Z=cross(X,Y)*select(1.,-1.,(o.id.y&16u)!=0u);
+let c=vec3f(dot(e,X),dot(e,Y),dot(e,Z))/s;let far=max(length(c),1e-6);let b=fx_basis(c/far);let r=num(p+3u);
+let q=o.uv.xy*r/sqrt(max(1.-r*r/(far*far),.1));let l=b[0]*q.x+b[1]*q.y;let w=(X*l.x+Y*l.y+Z*l.z)*s-e;
+o.world=F.eye.xyz+w*max(1.-r/far,.05);o.uv=vec4f(q,0.,0.);o.color=vec4f(c,1.);
+"
+priv const BASIS: str = "fn fx_basis(d:vec3f)->mat3x3f{let r=normalize(cross(select(vec3f(0.,1.,0.),vec3f(0.,0.,-1.),abs(d.y)>.999),d));return mat3x3f(r,normalize(cross(d,r)),d);}
+"
+// fx_find: where a ray meets the surface of a picture. x, y: the place in it, z: 1 if it is there, 2 if it was found without steps, so that it only fills holes
+priv const FIND: str = "struct FxShot{base:vec4f,n:vec3f,orm:vec3f,glow:vec3f,solid:f32,valid:f32,strict_:f32,off:f32}
+struct FxView{at:vec2f,D:mat3x3f,b:vec4f,o:vec2f,k:vec2f,p:u32}
+fn fx_sign(x:f32)->f32{return select(1.,-1.,x<0.);}
+fn fx_side(g:vec2f,p:u32)->vec3f{if(num(p+4u)>1.5){return num3(p+5u);}if(num(p+4u)<.5){let x=g.x-g.y;let z=g.x+g.y-1.;return normalize(vec3f(x,1.-abs(x)-abs(z),z));}
+let x=g.x*2.-1.;let z=g.y*2.-1.;let y=1.-abs(x)-abs(z);if(y<0.){return normalize(vec3f(fx_sign(x)*(1.-abs(z)),y,fx_sign(z)*(1.-abs(x))));}return normalize(vec3f(x,y,z));}
+fn fx_grid(a:vec3f,p:u32)->vec2f{var d=a;let whole=num(p+4u)>.5;if(!whole){d.y=max(d.y,1e-6);}d/=abs(d.x)+abs(d.y)+abs(d.z);var g=vec2f(d.x+d.z,d.z-d.x);
+if(whole){g=select(d.xz,vec2f(fx_sign(d.x)*(1.-abs(d.z)),fx_sign(d.z)*(1.-abs(d.x))),d.y<0.);}return clamp(g*.5+.5,vec2f(0.),vec2f(1.));}
+fn fx_at(v:FxView,u:vec2f)->vec2f{let R=num(v.p+1u);let a=num(v.p+2u);let h=.5001/R;let i=max(R-2.*a,1.);let g=a/i;return (v.at+clamp(a/R+clamp(u,vec2f(-g),vec2f(1.+g))*i/R,vec2f(h),vec2f(1.-h)))/num(v.p);}
+fn fx_load(q:vec2f)->f32{let x=textureLoad(DEEP,clamp(vec2i(q),vec2i(0),vec2i(textureDimensions(DEEP))-1),0);UNPACK}
+fn fx_deep(t:vec2f)->f32{let q=t*vec2f(textureDimensions(DEEP))-.5;let b=floor(q);let f=q-b;return mix(mix(fx_load(b),fx_load(b+vec2f(1.,0.)),f.x),mix(fx_load(b+vec2f(0.,1.)),fx_load(b+1.),f.x),f.y);}
+fn fx_solid(t:vec2f)->f32{return textureSampleLevel(t0,s0,vec2f(t.x*WIDE,t.y),0.).a;}
+fn fx_point(v:FxView,u:vec2f,s:f32)->vec3f{let r=num(v.p+3u);let q=mix(v.b.xy,v.b.zw,u);return v.D*vec3f(q,r-2.*r*s);}
+fn fx_out(u:vec2f,g:f32)->bool{return any(u<vec2f(-g))||any(u>vec2f(1.+g));}
+fn fx_fits(v:FxView,u:vec2f,P:vec3f,ray:vec3f,texel:f32,least:f32)->bool{let t=fx_at(v,u);if(fx_solid(t)<least){return false;}let d=fx_deep(t);let x=fx_point(v,u,d)-P;if(length(x-ray*dot(x,ray))>texel*4.){return false;}
+let r=2.*num(v.p+3u);let z=vec2f(textureDimensions(DEEP));let q=floor(t*z);let near=fx_load(q);if(abs(d-near)*r>texel*4.){let c=z/num(v.p);let lo=v.at*c;let hi=lo+c-1.;
+let a=abs(fx_load(clamp(q-vec2f(1.,0.),lo,hi))+fx_load(clamp(q+vec2f(1.,0.),lo,hi))-2.*near);let b=abs(fx_load(clamp(q-vec2f(0.,1.),lo,hi))+fx_load(clamp(q+vec2f(0.,1.),lo,hi))-2.*near);if(max(a,b)*r>texel*4.){return false;}}return true;}
+fn fx_find(v:FxView,P:vec3f,ray:vec3f,u0:vec2f,texel:f32,g:f32)->vec3f{let r=num(v.p+3u);let least=num(v.p+14u);let D=v.D[2];
+let safe=vec3f(fx_sign(ray.x),fx_sign(ray.y),fx_sign(ray.z))*max(abs(ray),vec3f(1e-7));let a=(num3(v.p+8u)-texel-P)/safe;let b=(num3(v.p+11u)+texel-P)/safe;let lo=min(a,b);let hi=max(a,b);
+let near=max(lo.x,max(lo.y,lo.z));let far=min(hi.x,min(hi.y,hi.z));if(near>far){return vec3f(u0,0.);}
+let d0=(r-dot(P+ray*near,D))/(2.*r);let d1=(r-dot(P+ray*far,D))/(2.*r);
+let k=vec2f(fx_sign(v.k.x),fx_sign(v.k.y))*max(abs(v.k),vec2f(1e-7));let e=(vec2f(-g)-v.o)/k;let f=(vec2f(1.+g)-v.o)/k;let l=min(e,f);let h=max(e,f);
+let start=max(min(d0,d1),max(0.,max(l.x,l.y)));let end=min(max(d0,d1),min(1.,min(h.x,h.y)));let steps=num(v.p+16u);let step_=max(end-start,1e-6)/max(steps,1.);
+if(start<=end){for(var i=0.;i<steps;i+=1.){let s=start+(i+1.)*step_;let u=v.o+v.k*s;if(fx_out(u,g)){continue;}let t=fx_at(v,u);if(fx_solid(t)<least||s<fx_deep(t)){continue;}
+ var A=max(s-step_,0.);var B=s;for(var j=0.;j<num(v.p+17u);j+=1.){let m=(A+B)*.5;let w=v.o+v.k*m;var over=false;if(!fx_out(w,g)){let y=fx_at(v,w);over=fx_solid(y)>=least&&m>=fx_deep(y);}if(over){B=m;}else{A=m;}}
+ let x=A-fx_deep(fx_at(v,v.o+v.k*A));let y=x-(B-fx_deep(fx_at(v,v.o+v.k*B)));let w=clamp(v.o+v.k*mix(A,B,clamp(x/(fx_sign(y)*max(abs(y),1e-8)),0.,1.)),vec2f(-g),vec2f(1.+g));
+ if(fx_fits(v,w,P,ray,texel,least)){return vec3f(w,1.);}break;}}
+var u=clamp(u0,vec2f(-g),vec2f(1.+g));var s=fx_deep(fx_at(v,u));var left=1.;for(var j=0.;j<num(v.p+17u)*2.;j+=1.){let w=v.o+v.k*s;if(fx_out(w,g)){return vec3f(u0,0.);}let t=fx_at(v,w);if(fx_solid(t)<least){return vec3f(u0,0.);}let n=fx_deep(t);left=abs(n-s);u=w;s=n;}
+if(left<=step_&&fx_fits(v,u,P,ray,texel,least)){return vec3f(u,2.);}return vec3f(u0,0.);}
+fn fx_mip(t:vec2f,z:vec2f,cells:vec2f,wide:f32,p:u32)->vec3f{let c=z/cells;let room=max(num(p+2u)*c.y/num(p+1u),1.);let l=clamp(log2(max(wide*c.y/num(p+1u),1.)),0.,floor(log2(room)));let a=floor(clamp(t*cells,vec2f(0.),cells-.00001));let h=.5001*exp2(l)/z;return vec3f(clamp(t,a/cells+h,(a+1.)/cells-h),l);}
+fn fx_shot(at:vec2f,P:vec3f,ray:vec3f,wide:f32,p:u32)->FxShot{let N=num(p);let R=num(p+1u);let r=num(p+3u);let inner=max(R-2.*num(p+2u),1.);let g=num(p+2u)/inner;
+let D=fx_basis(fx_side(at/max(N-1.,1.),p));let b=num4(p+21u+u32(at.y*N+at.x)*4u);let size=b.zw-b.xy;let texel=max(size.x,size.y)/inner;
+let c=dot(ray,D[2]);let m=fx_sign(c)*max(abs(c),.05);let h=dot(P,D[2]);let q=vec2f(dot(P,D[0]),dot(P,D[1]));let w=vec2f(dot(ray,D[0]),dot(ray,D[1]))/m;
+let v=FxView(at,D,b,(q+w*(r-h)-b.xy)/size,-2.*r*w/size,p);let u0=(q-w*h-b.xy)/size;
+var u=clamp(u0,vec2f(-g),vec2f(1.+g));var ok=1.;var strict_=1.;var z=FxShot();if(num(p+16u)>0.){let f=fx_find(v,P,ray,u0,texel,g);if(f.z==0.){return z;}u=f.xy;strict_=select(0.,1.,f.z==1.);}
+let t=fx_at(v,u);let x=fx_point(v,u,fx_deep(t))-P;let off=length(x-ray*dot(x,ray))/max(texel,1e-6);let e=min(min(u.x,u.y)+g,1.+g-max(u.x,u.y));
+ok=smoothstep(0.,1./inner,e);if(num(p+16u)>0.){ok*=1.-smoothstep(.25,16.,off);}
+let px=wide/texel;let tn=fx_mip(t,vec2f(textureDimensions(t1)),vec2f(N),px,p);let y=textureSampleLevel(t1,s1,tn.xy,tn.z);
+let o=y.rg*2.-1.;var n=vec3f(o,1.-abs(o.x)-abs(o.y));if(n.z<0.){n=vec3f((1.-abs(n.y))*fx_sign(n.x),(1.-abs(n.x))*fx_sign(n.y),n.z);}n=D*normalize(n);z.n=select(n,-n,dot(n,ray)<0.);
+let cells=vec2f(N/WIDE,N);let tb=fx_mip(vec2f(t.x*WIDE,t.y),vec2f(textureDimensions(t0)),cells,px,p);z.solid=fx_solid(t);z.base=vec4f(textureSampleLevel(t0,s0,tb.xy,tb.z).rgb,z.solid);
+REST
+z.valid=ok;z.strict_=ok*strict_;z.off=off;return z;}
+"
+priv const SHOW: str = "let c=i.color.xyz;let far=length(c);var d=c/far;let B=fx_basis(d);let N=num(p);var up=B[1];
+if(num(p+4u)<.5&&d.y<0.){let a=vec3f(d.x,0.,d.z);if(length(a)>1e-4){d=normalize(a);up=cross(d,B[0]);}}
+let P=B[0]*i.uv.x+up*i.uv.y;let ray=normalize(d*far-P);let wide=max(length(dpdx(i.uv.xy)),length(dpdy(i.uv.xy)));
+var W=vec3f(1.,0.,0.);var f0=vec2f(0.);var f1=vec2f(0.);var f2=vec2f(0.);
+if(num(p+4u)<1.5){let g=fx_grid(d,p)*(N-1.);let b=min(floor(g),vec2f(N-2.));let f=g-b;let k=1./(N-1.);
+let turned=(num(p+4u)<.5&&b.x+b.y==N-2.)||dot(fx_side((b+vec2f(1.,0.))*k,p),fx_side((b+vec2f(0.,1.))*k,p))>dot(fx_side(b*k,p),fx_side((b+1.)*k,p));
+if(turned){f1=b+vec2f(1.,0.);f2=b+vec2f(0.,1.);if(f.x+f.y<=1.){f0=b;W=vec3f(1.-f.x-f.y,f.x,f.y);}else{f0=b+1.;W=vec3f(f.x+f.y-1.,1.-f.y,1.-f.x);}}
+else{f0=b;f2=b+1.;if(f.x>f.y){f1=b+vec2f(1.,0.);W=vec3f(1.-f.x,f.x-f.y,f.y);}else{f1=b+vec2f(0.,1.);W=vec3f(1.-f.y,f.y-f.x,f.x);}}
+W=max(W-(1.-num(p+15u))*.5*select(.35,1.,num(p+16u)>0.),vec3f(0.));W/=max(W.x+W.y+W.z,.0001);}
+var a=fx_none();var b=fx_none();var h=fx_none();if(W.x>0.){a=fx_shot(f0,P,ray,wide,p);}if(W.y>0.){b=fx_shot(f1,P,ray,wide,p);}if(W.z>0.){h=fx_shot(f2,P,ray,wide,p);}
+let off=vec3f(a.off,b.off,h.off)*2.;var w=W*max(exp(off*off*-.5),vec3f(.05));w/=max(w.x+w.y+w.z,.0001);
+let strict_=vec3f(a.strict_,b.strict_,h.strict_);let ok=strict_+max(vec3f(a.valid,b.valid,h.valid)-strict_,vec3f(0.))*(1.-smoothstep(0.,.01,dot(W,strict_)));
+let sharp=mix(.01,max(1.,16./N),smoothstep(0.,.5,1.-max(W.x,max(W.y,W.z))));let m=w*ok;let D=vec3f(a.base.a,b.base.a,h.base.a)-.5;var edge=0.;
+if(num(p+16u)>0.){edge=dot(m,exp(D*sharp)-1.)/(max(m.x+m.y+m.z,.0001)*sharp);}else{let x=mix(vec3f(-.5),D,ok);edge=dot(w,x+x*x*min(sharp*.4,1.));}
+var q=m*vec3f(a.solid,b.solid,h.solid);let much=q.x+q.y+q.z;var t=q*q;t/=max(t.x+t.y+t.z,1e-8);q/=max(much,.0001);
+w3=select(0.,edge+.5,much>=select(.0001,.25,num(p+16u)>0.));w0=a.base.rgb*t.x+b.base.rgb*t.y+h.base.rgb*t.z;GLOW
+let o=a.orm*q.x+b.orm*q.y+h.orm*q.z;w11=o.x;w9=o.y;w8=o.z;let n=a.n*q.x+b.n*q.y+h.n*q.z;let X=normalize(i.tangent.xyz);let Y=normalize(i.normal);
+if(dot(n,n)>0.){w300=normalize(X*n.x+Y*n.y+cross(X,Y)*n.z*select(1.,-1.,(i.id.y&16u)!=0u));}
+"
+
+/// How the pictures are packed. Compact: normals with roughness and metal, depth with occlusion and outline, light at the right of the colour
+priv struct Layout { compact: bool, glow: bool, orm: bool, sdf: bool }
+priv fn impostor(l: Layout) -> gltf_edit.Text {
+    let deep = if l.compact { "t2" } else { "t1" }
+    let unpack = if l.compact { "let b=floor(x.rg*255.+.5);return (b.x*4.+floor(b.y/85.+.5))/1023.;" } else { "let b=floor(x.ba*255.+.5);return (b.x*256.+b.y)/65535.;" }
+    let wide = if l.compact && l.glow { ".5" } else { "1." }
+    let rest = if l.compact { "let g_=textureSampleLevel(t2,s2,t,0.);z.base.a=g_.a;z.orm=vec3f(g_.b,y.b,y.a);" }
+        else if l.orm { "let to=fx_mip(t,vec2f(textureDimensions(t2)),vec2f(N),px,p);z.orm=textureSampleLevel(t2,s2,to.xy,to.z).rgb;${if l.sdf { "" } else { "z.base.a=textureSampleLevel(t2,s2,t,0.).a;" }}" }
+        else { "z.orm=num3(p+18u);" }
+    if l.glow { rest.push(if l.compact { "let tg=fx_mip(vec2f(t.x*.5+.5,t.y),vec2f(textureDimensions(t0)),cells,px,p);z.glow=textureSampleLevel(t0,s0,tg.xy,tg.z).rgb;" } else { "let tg=fx_mip(t,vec2f(textureDimensions(t4)),vec2f(N),px,p);z.glow=textureSampleLevel(t4,s4,tg.xy,tg.z).rgb;" }) }
+    let sets: Vec<(u32, u32)> = [(0, 3), (3, 1), (8, 1), (9, 1), (11, 1), (materialx.NORMAL_WORD, 3)]
+    if l.glow { sets.push((4, 3)) }
+    gltf_edit.Text {
+        vertex: CARD.clone(), helpers: BASIS.clone(), pixel: SHOW.replace("GLOW", if l.glow { "w4=a.glow*t.x+b.glow*t.y+h.glow*t.z;" } else { "" }),
+        reads: "${FIND.replace("DEEP", deep).replace("UNPACK", unpack).replace("WIDE", wide).replace("REST", rest)}fn fx_none()->FxShot{return FxShot();}\n", sets, moves: false
+    }
+}
+
+
+/// What a file says about one. None: this version, or this part of it, isn't known
+priv fn described(e: std.json.Value) -> Option<(Vec<f32>, Layout)> {
+    let mapping = match gltf_edit.text(e, "mapping") { "hemisphere" => 0.0f32, "full" => 1.0, "single" => 2.0, _ => { return .None } }
+    let (n, size, free, r) = (gltf_edit.whole(e, "frames") ?? 0, gltf_edit.whole(e, "frameResolution") ?? 0, gltf_edit.whole(e, "padding") ?? 0, gltf_edit.real(e, "radius") ?? 0.0)
+    if gltf_edit.whole(e, "version") != .Some(1) || n == 0 || n > 64 || mapping < 2.0 && n < 2 || mapping == 2.0 && n != 1 || size == 0 || !(r > 0.0) || gltf_edit.length(e, "viewBounds") != n * n * 4 { return .None }
+    let near = gltf_edit.text(e, "coverageEncoding")
+    if near != "sdf-base-alpha" && near != "captured-alpha+sdf-material" { return .None }
+    let .Some(t) = e.get_view("textures") else { return .None }
+    let packed = e.get_view("compression")
+    let compact = packed.is_some()
+    if packed is .Some(c) { if gltf_edit.whole(c, "version") != .Some(4) || gltf_edit.text(c, "layout") != "compact-atlas-v4" || gltf_edit.text(c, "depthEncoding") != "lossless-geometry10-rgba" || !gltf_edit.has(t, "geometry") { return .None } }
+    if !gltf_edit.has(t, "baseColor") || !gltf_edit.has(t, "normalDepth") || !compact && near != "sdf-base-alpha" && !gltf_edit.has(t, "material") { return .None }
+    let glow = match packed { .Some(c) => match c.get_view("emissive") { .Some(x) => x.as_bool() ?? false, .None => false }, .None => gltf_edit.has(t, "emissive") }
+    let steps = std.num.min(gltf_edit.whole(e, "parallaxSteps") ?? 0, 8)
+    // half covered pixels at the edge are part of the object, too
+    let least = if near == "sdf-base-alpha" { 0.5 } else { (gltf_edit.real(e, "captureAlphaCutoff") ?? 0.25).min(0.25).max(0.001) }
+    let v: Vec<f32> = [n.to_f32(), size.to_f32(), free.to_f32(), r.to_f32(), mapping, gltf_edit.some(e, "captureDirection", 0, 0.0), gltf_edit.some(e, "captureDirection", 1, 1.0), gltf_edit.some(e, "captureDirection", 2, 0.0)]
+    let l = (v[5] * v[5] + v[6] * v[6] + v[7] * v[7]).sqrt().max(1e-6)
+    for k in 5..8u64 { v[k] = v[k] / l }
+    for k in 0..3u64 { v.push(gltf_edit.some(e, "boundsMin", k, 0.0 - r)) }
+    for k in 0..3u64 { v.push(gltf_edit.some(e, "boundsMax", k, r)) }
+    gltf_edit.put(mut v, [least.to_f32(), (gltf_edit.real(e, "blendZone") ?? 1.0).clamp(0.35, 1.0).to_f32(), (steps * 4).to_f32(), steps.to_f32()])
+    gltf_edit.put(mut v, [gltf_edit.other(e, "occlusion", 1.0), gltf_edit.other(e, "roughness", 1.0), gltf_edit.other(e, "metalness", 0.0)])
+    for k in 0..n * n { let b = [gltf_edit.some(e, "viewBounds", k * 4, 0.0), gltf_edit.some(e, "viewBounds", k * 4 + 1, 0.0), gltf_edit.some(e, "viewBounds", k * 4 + 2, 0.0), gltf_edit.some(e, "viewBounds", k * 4 + 3, 0.0)]; if !(b[2] > b[0] && b[3] > b[1]) { return .None }; gltf_edit.put(mut v, b) }
+    .Some((move v, Layout { compact, glow, orm: gltf_edit.has(t, "material"), sdf: near == "sdf-base-alpha" }))
+}
+
+/// Gives the parts of the meshes that are impostors a card and its shader. What isn't known stays the mesh that the file has instead
+pub fn open(mut f: gltf_edit.File) {
+    let (l, b, buffer, card, used) = (f.lists(), Vec.new<u8>(), f.bins.len(), Option<u64>.None, false)
+    for i in 0..l.meshes.len() {
+        let parts = gltf_edit.all(l.meshes[i], "primitives")
+        let mine = false
+        for k in 0..parts.len() {
+            let .Some(e) = gltf_edit.extension(parts[k], IMPOSTOR) else { continue }
+            let .Some((numbers, how)) = described(e) else { f.notes.push("$IMPOSTOR: a version or a mode that isn't known, so its plain mesh is shown"); continue }
+            // two triangles for all of them, whose corners are only in uv
+            let at = card ?? {
+                for (x, y) in [(0.0f32 - 1.0, 0.0f32 - 1.0), (1.0, 0.0 - 1.0), (1.0, 1.0), (0.0 - 1.0, 1.0)] { for v in [0.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, x, y] { gltf_edit.word(mut b, v.to_bits()) } }
+                for x in [0u32, 1, 2, 0, 2, 3] { gltf_edit.word(mut b, x) }
+                let v = l.views.len()
+                l.views.push(gltf_edit.parsed("{\"buffer\":$buffer,\"byteLength\":192,\"byteStride\":48}"))
+                l.views.push(gltf_edit.parsed("{\"buffer\":$buffer,\"byteOffset\":192,\"byteLength\":24}"))
+                let a = l.accessors.len()
+                for (from, kind) in [(12u64, "VEC3"), (24, "VEC4"), (40, "VEC2")] { l.accessors.push(gltf_edit.parsed("{\"bufferView\":$v,\"byteOffset\":$from,\"componentType\":5126,\"count\":4,\"type\":\"$kind\"}")) }
+                l.accessors.push(gltf_edit.parsed("{\"bufferView\":${v + 1},\"componentType\":5125,\"count\":6,\"type\":\"SCALAR\"}"))
+                card = .Some(a)
+                a
+            }
+            let (place, material) = (l.accessors.len(), l.materials.len())
+            l.accessors.push(gltf_edit.parsed("{\"bufferView\":${accessors_view(l, at)},\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[${numbers[8]},${numbers[9]},${numbers[10]}],\"max\":[${numbers[11]},${numbers[12]},${numbers[13]}]}"))
+            let slots = ""
+            // depth is packed into several channels, which blocks or a smaller size would mix
+            slots.push(",\"texture0\":{\"index\":${gltf_edit.index(e, "baseColor")}},\"texture1\":{\"index\":${gltf_edit.index(e, "normalDepth")}${if how.compact { "" } else { ",\"exact\":true" }}}")
+            if how.compact { slots.push(",\"texture2\":{\"index\":${gltf_edit.index(e, "geometry")},\"exact\":true}") } else if how.orm { slots.push(",\"texture2\":{\"index\":${gltf_edit.index(e, "material")}}") }
+            if how.glow && !how.compact { slots.push(",\"texture4\":{\"index\":${gltf_edit.index(e, "emissive")}}") }
+            l.materials.push(gltf_edit.parsed("{\"name\":\"impostor\",\"alphaMode\":\"MASK\",\"doubleSided\":true,\"pbrMetallicRoughness\":{},\"emissiveFactor\":[${if how.glow { "1,1,1" } else { "0,0,0" }}],\"extensions\":{\"NEEDLE_look\":{\"look\":${f.look(impostor(how).graph())},\"across\":${numbers[0]},\"numbers\":${gltf_edit.numbers_of(numbers)}$slots}}}"))
+            parts[k] = gltf_edit.parsed("{\"attributes\":{\"POSITION\":$place,\"NORMAL\":$at,\"TANGENT\":${at + 1},\"TEXCOORD_0\":${at + 2}},\"indices\":${at + 3},\"material\":$material}")
+            mine = true
+        }
+        // better levels of the mesh would take the place of the card
+        if mine { used = true; l.meshes[i] = gltf_edit.changed(l.meshes[i], [("primitives", gltf_edit.list(move parts)), ("extensions", .Null)]) }
+    }
+    if !used { return }
+    l.buffers.push(gltf_edit.parsed("{\"byteLength\":${b.len()}}"))
+    f.bins.push(move b)
+    f.take(move l)
+}
+/// Where the card is
+priv fn accessors_view(l: gltf_edit.Lists, at: u64) -> u64 { gltf_edit.whole(l.accessors[at], "bufferView") ?? 0 }
+

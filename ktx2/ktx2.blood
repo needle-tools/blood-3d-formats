@@ -143,7 +143,7 @@ priv fn unpacked_level(data: [u8], scheme: u64, size: u64, mut to: Plain) -> boo
     if n < 6 { return false }
     let packed: Vec<u8> = Vec.filled(n + 16, 0u8)
     let _ = std.slice.copy_from(mut packed[0..n], data)
-    if !blood_images.inflate_all(packed, n, mut to.bytes, size) || adler(to.bytes[0..size]) != std.bytes.load_u32_be(data, n - 4) { return false }
+    if !blood_deflate.inflate_all(packed, n, mut to.bytes, size) || adler(to.bytes[0..size]) != std.bytes.load_u32_be(data, n - 4) { return false }
     true
 }
 

@@ -1,0 +1,8 @@
+/// `needle_pixel_impostor`: voxels that stand for a detailed mesh, for the glTF extension of that name.
+Package {
+    name: "needle_pixel_impostor"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "gltf_edit" }, Dep { name: "materialx" }]
+}

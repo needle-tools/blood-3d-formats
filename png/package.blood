@@ -1,0 +1,8 @@
+/// `blood_png`: the rows of PNG files.
+Package {
+    name: "blood_png"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "blood_deflate" }]
+}

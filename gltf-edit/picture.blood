@@ -1,0 +1,64 @@
+/// Pictures of a file, and surfaces that something else stands for. Rays can't follow a shader that looks for its surface, so they meet these triangles instead. Only for programs with rays, which say how to
+/// read a picture
+namespace gltf_edit
+
+/// rgba: four bytes for each pixel, from the top left
+pub struct Picture { width: u32, height: u32, rgba: Vec<u8> }
+
+/// A material is drawn as always, or only with rays, or never with them
+pub const WITH_RAYS: u32 = 1
+pub const WITHOUT_RAYS: u32 = 2
+
+pub struct Surface { words: Vec<u32>, indices: Vec<u32>, low: [f32; 3], high: [f32; 3] }
+pub fn Surface.new() -> Surface { Surface { words: [], indices: [], low: [1.0e30f32; 3], high: [0.0f32 - 1.0e30; 3] } }
+/// A corner: its place, its normal, and four numbers for the shader
+pub fn Surface.corner(mut s: Surface, at: [f32; 3], n: [f32; 3], more: [f32; 4]) {
+    for k in 0..3u64 { s.low[k] = s.low[k].min(at[k]); s.high[k] = s.high[k].max(at[k]); s.words.push(at[k].to_bits()) }
+    for x in n { s.words.push(x.to_bits()) }
+    for x in more { s.words.push(x.to_bits()) }
+}
+pub fn Surface.count(s: Surface) -> u32 { (s.words.len() / 10).to_u32() }
+
+/// The picture of a texture, if the file has it inside
+pub fn File.picture(f: File, textures: Vec<std.json.Value>, i: u64) -> Option<Picture> {
+    let .Some(open) = f.open_picture else { return .None }
+    if i >= textures.len() { return .None }
+    let source = whole(textures[i], "source")
+    for name in ["EXT_texture_webp", "EXT_texture_avif", "KHR_texture_basisu"] { if extension(textures[i], name) is .Some(e) { if whole(e, "source") is .Some(s) { source = .Some(s) } } }
+    let .Some(s) = source else { return .None }
+    let .Some(image) = item(f.doc, "images", s) else { return .None }
+    let .Some(v) = whole(image, "bufferView") else { return .None }
+    let .Some(view_) = item(f.doc, "bufferViews", v) else { return .None }
+    let (b, from, long) = (whole(view_, "buffer") ?? 0, whole(view_, "byteOffset") ?? 0, whole(view_, "byteLength") ?? 0)
+    if b >= f.bins.len() || from + long > f.bins[b].len() { return .None }
+    let bin: [u8] = f.bins[b]
+    let x = Picture { width: 0u32, height: 0u32, rgba: [] }
+    if open(bin[from..from + long], mut x) && x.width != 0u32 && x.height != 0u32 && x.rgba.len() == x.width.to_u64() * x.height.to_u64() * 4 { .Some(move x) } else { .None }
+}
+@inline(always)
+pub fn Picture.at(p: Picture, x: u64, y: u64) -> u64 { (std.num.min(y, p.height.to_u64() - 1) * p.width.to_u64() + std.num.min(x, p.width.to_u64() - 1)) * 4 }
+
+/// Word i of a picture that has whole numbers. wide: how many are in a row
+pub fn Picture.word(p: Picture, wide: u64, i: u64) -> u32 { let k = p.at(i % wide, i / wide); p.rgba[k].to_u32() | p.rgba[k + 1].to_u32() << 8u32 | p.rgba[k + 2].to_u32() << 16u32 | p.rgba[k + 3].to_u32() << 24u32 }
+
+/// Adds the triangles to the file, as a part of a mesh
+pub fn Surface.write(s: Surface, mut l: Lists, mut b: Vec<u8>, buffer: u64, material: u64) -> std.json.Value {
+    let from = b.len()
+    for x in s.words { word(mut b, x) }
+    let end = b.len()
+    for x in s.indices { word(mut b, x) }
+    let (v, a, n) = (l.views.len(), l.accessors.len(), s.count())
+    l.views.push(parsed("{\"buffer\":$buffer,\"byteOffset\":$from,\"byteLength\":${end - from},\"byteStride\":40}"))
+    l.views.push(parsed("{\"buffer\":$buffer,\"byteOffset\":$end,\"byteLength\":${b.len() - end}}"))
+    l.accessors.push(parsed("{\"bufferView\":$v,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\",\"min\":[${s.low[0]},${s.low[1]},${s.low[2]}],\"max\":[${s.high[0]},${s.high[1]},${s.high[2]}]}"))
+    for (at, kind) in [(12u64, "VEC3"), (24, "VEC2"), (32, "VEC2")] { l.accessors.push(parsed("{\"bufferView\":$v,\"byteOffset\":$at,\"componentType\":5126,\"count\":$n,\"type\":\"$kind\"}")) }
+    l.accessors.push(parsed("{\"bufferView\":${v + 1},\"componentType\":5125,\"count\":${s.indices.len()},\"type\":\"SCALAR\"}"))
+    parsed("{\"attributes\":{\"POSITION\":$a,\"NORMAL\":${a + 1},\"TEXCOORD_0\":${a + 2},\"TEXCOORD_1\":${a + 3}},\"indices\":${a + 4},\"material\":$material}")
+}
+
+/// The axis, right and up of a side, as fb_side() has them
+pub const SIDE: [[[f32; 3]; 3]; 6] = [
+    [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], [[-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]],
+    [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]], [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+    [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+]

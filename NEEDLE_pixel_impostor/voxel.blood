@@ -1,0 +1,264 @@
+/// NEEDLE_pixel_impostor: an object as a grid of cells, in the way that the file wants to be shown. After three-mesh-effects 0.4.0 by Needle (MIT, see NOTICE.md)
+namespace needle_pixel_impostor
+
+pub const VOXELS: str = "NEEDLE_pixel_impostor"
+
+// The numbers: 0-2 cells, 3 columns of slices in the picture, 4 rows of them, 5-7 where the grid starts, 8-10 its size, 11 and 12 size of the picture, 13 and 14 of that with the bits, 15 how much the
+// baked normals count, 16 pixels of a square, 17 how large it is drawn, 18 how it snaps: 0 to its size, 1 to one square, 2 only its middle. 19 the alpha that counts
+
+priv const CELL: str = "fn fv_at(i:u32,w:f32)->vec2u{let n=u32(w);return vec2u(i%n,i/n);}
+"
+priv const SPARSE: str = "fn fv_word(i:u32,p:u32)->u32{let b=vec4u(textureLoad(t3,fv_at(i,num(p+13u)),0)*255.+.5);return b.x|(b.y<<8u)|(b.z<<16u)|(b.w<<24u);}
+fn fv_full(c:vec3u,p:u32)->bool{let i=c.x+(c.z+c.y*u32(num(p+2u)))*u32(num(p));return ((fv_word((i>>5u)*2u,p)>>(i&31u))&1u)==1u;}
+fn fv_texel(c:vec3u,p:u32)->vec2u{let i=c.x+(c.z+c.y*u32(num(p+2u)))*u32(num(p));let k=(i>>5u)*2u;return fv_at(fv_word(k+1u,p)+countOneBits(fv_word(k,p)&((1u<<(i&31u))-1u)),num(p+11u));}
+"
+priv const DENSE: str = "fn fv_texel(c:vec3u,p:u32)->vec2u{let n=u32(num(p+3u));return vec2u((c.y%n)*u32(num(p))+c.x,(c.y/n)*u32(num(p+2u))+c.z);}
+fn fv_full(c:vec3u,p:u32)->bool{return textureLoad(t0,fv_texel(c,p),0).a>.5;}
+"
+/// From cell to cell along the ray, until one is full. n: the side of the cell where the ray comes in
+priv const WALK: str = "struct FvHit{t:f32,n:vec3f,c:vec3u,ok:bool}
+fn fv_find(o:vec3f,r:vec3f,q:u32,p:u32)->FvHit{var z=FvHit(0.,vec3f(0.),vec3u(0u),false);let d=num3(p);let step_=select(vec3f(-1.),vec3f(1.),r>=vec3f(0.));let safe=step_*max(abs(r),vec3f(1e-10));
+let a=(num3(q)-num3(q+3u)-o)/safe;let b=(num3(q)+num3(q+3u)-o)/safe;let lo=min(a,b);let hi=max(a,b);let enter=max(max(max(lo.x,lo.y),lo.z),0.);if(min(min(hi.x,hi.y),hi.z)<enter){return z;}
+var n=vec3f(0.,0.,1.);if(lo.x>=lo.y&&lo.x>=lo.z){n=vec3f(1.,0.,0.);}else if(lo.y>=lo.z){n=vec3f(0.,1.,0.);}
+let k=d/num3(p+8u);let v=safe*k;let g=(o+safe*enter-num3(p+5u))*k+v*(min(min(1./k.x,1./k.y),1./k.z)*.001);var c=floor(g);let more=1./abs(v);var next=(c+max(step_,vec3f(0.))-g)/v;var t=enter;
+let most=u32(d.x+d.y+d.z)+3u;for(var i=0u;i<most;i++){if(any(c<vec3f(0.))||any(c>=d)){break;}
+if(fv_full(vec3u(c),p)){z=FvHit(t,-n*step_,vec3u(c),true);break;}
+if(next.x<=next.y&&next.x<=next.z){n=vec3f(1.,0.,0.);}else if(next.y<=next.z){n=vec3f(0.,1.,0.);}else{n=vec3f(0.,0.,1.);}
+t=enter+dot(next,n);c+=n*step_;next+=n*more;}return z;}
+"
+// the ray through the middle of a square of pixels, so that all of them see the same
+priv const SNAP: str = "let M0=fc_node(i.id.z);let size=num(p+16u);let at=(floor(i.pos.xy/size)+.5)*size;let X=normalize(vec3f(F.view[0].x,F.view[1].x,F.view[2].x));let Y=normalize(vec3f(F.view[0].y,F.view[1].y,F.view[2].y));let Z=fc_back();
+let sx=vec3f(F.clip[0].x,F.clip[1].x,F.clip[2].x);let sy=vec3f(F.clip[0].y,F.clip[1].y,F.clip[2].y);let e=vec2f(at.x/F.size.x*2.-1.,1.-at.y/F.size.y*2.);var w0_=F.eye.xyz;var w1_=vec3f(0.);
+if(fc_flat()){let c=F.clip*vec4f(F.eye.xyz,1.);w0_+=X*((e.x-c.x)/dot(sx,X))+Y*((e.y-c.y)/dot(sy,Y))+Z*length(i.world-F.eye.xyz)*4.;w1_=w0_-Z;}
+else{w1_=w0_-Z+X*((e.x+dot(sx,Z))/dot(sx,X))+Y*((e.y+dot(sy,Z))/dot(sy,Y));}
+let o=fc_local(M0,w0_);let ray=normalize(fc_local(M0,w1_)-o);"
+priv const STRAIGHT: str = "let o=i.color.xyz;let ray=normalize(i.uv.xyz-o);"
+priv const VOLUME: str = "let z=fv_find(o,ray,p+24u,p);w3=0.;if(z.ok){let e=fv_texel(z.c,p);let b=textureLoad(t0,e,0);let M=fc_node(i.id.z);w302=(M*vec4f(o+ray*z.t,1.)).xyz;var n=z.n;NORMALw300=fc_out(M,n);w0=b.rgb;w3=select(0.,1.,b.a>num(p+19u));DRESS}
+"
+priv const BAKED: str = "let y=textureLoad(t1,e,0).xyz*2.-1.;if(dot(y,y)>1e-8){let u=normalize(y);n=normalize(mix(n,u*select(1.,-1.,dot(u,n)<0.),num(p+15u)));}"
+priv const DRESS: str = "let s=textureLoad(t2,e,0);w11=s.r;w9=max(s.g,.04);w8=s.b;"
+
+/// A square for each cell, which snaps to a grid of the picture. o.uv.xy: the corner, o.uv.zw: its place in the picture of the cells, o.color: the middle of the cell, and then the way from it to the camera
+priv const SQUARE: str = "let M=fc_node(o.id.z);let c=(M*vec4f(o.color.xyz,1.)).xyz;let at=F.clip*vec4f(c,1.);let half_=F.size.xy*.5;let css=(at.xy/at.w+1.)*half_;var wide=vec2f(0.);
+for(var k=0u;k<3u;k++){let y=F.clip*vec4f(c+M[k].xyz*(num(p+8u+k)/num(p+k)*.5),1.);wide+=abs((y.xy/y.w+1.)*half_-css);}
+let size=num(p+16u);let how=num(p+18u);var many=max(ceil(max(wide.x,wide.y)*2./size-.5),1.);if(how==1.){many=1.;}
+let odd=many-2.*floor(many*.5)>.5;let mid=select(floor(css/size+.5)*size,(floor(css/size)+.5)*size,odd||how==2.);let to=(mid+o.uv.xy*many*size*num(p+17u)*.52)/half_-1.;
+let X=normalize(vec3f(F.view[0].x,F.view[1].x,F.view[2].x));let Y=normalize(vec3f(F.view[0].y,F.view[1].y,F.view[2].y));let d=(to-at.xy/at.w)*at.w;
+o.world=c+X*(d.x/dot(vec3f(F.clip[0].x,F.clip[1].x,F.clip[2].x),X))+Y*(d.y/dot(vec3f(F.clip[0].y,F.clip[1].y,F.clip[2].y),Y));
+var eye=fc_local(M,F.eye.xyz)-o.color.xyz;if(fc_flat()){eye=fc_local(M,fc_back()+M[3].xyz);}o.color=vec4f(normalize(eye),1.);
+"
+/// The same on the shell of a grid that moves with bones: o.world has the middle of the cell after them, o.color the normal of the side at rest and which sides of the cell there are. Only the side that looks
+/// to the camera most is drawn
+priv fn ridden_shader() -> str {
+    let eye = "var eye=fc_local(M,F.eye.xyz)-o.color.xyz;if(fc_flat()){eye=fc_local(M,fc_back()+M[3].xyz);}o.color=vec4f(normalize(eye),1.);"
+    let side = "var eye=fc_local(M,F.eye.xyz)-fc_local(M,c);if(fc_flat()){eye=fc_local(M,fc_back()+M[3].xyz);}eye=normalize(eye);let sides=u32(o.color.w+.5);var best=-2.;
+for(var k=0u;k<6u;k++){if(((sides>>k)&1u)==1u){let a=select(select(eye.y,eye.z,k<4u),eye.x,k<2u);best=max(best,select(-a,a,(k&1u)==1u));}}
+let on=dot(o.color.xyz,eye)>=best-1e-5;if(!on){o.world=c;}o.color=vec4f(eye,select(0.,1.,on));"
+    SQUARE.replace("let c=(M*vec4f(o.color.xyz,1.)).xyz;", "let c=o.world;").replace(eye, side)
+}
+priv const FLAT: str = "let e=vec2u(i.uv.zw*vec2f(num(p+11u),num(p+12u)));let b=textureLoad(t0,e,0);let M=fc_node(i.id.z);var n=normalize(i.color.xyz);NORMALw300=fc_out(M,n);w0=b.rgb;w3=select(0.,1.,b.a>num(p+19u));DRESS
+"
+/// The shell of the file with the normals that belong to it
+priv const SHELL: str = "let e=vec2u(i.uv.xy*vec2f(num(p+11u),num(p+12u)));let M=fc_node(i.id.z);var n=normalize(i.normal*mat3x3f(M[0].xyz,M[1].xyz,M[2].xyz));NORMALw300=fc_out(M,n);w0=textureLoad(t0,e,0).rgb;DRESS
+"
+
+/// What the file wants to see
+@derive(Copy, Eq)
+priv enum Shown { Shell, Squares, Volume, Screen }
+priv struct Grid { shown: Shown, sparse: bool, normals: bool, dressed: bool, bones: bool = false }
+priv fn Grid.text(g: Grid) -> gltf_edit.Text {
+    let sets: Vec<(u32, u32)> = [(materialx.NORMAL_WORD, 3)]
+    sets.push((0, 3))
+    if g.shown != .Shell { sets.push((3, 1)) }
+    if g.dressed || g.shown == .Shell { sets.push((8, 1)); sets.push((9, 1)); sets.push((11, 1)) }
+    if g.shown == .Volume || g.shown == .Screen { sets.push((materialx.PLACE_WORD, 3)) }
+    // the processor has this as a single step of its own
+    let name = if g.sparse { "march_cells_1" } else { "march_cells_0" }
+    let volume = "$CELL${if g.sparse { SPARSE } else { DENSE }}${WALK.replace("fv_find", name)}"
+    let pixel = match g.shown { .Shell => SHELL.clone(), .Squares => if g.bones { FLAT.replace("select(0.,1.,b.a>num(p+19u))", "select(0.,1.,b.a>num(p+19u)&&i.color.w>.5)") } else { FLAT.clone() }, .Volume => "$STRAIGHT\n${VOLUME.replace("fv_find", name)}", .Screen => "$SNAP\n${VOLUME.replace("fv_find", name)}" }
+    gltf_edit.Text {
+        vertex: match g.shown { .Shell => "", .Squares => if g.bones { ridden_shader() } else { SQUARE.clone() }, _ => gltf_edit.CUBE.replace("STRIDE", "15") }, helpers: gltf_edit.NODE.clone(), reads: match g.shown { .Volume | .Screen => move volume, _ => "" },
+        pixel: pixel.replace("NORMAL", if g.normals { BAKED } else { "" }).replace("DRESS", if g.dressed { DRESS } else if g.shown == .Shell { "w11=1.;w9=1.;w8=0.;" } else { "" }), sets, moves: false
+    }
+}
+
+priv fn yes(v: std.json.Value, key: str, other: bool) -> bool { match v.get_view(key) { .Some(x) => x.as_bool() ?? other, .None => other } }
+/// What a file says about one. None: this version, or this part of it, isn't known
+priv fn grid_of(e: std.json.Value) -> Option<(Vec<f32>, Grid)> {
+    let version = gltf_edit.text(e, "version")
+    let new = version.starts_with("4.")
+    let old = gltf_edit.whole(e, "version") ?? 0
+    if !new && (old < 1 || old > 3) { return .None }
+    let .Some(show) = e.get_view("display") else { return .None }
+    let shown: Shown = match gltf_edit.text(show, "mode") { "geometry" => .Shell, "vertex-snap" => .Squares, "raycast" => .Volume, "screen-pixels" => .Screen, _ => { return .None } }
+    let sparse = gltf_edit.text(e, "storage") == "sparse"
+    if old == 3 && !sparse || new && !sparse && gltf_edit.text(e, "storage") != "dense" { return .None }
+    let (.Some(cells), .Some(low), .Some(size)) = (gltf_edit.floats(e, "dimensions", 3), gltf_edit.floats(e, "volumeMin", 3), gltf_edit.floats(e, "volumeSize", 3)) else { return .None }
+    for k in 0..3u64 { if !(cells[k] >= 1.0 && cells[k] <= 4096.0 && cells[k] == cells[k].floor() && size[k] > 0.0) { return .None } }
+    let (columns, rows) = (gltf_edit.whole(e, "atlasColumns") ?? 0, gltf_edit.whole(e, "atlasRows") ?? 0)
+    if !sparse && (columns == 0 || rows == 0) { return .None }
+    let picture: Option<Vec<f32>> = if sparse { gltf_edit.floats(e, "surfaceAtlasSize", 2) } else { .Some([columns.to_f32() * cells[0], rows.to_f32() * cells[2]]) }
+    let bits: Option<Vec<f32>> = if sparse { gltf_edit.floats(e, "indexAtlasSize", 2) } else { .Some([1.0f32, 1.0]) }
+    let (.Some(wide), .Some(list_)) = (picture, bits) else { return .None }
+    if !(wide[0] >= 1.0 && wide[1] >= 1.0 && list_[0] >= 1.0 && list_[1] >= 1.0) { return .None }
+    let v: Vec<f32> = []
+    gltf_edit.put(mut v, cells)
+    gltf_edit.put(mut v, [columns.to_f32(), rows.to_f32()])
+    gltf_edit.put(mut v, low)
+    gltf_edit.put(mut v, size)
+    gltf_edit.put(mut v, wide)
+    gltf_edit.put(mut v, list_)
+    let snap: f32 = match gltf_edit.text(show, "snapMode") { "single-cell" => 1.0, "center-only" => 2.0, _ => 0.0 }
+    gltf_edit.put(mut v, [(gltf_edit.real(show, "projectedNormalMix") ?? 1.0).clamp(0.0, 1.0).to_f32(), (gltf_edit.real(show, "pixelSize") ?? 5.0).clamp(1.0, 64.0).to_f32(), (gltf_edit.real(show, "splatScale") ?? 1.0).clamp(0.01, 4.0).to_f32(), snap, (gltf_edit.real(e, "alphaCutoff") ?? 0.5).to_f32()])
+    while v.len() < gltf_edit.HEAD { v.push(0.0) }
+    // the part of the grid that has something in it
+    let (from, long) = (gltf_edit.floats(e, "occupiedMin", 3) ?? low.clone(), gltf_edit.floats(e, "occupiedSize", 3) ?? size.clone())
+    for k in 0..3u64 { v.push(from[k] + long[k] * 0.5) }
+    for k in 0..3u64 { if !(long[k] > 0.0) { return .None }; v.push(long[k] * 0.5) }
+    gltf_edit.put(mut v, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+    .Some((move v, Grid { shown, sparse, normals: e.get_view("normalAtlas").is_some(), dressed: e.get_view("ormAtlas").is_some() && yes(show, "pbr", true) }))
+}
+
+/// The middle of each cell and where the picture has it: from the list of the file, or from its shell. None: neither can be read
+priv fn listed_cells(f: gltf_edit.File, e: std.json.Value, part: std.json.Value, v: [f32]) -> Option<Vec<[f32; 5]>> {
+    let r: Vec<[f32; 5]> = []
+    if gltf_edit.whole(e, "surfacePoints") is .Some(i) { if f.numbers(i, 3) is .Some(x) {
+        for n in 0..x.len() / 3 {
+            let at = n.to_f32()
+            let c = [0.0f32; 3]
+            for k in 0..3u64 { c[k] = v[5 + k] + (x[n * 3 + k] + 0.5) / v[k] * v[8 + k] }
+            r.push([c[0], c[1], c[2], (at - (at / v[11]).floor() * v[11] + 0.5) / v[11], ((at / v[11]).floor() + 0.5) / v[12]])
+        }
+        return .Some(move r)
+    } }
+    let .Some(a) = part.get_view("attributes") else { return .None }
+    let (.Some(i), .Some(j)) = (gltf_edit.whole(a, "_VOXEL_CENTER"), gltf_edit.whole(a, "TEXCOORD_0")) else { return .None }
+    let (.Some(c), .Some(uv)) = (f.numbers(i, 3), f.numbers(j, 2)) else { return .None }
+    if c.len() / 3 != uv.len() / 2 { return .None }
+    // each side of a cell has its own corners there
+    let seen = Set.new<u64>()
+    for n in 0..c.len() / 3 {
+        let key = (uv[n * 2 + 1] * v[12]).floor().max(0.0).to_u64() * v[11].to_u64() + (uv[n * 2] * v[11]).floor().max(0.0).to_u64()
+        if seen.insert(key) { r.push([c[n * 3], c[n * 3 + 1], c[n * 3 + 2], uv[n * 2], uv[n * 2 + 1]]) }
+    }
+    .Some(move r)
+}
+priv fn squares(mut l: gltf_edit.Lists, mut b: Vec<u8>, buffer: u64, cells: [[f32; 5]], v: [f32], material: u64) -> std.json.Value {
+    let from = b.len()
+    for c in cells { for (x, y) in [(0.0f32 - 1.0, 0.0f32 - 1.0), (1.0, 0.0 - 1.0), (1.0, 1.0), (0.0 - 1.0, 1.0)] { for k in [0.0f32, 0.0, 0.0, x, y, c[3], c[4], c[0], c[1], c[2], 1.0] { gltf_edit.word(mut b, k.to_bits()) } } }
+    let end = b.len()
+    for i in 0..cells.len() { for k in [0u64, 1, 2, 0, 2, 3] { gltf_edit.word(mut b, (i * 4 + k).to_u32()) } }
+    let (w, a, n) = (l.views.len(), l.accessors.len(), cells.len() * 4)
+    l.views.push(gltf_edit.parsed("{\"buffer\":$buffer,\"byteOffset\":$from,\"byteLength\":${end - from},\"byteStride\":44}"))
+    l.views.push(gltf_edit.parsed("{\"buffer\":$buffer,\"byteOffset\":$end,\"byteLength\":${b.len() - end}}"))
+    l.accessors.push(gltf_edit.parsed("{\"bufferView\":$w,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\",\"min\":[${v[24] - v[27]},${v[25] - v[28]},${v[26] - v[29]}],\"max\":[${v[24] + v[27]},${v[25] + v[28]},${v[26] + v[29]}]}"))
+    for (at, kind) in [(12u64, "VEC2"), (20, "VEC2"), (28, "VEC4")] { l.accessors.push(gltf_edit.parsed("{\"bufferView\":$w,\"byteOffset\":$at,\"componentType\":5126,\"count\":$n,\"type\":\"$kind\"}")) }
+    l.accessors.push(gltf_edit.parsed("{\"bufferView\":${w + 1},\"componentType\":5125,\"count\":${cells.len() * 6},\"type\":\"SCALAR\"}"))
+    gltf_edit.parsed("{\"attributes\":{\"POSITION\":$a,\"TEXCOORD_0\":${a + 1},\"TEXCOORD_1\":${a + 2},\"COLOR_0\":${a + 3}},\"indices\":${a + 4},\"material\":$material}")
+}
+/// The shell of a file as carrier of squares that move with its bones. None: something for that isn't there
+priv fn ridden(f: gltf_edit.File, mut l: gltf_edit.Lists, mut b: Vec<u8>, buffer: u64, part: std.json.Value, v: [f32], material: u64) -> Option<std.json.Value> {
+    let .Some(a) = part.get_view("attributes") else { return .None }
+    let lists: Vec<Vec<f32>> = []
+    for (name, n) in [("_VOXEL_CENTER", 3u64), ("_VOXEL_CORNER", 2), ("TEXCOORD_0", 2), ("NORMAL", 3), ("_VOXEL_FACE_MASK", 1)] {
+        let .Some(i) = gltf_edit.whole(a, name) else { return .None }
+        let .Some(x) = f.numbers(i, n) else { return .None }
+        if lists.len() != 0 && x.len() / n != lists[0].len() / 3 { return .None }
+        lists.push(move x)
+    }
+    let (from, n) = (b.len(), lists[0].len() / 3)
+    for i in 0..n { for k in 0..5u64 { let many = [3u64, 2, 2, 3, 1][k]; for c in 0..many { gltf_edit.word(mut b, lists[k][i * many + c].to_bits()) } } }
+    let (w, at) = (l.views.len(), l.accessors.len())
+    l.views.push(gltf_edit.parsed("{\"buffer\":$buffer,\"byteOffset\":$from,\"byteLength\":${b.len() - from},\"byteStride\":44}"))
+    l.accessors.push(gltf_edit.parsed("{\"bufferView\":$w,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\",\"min\":[${v[24] - v[27]},${v[25] - v[28]},${v[26] - v[29]}],\"max\":[${v[24] + v[27]},${v[25] + v[28]},${v[26] + v[29]}]}"))
+    for (o, kind) in [(12u64, "VEC2"), (20, "VEC2"), (28, "VEC4")] { l.accessors.push(gltf_edit.parsed("{\"bufferView\":$w,\"byteOffset\":$o,\"componentType\":5126,\"count\":$n,\"type\":\"$kind\"}")) }
+    let r = "\"POSITION\":$at,\"TEXCOORD_0\":${at + 1},\"TEXCOORD_1\":${at + 2},\"COLOR_0\":${at + 3}"
+    for name in ["JOINTS_0", "WEIGHTS_0", "JOINTS_1", "WEIGHTS_1"] { if gltf_edit.whole(a, name) is .Some(i) { r.push(",\"$name\":$i") } }
+    let order = match gltf_edit.whole(part, "indices") { .Some(i) => "\"indices\":$i,", .None => "" }
+    .Some(gltf_edit.parsed("{\"attributes\":{$r},$order\"material\":$material}"))
+}
+
+/// Shows the grids in the way that their file asks for. Without such a wish, and with a version that isn't known, the mesh of the file stays
+pub fn open(mut f: gltf_edit.File) {
+    let (l, b, buffer, used) = (f.lists(), Vec.new<u8>(), f.bins.len(), false)
+    let (textures, samplers, scenes) = (gltf_edit.all(f.doc, "textures"), gltf_edit.all(f.doc, "samplers"), gltf_edit.all(f.doc, "scenes"))
+    for i in 0..l.meshes.len() {
+        let parts = gltf_edit.all(l.meshes[i], "primitives")
+        let skinned = false
+        for n in l.nodes { if gltf_edit.whole(n, "mesh") == .Some(i) && n.get_view("skin") is .Some(_) { skinned = true } }
+        let mine = false
+        // parts that leave the bones, and what is shown for them
+        let (away, rest): (Vec<u64>, Vec<std.json.Value>) = ([], [])
+        for k in 0..parts.len() {
+            let .Some(e) = gltf_edit.extension(parts[k], VOXELS) else { continue }
+            if e.get_view("display") is .None { continue }
+            let .Some((v, g)) = grid_of(e) else { f.notes.push("$VOXELS: a version or a mode that isn't known, so its plain mesh is shown"); continue }
+            // as in Needle's runtime, a grid that rays go through stays at rest, next to the bones. Squares move with them
+            let still = skinned && (g.shown == .Volume || g.shown == .Screen)
+            g.bones = skinned && g.shown == .Squares
+            let slots = ""
+            let there = true
+            for (n, slot, needed) in [("atlas", 0u32, true), ("normalAtlas", 1, g.normals), ("ormAtlas", 2, g.dressed), ("indexAtlas", 3, g.sparse && (g.shown == .Volume || g.shown == .Screen))] { if needed { match f.clear(mut textures, mut samplers, e, n) { .Some(x) => slots.push(",\"texture$slot\":{\"index\":$x,\"exact\":true}"), .None => { there = false } } } }
+            if !there { f.notes.push("$VOXELS: a picture is missing, so its plain mesh is shown"); continue }
+            let cells: Vec<[f32; 5]> = []
+            if g.shown == .Squares && !g.bones { match listed_cells(f, e, parts[k], v) { .Some(x) => { cells = x }, .None => { f.notes.push("$VOXELS: its cells can't be read, so its plain mesh is shown"); continue } } }
+            // the triangles that rays meet
+            let surface: Option<gltf_edit.Surface> = .None
+            if g.shown != .Shell && !g.bones && f.open_picture is .Some(_) {
+                let (atlas, index) = (textures.len(), Option<u64>.None)
+                if f.clear(mut textures, mut samplers, e, "atlas") is .Some(x) { atlas = x }
+                if g.sparse { index = f.clear(mut textures, mut samplers, e, "indexAtlas") }
+                let full = if g.sparse && index is .None { Option<Vec<[f32; 5]>>.None } else { full_cells(f, textures, atlas, index, v) }
+                if full is .None { full = listed_cells(f, e, parts[k], v) }
+                if full is .Some(x) { surface = cells_surface(v, x) }
+            }
+            let shell_stands = g.bones && f.open_picture is .Some(_)
+            let stands = if surface is .Some(_) || shell_stands { "\"stands\":${gltf_edit.WITHOUT_RAYS}," } else { "" }
+            let material = l.materials.len()
+            let look = "\"NEEDLE_look\":{$stands\"look\":${f.look(g.text().graph())},\"across\":4,\"numbers\":${gltf_edit.numbers_of(v)}$slots}"
+            if g.shown == .Shell {
+                let base = gltf_edit.item(f.doc, "materials", gltf_edit.whole(parts[k], "material") ?? 0xffffffff)
+                let m = match base { .Some(x) => x.to_owned(), .None => gltf_edit.parsed("{}") }
+                let more = match m.get_view("extensions") { .Some(x) => x.to_owned(), .None => gltf_edit.parsed("{}") }
+                l.materials.push(gltf_edit.changed(m, [("extensions", gltf_edit.changed(more, [("NEEDLE_look", gltf_edit.parsed("{$look}").get("NEEDLE_look") ?? std.json.Value.Null)]))]))
+                parts[k] = gltf_edit.changed(parts[k], [("material", gltf_edit.parsed("$material")), ("extensions", .Null)])
+            } else {
+                l.materials.push(gltf_edit.parsed("{\"name\":\"pixel impostor\",\"alphaMode\":\"MASK\",\"pbrMetallicRoughness\":{\"metallicFactor\":0},\"extensions\":{$look}}"))
+                let before = parts[k].clone()
+                let made = if g.bones {
+                    match ridden(f, mut l, mut b, buffer, before, v, material) { .Some(x) => move x, .None => { l.materials.truncate(material); f.notes.push("$VOXELS: its shell doesn't say which cells it belongs to, so its plain mesh is shown"); continue } }
+                } else if g.shown == .Squares { squares(mut l, mut b, buffer, cells, v, material) } else { gltf_edit.cubes(mut l, mut b, buffer, v, 15, material) }
+                if still { away.push(k); rest.push(move made) } else { parts[k] = move made }
+                if surface.is_some() || shell_stands {
+                    let more = l.materials.len()
+                    let shell = Grid { shown: .Shell, ..g }
+                    l.materials.push(gltf_edit.parsed("{\"name\":\"surface of a pixel impostor\",\"pbrMetallicRoughness\":{\"metallicFactor\":0},\"extensions\":{\"NEEDLE_look\":{\"stands\":${gltf_edit.WITH_RAYS},\"look\":${f.look(shell.text().graph())},\"across\":4,\"numbers\":${gltf_edit.numbers_of(v)}$slots}}}"))
+                    if surface is .Some(s) { let x = s.write(mut l, mut b, buffer, more); if still { rest.push(move x) } else { parts.push(move x) } }
+                    else { parts.push(gltf_edit.changed(before, [("material", gltf_edit.parsed("$more")), ("extensions", .Null)])) }
+                }
+            }
+            mine = true
+        }
+        if away.len() != 0 {
+            let kept: Vec<std.json.Value> = []
+            for k in 0..parts.len() { if !away.contains(k) { kept.push(parts[k].clone()) } }
+            parts = move kept
+            let node = l.nodes.len()
+            for n in mut scenes {
+                let there = false
+                for x in f.stands(n) { if x.mesh == i { there = true } }
+                if !there { continue }
+                let nodes = gltf_edit.all(n, "nodes")
+                nodes.push(gltf_edit.parsed("$node"))
+                n = gltf_edit.changed(n, [("nodes", gltf_edit.list(move nodes))])
+            }
+            l.nodes.push(gltf_edit.parsed("{\"name\":\"pixel impostor\",\"mesh\":${l.meshes.len()}}"))
+            l.meshes.push(gltf_edit.changed(gltf_edit.parsed("{}"), [("primitives", gltf_edit.list(move rest))]))
+        }
+        if mine { used = true; l.meshes[i] = gltf_edit.changed(l.meshes[i], [("primitives", gltf_edit.list(move parts)), ("extensions", .Null)]) }
+    }
+    if !used { return }
+    if b.len() != 0 { l.buffers.push(gltf_edit.parsed("{\"byteLength\":${b.len()}}")); f.bins.push(move b) }
+    f.take(move l)
+    f.doc = gltf_edit.changed(f.doc, [("textures", gltf_edit.list(move textures)), ("samplers", gltf_edit.list(move samplers)), ("scenes", gltf_edit.list(move scenes))])
+}

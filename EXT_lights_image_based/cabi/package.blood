@@ -1,0 +1,9 @@
+/// `blood_image_light.cabi`: `blood_image_light` for C and JavaScript. `EXT_lights_image_based.wasm` is made from it.
+Package {
+    name: "blood_image_light.cabi"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "blood_image_light" }]
+    ffi: Ffi { symbols: ["image_light_*"] }
+}

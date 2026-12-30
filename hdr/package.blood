@@ -1,0 +1,7 @@
+/// `blood_hdr`: Radiance .hdr files.
+Package {
+    name: "blood_hdr"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

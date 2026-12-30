@@ -1,5 +1,0 @@
-namespace blood_effects.cabi
-
-/// blood_effects.open_into
-@export("effects_open")
-pub fn open(json: [u8], data: [u8], sizes: [u32], mut out: [u8]) -> u32 { blood_effects.open_into(json, data, sizes, mut out) }

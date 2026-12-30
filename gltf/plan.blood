@@ -372,7 +372,7 @@ priv fn unit(a: Access) -> f32 { if !a.normalized { 1.0 } else if a.component ==
 /// Words of a cloud of Gaussian splats (KHR_gaussian_splatting): the node where it stands, splats, flags (1: the colours are linear, 2 and 3 << 1: degree of the spherical
 /// harmonics, HIDDEN), its instances (0, or which ones, from 1), the node of the file. Then from word 8 on four words for each attribute: buffer (NONE: not there, VIRTUAL: in the
 /// geometry), first byte, bytes to the next one, type | numbers << 16 | 1 << 24 if whole numbers stand for 0 to 1. The attributes are position, rotation, scale, opacity and the
-/// 16 coefficients. The host packs the splats, see splats/pack.blood
+/// 16 coefficients. The host packs the splats, see KHR_gaussian_splatting/pack.blood
 pub const CLOUD: u64 = 88
 /// Flag of a cloud in its word 2: its colours are linear, not sRGB.
 pub const LINEAR: u32 = 1

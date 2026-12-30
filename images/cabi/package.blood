@@ -1,8 +1,0 @@
-/// `blood_images.cabi`: `blood_images` for JavaScript. `inflate.wasm` is made from it.
-Package {
-    name: "blood_images.cabi"
-    version: "0.1.0"
-    src: "."
-    deps: [Dep { name: "blood_images" }]
-    ffi: Ffi { symbols: ["rgbe", "exr", "png_rows", "jpeg", "jpeg_*", "pack", "quarter", "levels", "vp8", "webp", "rows"], common: Link { ld_flags: ["--allow-undefined"] } }
-}

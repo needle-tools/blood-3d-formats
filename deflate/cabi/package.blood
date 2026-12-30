@@ -1,0 +1,9 @@
+/// `blood_deflate.cabi`: `blood_deflate` for C and JavaScript. `deflate.wasm` is made from it.
+Package {
+    name: "blood_deflate.cabi"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "blood_deflate" }]
+    ffi: Ffi { symbols: ["inflate", "inflate_part", "resolve"] }
+}

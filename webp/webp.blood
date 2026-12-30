@@ -1,0 +1,201 @@
+namespace blood_webp
+
+// WebP files on the processor alone: the parts of a file, and alpha.
+// Taken from bwebp (MIT, © Needle Tools GmbH), a WebP encoder and decoder in Blood.
+
+@overflow(wrap)
+priv fn u24(data: [u8], at: u64) -> u64 { data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16) }
+
+/// The chunks of a picture, from and to where they go: which kind it is, the picture itself, and its alpha if
+/// that's on its own.
+priv struct Chunks { lossless: bool, at: u64, end: u64, alpha: u64, alpha_end: u64 }
+
+/// Find the picture chunks in `data`.
+@overflow(wrap)
+priv fn chunks_of(data: [u8]) -> Chunks fails { Broken } {
+    let at: u64 = 0
+    let alpha = [0u64; 2]
+    while at + 8 <= data.len() {
+        let size = std.bytes.load_u32_le(data, at + 4).to_u64()
+        let from = at + 8
+        // The last chunk may be cut short; its decoder finds out.
+        let to = if from + size > data.len() { data.len() } else { from + size }
+        let name = std.bytes.load_u32_le(data, at)
+        if name == 0x4c385056 || name == 0x20385056 { return Chunks { lossless: name == 0x4c385056, at: from, end: to, alpha: alpha[0], alpha_end: alpha[1] } }
+        if name == 0x48504c41 && alpha[1] == 0 { alpha = [from, to] }
+        at = from + size + (size & 1)
+    }
+    fail Broken { at }
+}
+
+/// Width and height of the picture that chunk `c` holds
+@overflow(wrap)
+priv fn size_of(data: [u8], c: Chunks) -> [u64; 2] fails { Broken } {
+    if c.end < c.at + (if c.lossless { 5u64 } else { 10 }) { fail Broken { at: c.at } }
+    if c.lossless {
+        let bits = std.bytes.load_u32_le(data, c.at + 1).to_u64()
+        return [(bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1]
+    }
+    let bits = std.bytes.load_u32_le(data, c.at + 6).to_u64()
+    [bits & 0x3fff, (bits >> 16) & 0x3fff]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn clip(v: i32) -> u8 { (if v < 0 { 0i32 } else if v > 255 { 255i32 } else { v }).to_u8() }
+
+/// Every lane plus all before it.
+@inline(always)
+@overflow(wrap)
+priv fn running_sum(v: simd<u8, 16>) -> simd<u8, 16> {
+    let none = splat(0u8)
+    let a = v + std.simd.u8x16.alignr(none, v, 15)
+    let b = a + std.simd.u8x16.alignr(none, a, 14)
+    let c = b + std.simd.u8x16.alignr(none, b, 12)
+    c + std.simd.u8x16.alignr(none, c, 8)
+}
+
+/// Alpha of a picture. filter: what was taken from each value, 0 nothing, 1 the one to the left, 2 the one above, 3 a guess from the slope of both. row, above: the last two
+/// rows, from byte 16 on
+priv struct Alpha { values: Vec<u8>, filter: u32, row: Vec<u8>, above: Vec<u8> }
+
+/// Put the alpha of rows `from` to `to`, which are `w` wide, into `rgba`. The rows before have to be done.
+@overflow(wrap)
+priv fn set_alpha(mut a: Alpha, w: u64, from: u64, to: u64, mut rgba: [u8]) {
+    let data = a.values.view_of()
+    let filter = a.filter
+    for y in from..to {
+        let above = a.above.view_of()
+        let row = a.row.view_of_mut()
+        let at = y * w
+        // The first row goes by the pixel to the left, the first column by the one above.
+        let kind = if y == 0 && filter > 0 { 1u32 } else { filter }
+        let v = above[16]
+        let corner = v
+        let x: u64 = 0
+        while x + 16 <= w {
+            let own = load(data, at + x)
+            let now = own
+            if kind == 1 { now = running_sum(own) + splat(v) }
+            else if kind == 2 { now = own + load(above, x + 16) }
+            else if kind == 3 {
+                let t = load(above, x + 16)
+                let before = std.simd.u8x16.alignr(splat(corner), t, 15)
+                now = running_sum(own) + t + splat(v - corner)
+                // That holds as long as no guess had to be clipped.
+                let left = std.simd.u8x16.alignr(splat(v), now, 15)
+                let up = std.simd.u8x16.sat_sub(t, before)
+                let down = std.simd.u8x16.sat_sub(before, t)
+                let clipped = std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(left, up), down)
+                if ((clipped ^ (left + up - down)) > splat(0u8)).any() {
+                    let one = std.simd.u8x16.to_array(own)
+                    for i in 0..16u64 {
+                        let c = above[x + 16 + i]
+                        v = one[i] + clip(v.to_i32() + c.to_i32() - corner.to_i32())
+                        corner = c
+                        one[i] = v
+                    }
+                    now = std.simd.u8x16.from_array(one)
+                }
+                corner = std.simd.u8x16.to_array(t)[15]
+            }
+            v = std.simd.u8x16.to_array(now)[15]
+            std.simd.u8x16.store(now, mut row, x + 16)
+            // The picture came without any transparency.
+            if ((now ^ splat(255u8)) > splat(0u8)).any() { lay_alpha(now, mut rgba, (y * w + x) * 4) }
+            x += 16
+        }
+        while x < w {
+            let own = data[at + x]
+            let t = above[x + 16]
+            if kind == 1 { own = own + v } else if kind == 2 { own = own + t } else if kind == 3 { own = own + clip(v.to_i32() + t.to_i32() - corner.to_i32()) }
+            v = own
+            corner = t
+            row[x + 16] = own
+            rgba[(y * w + x) * 4 + 3] = own
+            x += 1
+        }
+        std.mem.swap(mut a.above, mut a.row)
+    }
+}
+
+/// Set the alpha of the 16 pixels at `at`.
+@inline(always)
+@overflow(wrap)
+priv fn lay_alpha(v: simd<u8, 16>, mut rgba: [u8], at: u64) {
+    let twice = zip_low(v, v)
+    lay_four(zip16_low(twice, twice), mut rgba, at)
+    lay_four(zip16_high(twice, twice), mut rgba, at + 16)
+    twice = zip_high(v, v)
+    lay_four(zip16_low(twice, twice), mut rgba, at + 32)
+    lay_four(zip16_high(twice, twice), mut rgba, at + 48)
+}
+
+@inline(always)
+priv fn lay_four(v: simd<u8, 16>, mut rgba: [u8], at: u64) {
+    let keep = std.simd.u8x16.from_array([255u8, 255u8, 255u8, 0u8, 255u8, 255u8, 255u8, 0u8, 255u8, 255u8, 255u8, 0u8, 255u8, 255u8, 255u8, 0u8])
+    std.simd.u8x16.store((load(rgba, at) & keep) | (v & (keep ^ splat(255u8))), mut rgba, at)
+}
+
+/// A WebP file as pixels: planes of Y, U and V one after the other if it is lossy and has no alpha, else RGBA. src: the file and 16 readable bytes. info gets width,
+/// height, bytes per pixel (0 for planes) and bytes per row. Gives how many bytes of `out` that takes, or 0 for a file this can't read. Without room for them,
+/// only that is found out.
+@overflow(wrap)
+pub fn webp(src: [u8], used_bytes: u32, mut out: [u8], mut info: [u32]) -> u32 needs { Rows } { try { webp_into(src, used_bytes.to_u64(), mut out, mut info)? } catch { Broken { at: _ } => 0 } }
+
+@overflow(wrap)
+priv fn webp_into(src: [u8], n: u64, mut out: [u8], mut info: [u32]) -> u32 needs { Rows } fails { Broken } {
+    if src.len() < n + 16 || info.len() < 4 || n < 12 { fail Broken { at: 0 } }
+    if std.bytes.load_u32_le(src, 0) != 0x46464952 || std.bytes.load_u32_le(src, 8) != 0x50424557 { fail Broken { at: 0 } }
+    let c = chunks_of(src[12..n])?
+    let size_ = size_of(src[12..n], c)?
+    let w = size_[0]
+    let h = size_[1]
+    // The long form says the size as well, and whether the file is animated
+    if std.bytes.load_u32_le(src, 12) == 0x58385056 && (src[20] & 2 != 0 || u24(src, 24) + 1 != w || u24(src, 27) + 1 != h) { fail Broken { at: 20 } }
+    if w * h == 0 || w * h >= 1 << 30 { fail Broken { at: 20 } }
+    let planar = !c.lossless && c.alpha_end == 0
+    let across = (w + 15) >> 4
+    let size = if planar { across * 16 * h + across * 16 * ((h + 1) / 2) } else { w * h * 4 }
+    info[0] = w.to_u32()
+    info[1] = h.to_u32()
+    info[2] = if planar { 0u32 } else { 4 }
+    info[3] = (if planar { across * 16 } else { w * 4 }).to_u32()
+    if out.len() < size { return size.to_u32() }
+    if c.lossless { read_lossless(src[12 + c.at..12 + c.end], w, h, mut out[0..size])?; return size.to_u32() }
+    if planar { read_lossy(src, 12 + c.at, 12 + c.end, w, h, true, [], 0, mut out[0..size])?; return size.to_u32() }
+    // Alpha is a picture of its own, whose green counts. With all its colours it is unpacked where those of the picture go later
+    let a = src[12 + c.alpha..12 + c.alpha_end]
+    if a.len() < 2 { fail Broken { at: 0 } }
+    let how = a[0].to_u32()
+    let alpha: Vec<u8> = Vec.filled(w * h, 0u8)
+    if how & 3 == 0 {
+        if a.len() < w * h + 1 { fail Broken { at: a.len() } }
+        let _ = std.slice.copy_from(mut alpha[0..w * h], a[1..w * h + 1])
+    } else {
+        if how & 3 != 1 { fail Broken { at: 0 } }
+        let s = Source { at: 1, held: 0, count: 0, missing: 0 }
+        let o = open_stream(mut s, a, w, h, false)?
+        if only_green(o) { read_green(mut o, a, w, h, mut alpha.view_of_mut())? } else {
+            finish_stream(mut o, a, w, h, mut out[0..size])?
+            let to = alpha.view_of_mut()
+            for i in 0..w * h { to[i] = out[i * 4 + 1] }
+        }
+    }
+    read_lossy(src, 12 + c.at, 12 + c.end, w, h, false, move alpha, (how >> 2) & 3, mut out[0..size])?
+    size.to_u32()
+}
+
+/// The payload of a `VP8 ` chunk at src[at..end]
+@overflow(wrap)
+priv fn read_lossy(src: [u8], at: u64, end: u64, w: u64, h: u64, planar: bool, move alpha: Vec<u8>, filter: u32, mut out: [u8]) needs { Rows } fails { Broken } {
+    let across = (w + 15) >> 4
+    let mb: Vec<u32> = Vec.filled(across * ((h + 15) >> 4) * 4 + 1, 0u32)
+    let top: Vec<u8> = Vec.filled(across * 12, 0u8)
+    // no macroblock has more than 416
+    let en: Vec<u32> = Vec.filled((across + 1) * 416, 0u32)
+    let info = [0u32; 4]
+    let canvas = canvas_of(w, h, planar)
+    if !planar { canvas.alpha = Alpha { values: move alpha, filter, row: Vec.filled(w + 32, 0u8), above: Vec.filled(w + 32, 0u8) } }
+    if vp8_with(src, at.to_u32(), end.to_u32(), mut mb, mut top, mut en, mut info, mut canvas, mut out) == FAILED { fail Broken { at } }
+}

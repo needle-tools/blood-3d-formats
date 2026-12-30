@@ -1,0 +1,8 @@
+/// `gltf_edit`: gives glTF files new meshes, textures and materials with shaders of their own. The extensions of Needle use it.
+Package {
+    name: "gltf_edit"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "materialx" }]
+}

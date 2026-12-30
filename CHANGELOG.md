@@ -6,14 +6,14 @@
 
 - KTX2 files with HDR pictures (UASTC HDR 4x4, ASTC HDR 4x4, BC6H and half floats) and with cube maps. They stay compressed on the way to the GPU.
 - `ktx2_environment()` converts prefiltered environments between the two layouts that three.js has used, a cube map and one flat picture. Blocks that show the same pixels are only moved, so most of the picture is never unpacked.
-- `blood_images` reads all WebP files, also lossless ones and those with alpha.
+- `blood_webp` reads all WebP files, also lossless ones and those with alpha.
 
 ## 2026-12-28 – Extensions of your own
 
 ### Added
 
 - `plan()` takes extensions of glTF from your program. An `Extension` lists the numbers and textures of a material, and can have functions for nodes, parts, animations and more.
-- `blood_effects`: Needle's hull effects (`NEEDLE_hull_effect`) and octahedral, box and pixel impostors (`NEEDLE_mesh_impostor`, `NEEDLE_box_impostor`, `NEEDLE_pixel_impostor`).
+- `needle_hull_effect`: Needle's hull effects. `needle_mesh_impostor`, `needle_box_impostor` and `needle_pixel_impostor`: octahedral, box and pixel impostors.
 
 ## 2026-12-27 – MaterialX and Gaussian splats
 
@@ -70,10 +70,10 @@
 - `blood_gltf.plan()` turns the JSON of a glTF file into one list of numbers that a GPU can draw from.
 - Animations of nodes, skins and morph targets, and of materials and lights with `KHR_animation_pointer`.
 - Skins with up to eight joints per vertex, lights, anisotropy, iridescence, instances and sparse accessors.
-- `blood_images` reads Radiance HDR and OpenEXR files.
+- `blood_hdr` reads Radiance HDR files, and `blood_exr` OpenEXR files.
 
 ## 2026-12-23 – Images
 
 ### Added
 
-- `blood_images` reads JPEG, PNG and lossy WebP files, in the form that a GPU needs to do the rest.
+- `blood_jpeg`, `blood_png` and `blood_webp` read JPEG, PNG and lossy WebP files, in the form that a GPU needs to do the rest.
