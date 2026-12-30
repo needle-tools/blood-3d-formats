@@ -14,3 +14,10 @@ export function unturned(b,mime){const v=new DataView(b.buffer,b.byteOffset,b.by
  else if(mime==="image/png")for(let p=8;p+12<=n;p+=12+v.getUint32(p)){if(v.getUint32(p+4)===0x65584966)return hide(p+7)}
  else if(mime==="image/webp")for(let p=12;p+8<=n;){if(v.getUint32(p)===0x45584946)return hide(p+3);const l=v.getUint32(p+4,true);p+=8+l+(l&1)}
  return b}
+/** true if the first bytes of a file say all that the functions here can find out. PNG files can also have an eXIf chunk near their end */
+export function complete(b,mime){const v=new DataView(b.buffer,b.byteOffset,b.byteLength),n=b.length;
+ if(mime==="image/jpeg")for(let p=2;p+10<n&&b[p]===0xff;){if(b[p+1]===0xff){p++;continue}if(b[p+1]===0xda)return true;p+=2+v.getUint16(p+2)}
+ else if(mime==="image/png")for(let p=8;p+12<=n;p+=12+v.getUint32(p)){if(v.getUint32(p+4)===0x49444154)return true}
+ // bit 3: the file has Exif data
+ else if(mime==="image/webp")return n>30&&!(b[15]===0x58&&b[20]&8);
+ return false}

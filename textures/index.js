@@ -1,5 +1,5 @@
 // glTF image bytes -> compressed, mipmapped GPUTexture. See README.md.
-import {imageSize,layoutOf,unturned} from "./size.js";
+import {complete as tellsAll,imageSize,layoutOf,unturned} from "./size.js";
 import {encoder,encoderTables,half,HEAD,later,second,emptyList,listSize,LEVEL,FOUR,MEAN} from "./encoder.js";
 import {parseJpeg,jpegDecoder,EN,RETRY,wasmAllowed} from "./jpeg.js";
 import {seeds} from "./seeds.js";
@@ -337,7 +337,7 @@ export async function createTextureLoader(dev,{format,block="4x4",quality="best"
   return onBrowser(x,bytes,mime)}
  // ---- first textures. What the shaders of a file aren't there for yet comes from the small encoder of first.js, and the good one replaces its blocks in the same texture once
  // nothing else is loading. known: the kinds of files whose shaders are there. Only a few images are uncompressed at a time, by their pixels: half of that ends when the browser's copy is gone, half when the GPU is done
- const first=quick&&!B8?firstEncoder({...ctx,fmt,redFormat,tb,image,output}):null,known=new Set(),turns=most=>{let used=0;const line=[],next=()=>{while(line.length&&(!used||used+line[0].n<=most)){const {n,go}=line.shift();used+=n;go()}};return{take:n=>new Promise(go=>{line.push({n,go});next()}),give:n=>{used-=n;next()}}},MOST=phone?2**24+2**22:2**25,space=turns(MOST),again=turns(2**24);
+ const first=quick&&!B8?firstEncoder({...ctx,fmt,redFormat,tb,image,output}):null,known=new Set(),turns=most=>{let used=0;const line=[],next=()=>{while(line.length&&(!used||used+line[0].n<=most)){const {n,go}=line.shift();used+=n;go()}};return{take:n=>new Promise(go=>{line.push({n,go});next()}),give:n=>{used-=n;next()}}},MOST=2**25,space=turns(MOST),again=turns(2**24);
  let warm=false,loads=0,behind=0,pictures=0,complete=Promise.resolve(),calm=[];const settle=()=>{if(!--loads)for(const go of calm.splice(0))go()},quiet=async()=>{while(loads&&!gone)await new Promise(go=>calm.push(go))};
  const kindOf=x=>x.red?"red":x.alpha?"alpha":"opaque";const compileFirst=()=>{first?.halve().catch(()=>{});first?.line("opaque").catch(()=>{})};if(early)compileFirst();
  async function quickly(x,blob,W,H){pictures++;await space.take(W*H);let im,t;
@@ -353,22 +353,27 @@ export async function createTextureLoader(dev,{format,block="4x4",quality="best"
   try{if(off||halted)return;const bytes=new Uint8Array(await blob.arrayBuffer()),r=await request(y=>start({...x,...y,own:true},bytes,mime).catch(y.no));known.add(kind);await put(r.texture);await dev.queue.onSubmittedWorkDone()}catch(e){api.lastFallback=e.message}finally{again.give(W*H)}}
  // Safari decodes one image after the other. For large sets, workers take less time, although the other shaders have to be compiled first
  const effort=(n,mime)=>mime==="image/jpeg"?n:n*2;
- async function quickLoad(x,bytes,mime,kind,later){const [W,H]=imageSize(bytes,mime),n=effort(W*H,mime);behind+=n;if(compiler){await new Promise(go=>setTimeout(go));if(behind>2**26)return start(x,bytes,mime).finally(()=>{behind-=n})}const blob=new Blob([unturned(bytes,mime)],{type:mime}),y={srgb:x.srgb,mips:x.mips&&!(mime==="image/jpeg"&&Math.max(W,H)<=4),red:x.red,opaque:x.opaque,alpha:!x.opaque&&mayHaveAlpha(bytes,mime)};let texture;
-  try{texture=await quickly({...x,...y},blob,W,H)}catch{if(halted)throw halted;return start(x,bytes,mime)}finally{behind-=n}
+ // file: the whole file as a Blob, if `bytes` are only its beginning
+ async function quickLoad(x,bytes,mime,kind,later,file){const [W,H]=imageSize(bytes,mime),n=effort(W*H,mime),usual=async()=>{if(file){x.own=true;bytes=new Uint8Array(await file.arrayBuffer())}return start(x,bytes,mime)};behind+=n;if(compiler){await new Promise(go=>setTimeout(go));if(behind>2**26)return usual().finally(()=>{behind-=n})}const blob=file?file.slice(0,file.size,mime):new Blob([unturned(bytes,mime)],{type:mime}),y={srgb:x.srgb,mips:x.mips&&!(mime==="image/jpeg"&&Math.max(W,H)<=4),red:x.red,opaque:x.opaque,alpha:!x.opaque&&mayHaveAlpha(bytes,mime)};let texture;
+  try{texture=await quickly({...x,...y},blob,W,H)}catch{if(halted)throw halted;return usual()}finally{behind-=n}
   if(x.own)structuredClone(bytes.buffer,{transfer:[bytes.buffer]});if(later)later.queued=true;const job=improve({...y,alpha:undefined},blob,mime,W,H,kind,texture,later),all=complete;complete=all.then(()=>job);x.ok({texture,width:W,height:H,path:"browser"})}
+ // The beginning of a file for the first way, which leaves the rest to the browser: that saves two copies of it on the page's thread. null: all of it is needed
+ const HEAD=2**16,hasty=()=>!!first&&!warm,beginning=async(file,x)=>{if(file.size<=HEAD)return null;const b=new Uint8Array(await file.slice(0,HEAD).arrayBuffer()),mime=sniff(b);if(!/jpeg|png|webp/.test(mime)||!tellsAll(b,mime)||unturned(b,mime)!==b)return null;
+  if(mime==="image/png"){const e=new Uint8Array(await file.slice(Math.max(HEAD,file.size-HEAD)).arrayBuffer());for(let i=e.indexOf(0x65);i>=0;i=e.indexOf(0x65,i+1))if(e[i+1]===0x58&&e[i+2]===0x49&&e[i+3]===0x66)return null}
+  try{return fits(b,mime,file.size)||!kindFor(x,b,mime)?null:b}catch{return null}};
  // null: a file for the usual way
  const kindFor=(x,bytes,mime)=>{if(!first||warm||!/jpeg|png|webp/.test(mime))return null;try{const [W,H]=imageSize(bytes,mime),k=[mime,layoutOf(bytes,mime),x.red,!x.opaque&&mayHaveAlpha(bytes,mime)].join();return W&&H&&W*H<=2**24&&!known.has(k)?k:null}catch{return null}};
  // when something was last loaded. While a model loads, three.js needs the page's queue for its own shaders
  // damaged headers are left to the decoders
  // an image that is larger than the GPU takes is drawn smaller, by the browser, with a whole multiple of 4 on its longer side. KTX2 files have blocks, which nothing here can make smaller
- const fits=(bytes,mime)=>{let s;try{s=imageSize(bytes,mime)}catch{return}const [w,h]=s,m=dev.limits.maxTextureDimension2D;if(upB(w)<=m&&upB(h)<=m)return;if(mime==="image/ktx2")throw Error(`${w}x${h} is larger than this GPU allows (${m})`);
+ const fits=(bytes,mime,length=bytes.length)=>{let s;try{s=imageSize(bytes,mime)}catch{return}const [w,h]=s,m=dev.limits.maxTextureDimension2D;if(upB(w)<=m&&upB(h)<=m)return;if(mime==="image/ktx2")throw Error(`${w}x${h} is larger than this GPU allows (${m})`);
   // a JPEG has at least a bit for each block of 64 pixels, and deflate makes at most 1032 bytes of one. Browsers take seconds for small files that claim more
-  if(mime==="image/jpeg"&&w*h>bytes.length*512||mime==="image/png"&&w*h>(bytes.length+1)*8256)throw Error(`${w}x${h}, without enough data for it`);
+  if(mime==="image/jpeg"&&w*h>length*512||mime==="image/png"&&w*h>(length+1)*8256)throw Error(`${w}x${h}, without enough data for it`);
   const k=(m&~3)/Math.max(w,h);return{resizeWidth:Math.max(1,Math.floor(w*k+1e-6)),resizeHeight:Math.max(1,Math.floor(h*k+1e-6)),resizeQuality:"high"}};
  const QUIET=8000,now=()=>performance.now();let used=-QUIET,gone=false;
  const api={format:fmt,block,
   /** used by virtual.js */
-  internals:{dev,pool,compiler,ready,pixels,start,parse:parseJpeg,sniff,early:compileFirst},
+  internals:{hasty,dev,pool,compiler,ready,pixels,start,parse:parseJpeg,sniff,early:compileFirst},
   /** resolves when all textures loaded so far have their final quality */
   get complete(){return complete},
   /** {mime, width, height} from the header; mime is null if this loader does not read the format */
@@ -376,7 +381,9 @@ export async function createTextureLoader(dev,{format,block="4x4",quality="best"
   /** source: JPEG, PNG, WebP or KTX2 file as bytes, Blob, Response or URL. srgb: true for baseColor/emissive, false for normal/ORM. Do not change bytes before it resolves.
    *  alpha: false if nobody reads the alpha channel. The texture is then opaque, and its colours come out better.
    *  transfer: true gives the bytes away, which saves a copy. They have to be a whole ArrayBuffer, which is empty afterwards. */
-  async load(source,{mimeType,srgb=false,mips=true,transfer=!(source instanceof ArrayBuffer||ArrayBuffer.isView(source)),flipY,blocks,environment,channels=4,alpha=true,quick=true,later}={}){const bytes=source instanceof Uint8Array?source:await bytesOf(source),own=transfer&&bytes.length===bytes.buffer.byteLength,mime=sniff(bytes)??mimeType;if(!mime)return Promise.reject(Error("unknown image type"));if(isHdr(mime))return request(x=>hdr().then(h=>h.load(bytes,{mips,flipY,blocks,environment})).then(x.ok,x.no));const size=fits(bytes,mime);loads++;return request(x=>{const y={...x,srgb,mips,own,light:{mips,environment},red:channels===1&&!srgb&&!!redFormat,opaque:!alpha},kind=quick&&!size?kindFor(y,bytes,mime):null;(size?onBrowser(y,bytes,mime,size):kind?quickLoad(y,bytes,mime,kind,later):start(y,bytes,mime)).catch(x.no)}).finally(settle)},
+  async load(source,{mimeType,srgb=false,mips=true,transfer=!(source instanceof ArrayBuffer||ArrayBuffer.isView(source)),flipY,blocks,environment,channels=4,alpha=true,quick=true,later}={}){const red=channels===1&&!srgb&&!!redFormat;let file=null,bytes;
+   if(quick&&hasty()){if(typeof source==="string"||source instanceof URL)source=await fetch(source);if(source instanceof Response&&source.ok)source=await source.blob();if(source instanceof Blob&&(bytes=await beginning(source,{red,opaque:!alpha})))file=source}
+   bytes??=source instanceof Uint8Array?source:await bytesOf(source);const own=!file&&transfer&&bytes.length===bytes.buffer.byteLength,mime=sniff(bytes)??mimeType;if(!mime)return Promise.reject(Error("unknown image type"));if(isHdr(mime))return request(x=>hdr().then(h=>h.load(bytes,{mips,flipY,blocks,environment})).then(x.ok,x.no));const size=file?null:fits(bytes,mime);loads++;return request(x=>{const y={...x,srgb,mips,own,light:{mips,environment},red,opaque:!alpha},kind=quick&&!size?kindFor(y,bytes,mime):null;(size?onBrowser(y,bytes,mime,size):kind?quickLoad(y,bytes,mime,kind,later,file):file?file.arrayBuffer().then(b=>{y.own=true;return start(y,new Uint8Array(b),mime)}):start(y,bytes,mime)).catch(x.no)}).finally(settle)},
   /** A first look without any shader: a small version of an image as rgba8unorm with mipmaps, made by the workers, while load() still waits for its
    *  shaders. A quarter of the width and height, or all of it below 1024 pixels. {texture, width, height} */
   async small(source,{srgb=false}={}){const bytes=source instanceof Uint8Array?source:await bytesOf(source),mime=sniff(bytes);let r,w,h;

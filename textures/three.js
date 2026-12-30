@@ -46,14 +46,16 @@ const early=l=>{if(!APPLE)return l.warmup().catch(()=>{});l.internals.pool.start
 const FORMATS={bc7:RGBA_BPTC_Format,astc4x4:RGBA_ASTC_4x4_Format,astc8x8:RGBA_ASTC_8x8_Format};
 /** {load(bytes, {srgb}): Promise<Texture>, loader}, or null where the browser or the GPU can't do it */
 async function connect(renderer,options,pool){
- // Safari's GPU process can crash during the first picture of a large model when another page with one was just left, see MEASUREMENTS.md
+ // Safari's GPU process can crash during the first picture when another page with WebGPU was just left, see MEASUREMENTS.md. It hasn't since textures wait for the GPU, see load().
+ // The quick way wouldn't make the first picture any earlier there: the shaders of three.js take longer
  if(APPLE)options={...options,quick:false};
  if(!globalThis.navigator?.gpu)return null;
  if(renderer.isWebGPURenderer){await renderer.init();const {backend}=renderer;
   if(backend.isWebGPUBackend){const f=backend.device.features;if(!f.has("texture-compression-bc")&&!f.has("texture-compression-astc"))return null;
    // the loader's own shaders wait until those of three.js are there
    const loader=await createTextureLoader(backend.device,{...options,early:false,pool:pool()}),calm=drawn(backend.device,options.quick===false?()=>0:watch(backend.device));
-   const load=async(bytes,o)=>{let made;const there=new Promise(ok=>{made=ok}),{texture,width,height,environment:q}=await loader.load(bytes,{...o,later:{wait:async()=>calm(await there)}}),t=new GPUCompressedTexture(texture,width,height);made(t);
+   // In Safari, three.js gets a texture only when the GPU has finished it
+   const load=async(bytes,o)=>{let made;const there=new Promise(ok=>{made=ok}),{texture,width,height,environment:q}=await loader.load(bytes,{...o,later:{wait:async()=>calm(await there)}});if(APPLE)await backend.device.queue.onSubmittedWorkDone();const t=new GPUCompressedTexture(texture,width,height);made(t);
     if(q){const c=new GPUCompressedTexture(q.texture,q.size,q.size);c.isCubeTexture=true;c.mapping=CubeReflectionMapping;for(let l=0;l<q.levels;l++)c.mipmaps.push({width:q.size>>l,height:q.size>>l});return[t,c]}return t};return{loader,load,device:backend.device,hdr:load,warmHdr:()=>loader.warmupHdr({environment:true})}}}
  const gl=renderer.getContext(),adapter=await navigator.gpu.requestAdapter();if(!adapter)return null;
  const can=(f,x)=>adapter.features.has("texture-compression-"+f)&&gl.getExtension(x),bc=can("bc","EXT_texture_compression_bptc"),astc=can("astc","WEBGL_compressed_texture_astc");
@@ -143,19 +145,22 @@ export function compressedTextures(renderer,options={}){
  async function make(json,index,use,read){const basis=use.basis.has(index),mine=basis&&(!renderer.isWebGPURenderer||mixed(use,index));
   // what WebGL can use as it is doesn't have to wait for a WebGPU device
   let gpu=mine?null:await conn.get();if(!gpu&&!basis||over)return null;const def=json.images[index];
-  try{const [bytes,transfer]=await read(def),{mime,width,height}=gpu?gpu.loader.info(bytes):{mime:"image/ktx2"};if(!basis&&(!mime||Math.max(width,height)<64))return null;
+  try{let [bytes,transfer,file]=await read(def,!basis&&gpu.loader.internals.hasty()),about=gpu&&bytes?gpu.loader.info(bytes):null;
+   // the beginning of a file is enough for the browser to read the rest, unless that has more to say
+   if(file){const all=async()=>new Uint8Array(await file.arrayBuffer());bytes=file.size>2**16?new Uint8Array(await file.slice(0,2**16).arrayBuffer()):await all();try{about=gpu.loader.info(bytes);if(about.mime==="image/ktx2")throw 0}catch{bytes=await all();about=gpu.loader.info(bytes)}}
+   const {mime,width,height}=about??{mime:"image/ktx2"};if(!basis&&(!mime||Math.max(width,height)<64))return null;
    const o={srgb:use.colour.has(index),channels:use.data.has(index)&&!use.more.has(index)?1:4,alpha:use.alpha.has(index)||!(use.colour.has(index)||use.data.has(index)),transfer};let t;
    if(basis)t=await ktx2(renderer,conn.pool(),bytes,o,async()=>mixed(use,index)?null:gpu??=await conn.get())??await gpu.load(bytes,o);
-   else{busy++;try{t=await gpu.load(bytes,o)}finally{const all=complete,mine=gpu.loader.complete.then(()=>{busy--;soon(gpu)});complete=all.then(()=>mine)}}
+   else{busy++;try{t=await gpu.load(file??bytes,o)}finally{const all=complete,mine=gpu.loader.complete.then(()=>{busy--;soon(gpu)});complete=all.then(()=>mine)}}
    Object.assign(t.userData,def.extras,{mimeType:mime});return t}
   catch(e){console.warn(basis?"compressedTextures: a KTX2 texture can't be read,":"compressedTextures: left to three.js,",def.uri??def.name??index,e.message??e);return null}}
  // images used both as colour and as data are left to three.js, which can view one texture both ways
  const mixed=(use,i)=>use.colour.has(i)&&use.data.has(i),stock=(use,i)=>mixed(use,i)&&!use.basis.has(i);
  const plugin=parser=>{const {json}=parser,own=begun??new Map();let use;
-  const read=async({bufferView,uri})=>{
+  const read=async({bufferView,uri},whole)=>{
    if(bufferView!==undefined){const v=json.bufferViews[bufferView];return[new Uint8Array(await parser.getDependency("buffer",v.buffer),v.byteOffset??0,v.byteLength),false]}
    const o=parser.options,url=LoaderUtils.resolveURL(uri,o.path);if(Cache.enabled)return[new Uint8Array(await new Promise((ok,no)=>parser.fileLoader.load(url,ok,undefined,no))),false];
-   return[new Uint8Array(await(await request(url,o)).arrayBuffer()),true]};
+   const r=await request(url,o);return whole?[null,true,await r.blob()]:[new Uint8Array(await r.arrayBuffer()),true]};
   // under this name it takes the place of three.js's own plugin for KTX2, which stops without a KTX2Loader, and comes before that for WebP
   return{name:"KHR_texture_basisu",loadTexture(index){const def=json.textures[index];use??=uses(json);const image=use.image(def);
    if(image===undefined||def.extensions?.EXT_texture_avif)return null;const {uri}=json.images[image];
