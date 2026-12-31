@@ -108,7 +108,18 @@ fn Symbols.get(mut s: Symbols, at: u64, n: u32) -> u32 { let k = s.read(at, n); 
 @inline(always) @overflow(wrap)
 fn Symbols.flag(mut s: Symbols, at: u64) -> bool { let k = s.read(at, 2); if s.adapt { learn(mut s.p, at, 2, k) }; k == 1 }
 @inline(always) @overflow(wrap)
-fn Symbols.four(mut s: Symbols, at: u64) -> u32 { let k = s.read(at, 4); if s.adapt { learn(mut s.p, at, 4, k) }; k }
+fn Symbols.four(mut s: Symbols, at: u64) -> u32 {
+    // without branches, as nobody can guess these
+    let v = (s.value >> 48).to_u32()
+    let r = s.range >> 8
+    let a = ((r * (s.p[at & 8191].to_u32() >> 6)) >> 1) + 12
+    let b = ((r * (s.p[(at + 1) & 8191].to_u32() >> 6)) >> 1) + 8
+    let c = ((r * (s.p[(at + 2) & 8191].to_u32() >> 6)) >> 1) + 4
+    let cur = if v >= a { a } else if v >= b { b } else if v >= c { c } else { 0u32 }
+    let prev = if v >= a { s.range } else if v >= b { a } else if v >= c { b } else { c }
+    let k = (if v < a { 1u32 } else { 0u32 }) + (if v < b { 1u32 } else { 0u32 }) + (if v < c { 1u32 } else { 0u32 })
+    s.narrow(cur, prev - cur)
+    if s.adapt { learn(mut s.p, at, 4, k) }; k }
 /// A bit that is as likely 0 as 1
 @inline(always) @overflow(wrap)
 fn Symbols.bit(mut s: Symbols) -> u32 {

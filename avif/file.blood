@@ -198,15 +198,37 @@ fn File.raw(f: File) -> (Raw, Option<Raw>, Sequence) needs { std.tasks.Tasks } f
     }
     (r, a, s)
 }
-fn pack(p: Plane, w: u64, h: u64, depth: u32) -> Vec<u8> {
-    let size: u64 = if depth > 8 { 2 } else { 1 }
-    let out = std.Vec.zeroed_u8(w * h * size)
-    for y in 0..h {
-        let (from, to) = (p.at + y * p.stride, y * w * size)
-        if size == 1 { for x in 0..w { out[to + x] = (p.px[from + x] & 255).to_u8() } }
-        else { for x in 0..w { let v = p.px[from + x].to_u16(); out[to + x * 2] = (v & 255).to_u8(); out[to + x * 2 + 1] = (v >> 8).to_u8() } }
+@overflow(wrap)
+fn pack(p: Plane, w: u64, h: u64, depth: u32) -> Vec<u8> needs { std.tasks.Tasks } {
+    let line = if depth > 8 { w * 2 } else { w }
+    let out = std.Vec.zeroed_u8(line * h)
+    if line * h == 0 { return out }
+    std.tasks.par_for_chunks_mut(mut out[..], line * 64) { k, mut part =>
+        for y in 0..part.len() / line {
+            let from = p.at + (k * 64 + y) * p.stride
+            pack_line(p.px[from..from + w], depth, mut part[y * line..(y + 1) * line])
+        }
     }
     out
+}
+@overflow(wrap)
+fn pack_line(from: [i16], depth: u32, mut out: [u8]) {
+    let w = from.len()
+    let x: u64 = 0
+    if depth > 8 {
+        while x + 16 <= w { std.simd.i16x16.store(std.simd.i16x16.load_slice(from, x), mut out, x * 2); x += 16 }
+        while x < w { let v = from[x].to_u16(); out[x * 2] = (v & 255).to_u8(); out[x * 2 + 1] = (v >> 8).to_u8(); x += 1 }
+        return
+    }
+    let t = [0u8; 32]
+    let low = std.simd.u8x16.from_array([0u8, 2, 4, 6, 8, 10, 12, 14, 128, 128, 128, 128, 128, 128, 128, 128])
+    let high = std.simd.u8x16.from_array([128u8, 128, 128, 128, 128, 128, 128, 128, 0, 2, 4, 6, 8, 10, 12, 14])
+    while x + 16 <= w {
+        std.simd.i16x16.store(std.simd.i16x16.load_slice(from, x), mut t[..], 0)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(t[..], 0), low) | std.simd.u8x16.swizzle(std.simd.u8x16.load(t[..], 16), high), mut out, x)
+        x += 16
+    }
+    while x < w { out[x] = (from[x] & 255).to_u8(); x += 1 }
 }
 /// The planes as they are coded, so that a GPU can make colours of them
 pub fn File.planes(f: File) -> Planes needs { std.tasks.Tasks } fails { Bad } {
