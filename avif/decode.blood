@@ -3,7 +3,7 @@ namespace blood_avif
 // From a coded picture to its planes
 
 /// Decodes a picture: up to three planes, with grain if the file asks for it
-fn Coded.decode(x: Coded, data: [u8], grain: bool, filters: u32) -> [Plane; 3] needs { std.tasks.Tasks } fails { Bad } {
+fn Coded.decode(x: Coded, data: [u8], grain: bool) -> [Plane; 3] needs { std.tasks.Tasks } fails { Bad } {
     let g = Shared.new(x.sequence, x.frame)
     let n = (g.f.tile_rows.len() - 1) * (g.f.tile_cols.len() - 1)
     if x.tiles.len() != n { fail broken("tiles") }
@@ -22,11 +22,11 @@ fn Coded.decode(x: Coded, data: [u8], grain: bool, filters: u32) -> [Plane; 3] n
         for d in done { if !d.good { fail broken("a tile") }; p.add(g, d) }
         row += more
     }
-    if filters & 1 != 0 { p.smooth_edges(g) }
+    p.smooth_edges(g)
     let f = g.f
-    let restored = f.restore[0] | f.restore[1] | f.restore[2] != 0 && filters & 4 != 0
+    let restored = f.restore[0] | f.restore[1] | f.restore[2] != 0
     let rough = p.p.clone()
-    let clean = if f.cdef_on && filters & 2 != 0 { p.dering(g) } else { rough.clone() }
+    let clean = if f.cdef_on { p.dering(g) } else { rough.clone() }
     if f.denom != 8 {
         for i in 0..g.planes {
             let (sx, sy) = if i > 0 { (g.sx.to_u64(), g.sy.to_u64()) } else { (0u64, 0u64) }
@@ -47,12 +47,12 @@ fn Coded.decode(x: Coded, data: [u8], grain: bool, filters: u32) -> [Plane; 3] n
 }
 
 /// What a program that compares with others needs: the coded data of the main picture, and its planes one after the other
-pub fn raw_planes(file: [u8], grain: bool, filters: u32) -> (Vec<u8>, Vec<u8>, u32) needs { std.tasks.Tasks } fails { Bad } {
+pub fn raw_planes(file: [u8], grain: bool) -> (Vec<u8>, Vec<u8>, u32) needs { std.tasks.Tasks } fails { Bad } {
     let b = Boxes.open(file)?
     let at = b.find(b.primary) ?? 0
     let data = b.data(file, b.items[at])?
     let x = Coded.open(data[..], b.items[at].point.to_u64(), b.items[at].layer, 1u64 << 30)?
-    let p = x.decode(data[..], grain, filters)?
+    let p = x.decode(data[..], grain)?
     let out: Vec<u8> = []
     for i in 0..if x.sequence.mono { 1u64 } else { 3u64 } {
         let (sx, sy) = if i > 0 { (if x.sequence.half_x { 1u64 } else { 0 }, if x.sequence.half_y { 1u64 } else { 0 }) } else { (0u64, 0u64) }

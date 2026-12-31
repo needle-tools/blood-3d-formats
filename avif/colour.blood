@@ -1,0 +1,193 @@
+namespace blood_avif
+
+// From planes to colours: as they are in the file, or linear with the primaries of sRGB.
+
+/// A decoded picture. The planes have up to 12 bits in each number
+struct Raw { p: [Plane; 3], w: u64, h: u64, sx: u32, sy: u32, mono: bool, depth: u32, full: bool }
+
+/// Red and blue in brightness, for the numbers of CICP that a picture can have
+fn weights_of(matrix: u32, primaries: u32) -> (f32, f32) fails { Bad } {
+    if matrix == 1 { (0.2126, 0.0722) } else if matrix == 2 || matrix == 5 || matrix == 6 { (0.299, 0.114) } else if matrix == 4 { (0.3, 0.11) } else if matrix == 7 { (0.212, 0.087) } else if matrix == 9 { (0.2627, 0.0593) }
+    else if matrix == 12 { let m = to_xyz(primaries); (m[3], m[5]) }
+    else { fail Bad { why: "the AVIF file has a colour system that can't be converted, only its planes can be read" } }
+}
+/// The corners of a colour space and its white
+fn corners(primaries: u32) -> [f32; 8] {
+    if primaries == 9 { [0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.3290] }
+    else if primaries == 12 { [0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.3127, 0.3290] }
+    else if primaries == 11 { [0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.314, 0.351] }
+    else if primaries == 4 { [0.67, 0.33, 0.21, 0.71, 0.14, 0.08, 0.310, 0.316] }
+    else if primaries == 5 { [0.64, 0.33, 0.29, 0.60, 0.15, 0.06, 0.3127, 0.3290] }
+    else if primaries == 6 || primaries == 7 { [0.630, 0.340, 0.310, 0.595, 0.155, 0.070, 0.3127, 0.3290] }
+    else if primaries == 8 { [0.681, 0.319, 0.243, 0.692, 0.145, 0.049, 0.310, 0.316] }
+    else if primaries == 10 { [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.333333, 0.333333] }
+    else if primaries == 22 { [0.630, 0.340, 0.295, 0.605, 0.155, 0.077, 0.3127, 0.3290] }
+    else { [0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290] }
+}
+fn invert(m: [f32; 9]) -> [f32; 9] {
+    let r = [0.0f32; 9]
+    let d = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6])
+    for i in 0..3u64 { for j in 0..3u64 {
+        let (a, b, c, e) = ((j + 1) % 3, (j + 2) % 3, (i + 1) % 3, (i + 2) % 3)
+        r[i * 3 + j] = (m[a * 3 + c] * m[b * 3 + e] - m[a * 3 + e] * m[b * 3 + c]) / d
+    } }
+    r
+}
+fn times(a: [f32; 9], b: [f32; 9]) -> [f32; 9] { let r = [0.0f32; 9]; for i in 0..3u64 { for j in 0..3u64 { r[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j] } }; r }
+/// Linear colours to XYZ, with white as in sRGB
+fn to_xyz(primaries: u32) -> [f32; 9] {
+    let c = corners(primaries)
+    let m = [0.0f32; 9]
+    for i in 0..3u64 { m[i] = c[i * 2]; m[3 + i] = c[i * 2 + 1]; m[6 + i] = 1.0 - c[i * 2] - c[i * 2 + 1] }
+    let v = invert(m)
+    let white = [c[6] / c[7], 1.0, (1.0 - c[6] - c[7]) / c[7]]
+    let d65 = [0.95045593f32, 1.0, 1.0890578]
+    for i in 0..3u64 {
+        let s = v[i * 3] * white[0] + v[i * 3 + 1] * white[1] + v[i * 3 + 2] * white[2]
+        for k in 0..3u64 { m[k * 3 + i] = m[k * 3 + i] * s * d65[k] / white[k] }
+    }
+    m
+}
+/// How linear light follows from a number between 0 and 1. White of a normal picture is 1, which is 203 candela per square metre for PQ and HLG.
+fn linear(transfer: u32, x: f32) -> f32 {
+    if transfer == 16 {
+        let p = std.f32.pow(x, 0.012683313)
+        std.f32.pow(std.f32.max(p - 0.8359375, 0.0) / (18.851563 - 18.6875 * p), 6.2773952) * 49.261086
+    } else if transfer == 18 { if x <= 0.5 { x * x / 3.0 } else { (std.f32.exp((x - 0.55991073) / 0.17883277) + 0.28466892) / 12.0 } }
+    else if transfer == 8 { x }
+    else if transfer == 4 { std.f32.pow(x, 2.2) } else if transfer == 5 { std.f32.pow(x, 2.8) }
+    else if transfer == 7 { if x < 0.0912 { x / 4.0 } else { std.f32.pow((x + 0.1115) / 1.1115, 1.0 / 0.45) } }
+    else if transfer == 17 { std.f32.pow(x, 2.6) * 52.37 / 48.0 }
+    // files with the curve of BT.709 are shown like sRGB, as all browsers do
+    else if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+@inline(always) fn allf(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always) fn float8(p: [i16], at: u64) -> simd<f32, 8> { std.simd.i32x8.to_f32(wide(at8(p, at))) }
+
+/// How numbers of planes become red, green and blue between 0 and 1
+@derive(Copy)
+struct Mix { kind: u32, base: f32, by: f32, mid: f32, by_uv: f32, rv: f32, gu: f32, gv: f32, bu: f32 }
+fn Mix.new(r: Raw, matrix: u32, primaries: u32) -> Mix fails { Bad } {
+    let one = (1u32 << (r.depth - 8)).to_f32()
+    let top = (1u32 << r.depth).to_f32() - 1.0
+    let m = Mix { kind: 0, base: if r.full { 0.0 } else { 16.0 * one }, by: if r.full { 1.0 / top } else { 1.0 / (219.0 * one) }, mid: 128.0 * one, by_uv: if r.full { 1.0 / top } else { 1.0 / (224.0 * one) }, rv: 0.0, gu: 0.0, gv: 0.0, bu: 0.0 }
+    if r.mono { return m }
+    if matrix == 0 { m.kind = 1; return m }
+    if matrix == 8 { m.kind = 2; return m }
+    let (kr, kb) = weights_of(matrix, primaries)?
+    let kg = 1.0 - kr - kb
+    m.kind = 3
+    m.rv = 2.0 * (1.0 - kr)
+    m.bu = 2.0 * (1.0 - kb)
+    m.gu = 0.0 - m.bu * kb / kg
+    m.gv = 0.0 - m.rv * kr / kg
+    m
+}
+/// One row of colour in full width. `t` holds it blended between two rows and has a place more on each side
+@overflow(wrap)
+fn spread(p: Plane, r: Raw, y: u64, mut t: Vec<f32>, mut out: Vec<f32>) {
+    let w = (r.w + r.sx.to_u64()) >> r.sx
+    let near = y >> r.sy
+    let far_ = if r.sy == 0 { near } else if y & 1 == 1 { least(near + 1, ((r.h + 1) >> 1) - 1) } else if near > 0 { near - 1 } else { 0 }
+    let (a, b) = (p.at + near * p.stride, p.at + far_ * p.stride)
+    let to = if r.sx == 0 { 0u64 } else { 8u64 }
+    let i: u64 = 0
+    while i < w {
+        let v = if r.sy == 0 { float8(p.px[..], a + i) } else { float8(p.px[..], a + i) * allf(0.75) + float8(p.px[..], b + i) * allf(0.25) }
+        if r.sx == 0 { std.simd.f32x8.store_slice(v, mut out[..], i) } else { std.simd.f32x8.store_slice(v, mut t[..], to + i) }
+        i += 8
+    }
+    if r.sx == 0 { return }
+    t[7] = t[8]
+    t[8 + w] = t[7 + w]
+    i = 0
+    while i < w {
+        let v = std.simd.f32x8.load_slice(t[..], 8 + i) * allf(0.75)
+        let e = std.simd.f32x8.to_array(v + std.simd.f32x8.load_slice(t[..], 7 + i) * allf(0.25))
+        let o = std.simd.f32x8.to_array(v + std.simd.f32x8.load_slice(t[..], 9 + i) * allf(0.25))
+        std.simd.f32x8.store_slice(std.simd.f32x8.from_array([e[0], o[0], e[1], o[1], e[2], o[2], e[3], o[3]]), mut out[..], i * 2)
+        std.simd.f32x8.store_slice(std.simd.f32x8.from_array([e[4], o[4], e[5], o[5], e[6], o[6], e[7], o[7]]), mut out[..], i * 2 + 8)
+        i += 8
+    }
+}
+struct Row { r: Vec<f32>, g: Vec<f32>, b: Vec<f32>, a: Vec<f32>, t: Vec<f32> }
+fn Row.new(w: u64) -> Row { let n = w + 32; Row { r: Vec.filled(n, 0.0f32), g: Vec.filled(n, 0.0f32), b: Vec.filled(n, 0.0f32), a: Vec.filled(n, 1.0f32), t: Vec.filled(n, 0.0f32) } }
+/// Reads a row as red, green, blue and alpha
+@overflow(wrap)
+fn Row.fill(mut o: Row, r: Raw, alpha: Option<Raw>, divide: bool, m: Mix, y: u64) {
+    let from = r.p[0].at + y * r.p[0].stride
+    let x: u64 = 0
+    let (zero, one) = (allf(0.0), allf(1.0))
+    if m.kind > 0 { spread(r.p[1], r, y, mut o.t, mut o.g); spread(r.p[2], r, y, mut o.t, mut o.b) }
+    while x < r.w {
+        let l = (float8(r.p[0].px[..], from + x) - allf(m.base)) * allf(m.by)
+        let (red, green, blue) = if m.kind == 0 { (l, l, l) } else {
+            let (u, v) = (std.simd.f32x8.load_slice(o.g[..], x), std.simd.f32x8.load_slice(o.b[..], x))
+            if m.kind == 1 { ((v - allf(m.base)) * allf(m.by), l, (u - allf(m.base)) * allf(m.by)) } else {
+                let (u, v) = ((u - allf(m.mid)) * allf(m.by_uv), (v - allf(m.mid)) * allf(m.by_uv))
+                if m.kind == 2 { (l - u + v, l + u, l - u - v) } else { (l + v * allf(m.rv), l + u * allf(m.gu) + v * allf(m.gv), l + u * allf(m.bu)) }
+            }
+        }
+        std.simd.f32x8.store_slice(std.simd.f32x8.min(std.simd.f32x8.max(red, zero), one), mut o.r[..], x)
+        std.simd.f32x8.store_slice(std.simd.f32x8.min(std.simd.f32x8.max(green, zero), one), mut o.g[..], x)
+        std.simd.f32x8.store_slice(std.simd.f32x8.min(std.simd.f32x8.max(blue, zero), one), mut o.b[..], x)
+        x += 8
+    }
+    if alpha is .Some(a) {
+        let scale = (1u32 << (a.depth - 8)).to_f32()
+        let (base, by) = if a.full { (0.0f32, 1.0f32 / ((1u32 << a.depth).to_f32() - 1.0)) } else { (16.0f32 * scale, 1.0f32 / (219.0 * scale)) }
+        let from = a.p[0].at + y * a.p[0].stride
+        x = 0
+        while x < r.w {
+            let v = std.simd.f32x8.min(std.simd.f32x8.max((float8(a.p[0].px[..], from + x) - allf(base)) * allf(by), zero), one)
+            std.simd.f32x8.store_slice(v, mut o.a[..], x)
+            if divide {
+                let d = std.simd.f32x8.select(v > zero, one / std.simd.f32x8.max(v, allf(0.0001)), zero)
+                std.simd.f32x8.store_slice(std.simd.f32x8.min(std.simd.f32x8.load_slice(o.r[..], x) * d, one), mut o.r[..], x)
+                std.simd.f32x8.store_slice(std.simd.f32x8.min(std.simd.f32x8.load_slice(o.g[..], x) * d, one), mut o.g[..], x)
+                std.simd.f32x8.store_slice(std.simd.f32x8.min(std.simd.f32x8.load_slice(o.b[..], x) * d, one), mut o.b[..], x)
+            }
+            x += 8
+        }
+    }
+}
+/// To linear light with the primaries of sRGB
+struct Light { table: Vec<f32>, m: [f32; 9], same: bool, hlg: bool, weights: [f32; 3] }
+priv const STEPS: u64 = 4096
+fn Light.new(transfer: u32, primaries: u32) -> Light {
+    let table = Vec.with_capacity(STEPS + 2)
+    for i in 0..STEPS + 2 { table.push(linear(transfer, least(i, STEPS).to_f32() / STEPS.to_f32())) }
+    let xyz = to_xyz(primaries)
+    Light { table, m: times(invert(to_xyz(1)), xyz), same: primaries == 1 || primaries == 2, hlg: transfer == 18, weights: [xyz[3], xyz[4], xyz[5]] }
+}
+@inline(always) @overflow(wrap)
+fn Light.look(l: Light, x: f32) -> f32 {
+    let v = x * STEPS.to_f32()
+    let i = least(v.to_u64(), STEPS)
+    let a = l.table[i]
+    a + (l.table[i + 1] - a) * (v - i.to_f32())
+}
+@overflow(wrap)
+fn Light.apply(l: Light, mut o: Row, w: u64) {
+    for x in 0..w { o.r[x] = l.look(o.r[x]) }
+    for x in 0..w { o.g[x] = l.look(o.g[x]) }
+    for x in 0..w { o.b[x] = l.look(o.b[x]) }
+    if l.hlg {
+        // from the light of the scene to that of a screen with 1000 candela per square metre
+        for x in 0..w {
+            let y = o.r[x] * l.weights[0] + o.g[x] * l.weights[1] + o.b[x] * l.weights[2]
+            let s = if y > 0.0 { std.f32.pow(y, 0.2) * 4.926108 } else { 0.0 }
+            o.r[x] = o.r[x] * s; o.g[x] = o.g[x] * s; o.b[x] = o.b[x] * s
+        }
+    }
+    if l.same { return }
+    let x: u64 = 0
+    while x < w {
+        let (r, g, b) = (std.simd.f32x8.load_slice(o.r[..], x), std.simd.f32x8.load_slice(o.g[..], x), std.simd.f32x8.load_slice(o.b[..], x))
+        std.simd.f32x8.store_slice(r * allf(l.m[0]) + g * allf(l.m[1]) + b * allf(l.m[2]), mut o.r[..], x)
+        std.simd.f32x8.store_slice(r * allf(l.m[3]) + g * allf(l.m[4]) + b * allf(l.m[5]), mut o.g[..], x)
+        std.simd.f32x8.store_slice(r * allf(l.m[6]) + g * allf(l.m[7]) + b * allf(l.m[8]), mut o.b[..], x)
+        x += 8
+    }
+}
