@@ -1,7 +1,7 @@
 /// `gltf`: a glTF file as typed data that can be read, changed and written.
 Package {
     name: "gltf"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
 }

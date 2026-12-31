@@ -87,7 +87,7 @@ pub fn Gltf.accessor_u32(g: Gltf, id: AccessorId) -> Option<Vec<u32>> {
 pub fn Gltf.add_buffer_view(mut g: Gltf, data: [u8], target: Option<Target>) -> BufferViewId {
     while g.bin.len() & 3 != 0 { g.bin.push(0u8) }
     let from = g.bin.len()
-    g.bin.append_copy(data.to_vec())
+    g.bin.push_bytes(data)
     g.buffer_views.push(BufferView { buffer: BufferId { at: 0 }, byte_offset: from, byte_length: data.len(), target })
     BufferViewId { at: g.buffer_views.len() - 1 }
 }

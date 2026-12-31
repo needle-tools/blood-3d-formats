@@ -1,0 +1,18 @@
+namespace gltf_validate.parallel
+
+/// Bytes of accessors from which on several cores are worth it
+priv const LEAST: u64 = 262144
+
+/// Like `gltf_validate.validate`, with several cores for the numbers in the buffers. The report is the same
+pub fn validate(file: [u8], external: [gltf.ExternalFile], options: gltf_validate.Options) -> gltf_validate.Report needs { std.tasks.Tasks } {
+    gltf_validate.validate_with(file, external, options) { a => all_of(a) }
+}
+
+@overflow(wrap)
+priv fn all_of(a: gltf_validate.Accessors) -> Vec<gltf_validate.Found> needs { std.tasks.Tasks } {
+    let size: u64 = 0
+    let all: Vec<u64> = Vec.with_capacity<u64>(a.len())
+    for i in 0..a.len() { size += a.size(i); all.push(i) }
+    if size < LEAST || std.tasks.Tasks.width() < 2 { return [] }
+    std.tasks.par_map_dynamic(all, 1) { i => a.check(i) }
+}

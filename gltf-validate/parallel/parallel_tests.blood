@@ -1,0 +1,54 @@
+namespace gltf_validate.parallel_tests
+
+priv fn text_of(b: std.bytes.Bytes) -> str { str.from_utf8_lossy(b.view_of()) }
+/// A GLB with `many` triangle meshes, whose numbers are partly wrong
+@overflow(wrap)
+priv fn scene(many: u64, vertices: u64, wrong: u64) -> Vec<u8> {
+    let bin: Vec<u8> = []
+    let (views, accessors, meshes) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let x: u64 = 88172645463325252
+    for k in 0..many {
+        let comma = if k > 0 { "," } else { "" }
+        let start = bin.len()
+        for i in 0..vertices * 3 {
+            x = x ^ (x << 13)
+            x = x ^ (x >> 7)
+            x = x ^ (x << 17)
+            let v = if x % wrong == 0 { 0x7fc00000u32 } else { ((x >> 20 & 0x7fffff) | 0x3f000000).to_u32() }
+            for b in 0..4u32 { bin.push((v >> (b * 8) & 255).to_u8()) }
+        }
+        let middle = bin.len()
+        for i in 0..vertices { let v = (if x % (wrong + i) == 1 { vertices + 3 } else { i }).to_u32(); for b in 0..4u32 { bin.push((v >> (b * 8) & 255).to_u8()) } }
+        views.push_str("$comma{\"buffer\":0,\"byteOffset\":$start,\"byteLength\":${middle - start}},{\"buffer\":0,\"byteOffset\":$middle,\"byteLength\":${bin.len() - middle}}")
+        accessors.push_str("$comma{\"bufferView\":${k * 2},\"componentType\":5126,\"count\":$vertices,\"type\":\"VEC3\",\"min\":[0.5,0.6,0.5],\"max\":[1,1,0.9]},{\"bufferView\":${k * 2 + 1},\"componentType\":5125,\"count\":$vertices,\"type\":\"SCALAR\"}")
+        meshes.push_str("$comma{\"primitives\":[{\"attributes\":{\"POSITION\":${k * 2},\"NORMAL\":${k * 2}},\"indices\":${k * 2 + 1}}]}")
+    }
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":${bin.len()}}],\"bufferViews\":[${text_of(views)}],\"accessors\":[${text_of(accessors)}],\"meshes\":[${text_of(meshes)}]}"
+    let text = std.bytes.of_str(json)[..].to_vec()
+    while text.len() & 3 != 0 { text.push(32u8) }
+    let out: Vec<u8> = []
+    for v in [0x46546c67u64, 2, 28 + text.len() + bin.len(), text.len(), 0x4e4f534a] { for b in 0..4u64 { out.push((v >> (b * 8) & 255).to_u8()) } }
+    out.append_copy(text)
+    for v in [bin.len(), 0x004e4942] { for b in 0..4u64 { out.push((v >> (b * 8) & 255).to_u8()) } }
+    out.append_copy(bin)
+    out
+}
+priv fn told(r: gltf_validate.Report) -> str {
+    let s = std.bytes.Bytes.new()
+    s.push_str("${r.errors} ${r.warnings} ${r.infos} ${r.hints} ${r.partial}")
+    for i in r.issues { s.push_str("\n${i.code} ${i.pointer} ${i.message}") }
+    text_of(s)
+}
+
+test "several cores find the same issues" { provide { std.tasks.PoolTasks } {
+    for (many, vertices, wrong) in [(40u64, 3000u64, 1000u64), (40, 3000, 7), (1, 90000, 100000), (3, 3, 2), (2000, 30, 50)] {
+        let f = scene(many, vertices, wrong)
+        for most in [0u64, 10, 1000] {
+            let options = gltf_validate.Options { max_issues: most, ignore: if most == 10 { ["ACCESSOR_INVALID_FLOAT"] } else { [] } }
+            let (a, b) = (gltf_validate.validate(f, [], options), gltf_validate.parallel.validate(f, [], options))
+            assert a.total() > 0
+            assert told(a) == told(b)
+        }
+        for i in 1..8u64 { assert told(gltf_validate.validate(f[0..f.len() * i / 8], [], gltf_validate.Options {})) == told(gltf_validate.parallel.validate(f[0..f.len() * i / 8], [], gltf_validate.Options {})) }
+    }
+} }

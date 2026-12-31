@@ -1,7 +1,7 @@
 /// `gltf_validate.try`: validates files from the command line.
 Package {
     name: "gltf_validate.try"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     entry: "gltf_validate.try.main"
     deps: [Dep { name: "gltf" }, Dep { name: "gltf_validate" }]

@@ -15,12 +15,13 @@ priv fn role_of(name: str) -> blood_draco.Role {
 /// The values of an accessor
 @overflow(wrap)
 priv fn column_of(g: gltf.Gltf, id: gltf.AccessorId, role: blood_draco.Role) -> Option<(Column, u64)> {
-    let .Some(d) = g.accessor_bytes(id) else { return .None }
+    if id.at >= g.accessors.len() { return .None }
     let a: view gltf.Accessor = g.accessors[id.at]
     let size = a.kind.component_count()
     if size > 4 || a.kind is .Mat2 { return .None }
     let c = Column { size, reals: [], wholes: [], role, component: a.component_type, normalized: a.normalized }
-    if a.component_type is .F32 { let v = g.accessor_f32(id) ?? []; for x in v { if x - x != 0.0 { return .None } }; c.reals = move v; return .Some((move c, a.count)) }
+    if a.component_type is .F32 { let .Some(v) = g.accessor_f32(id) else { return .None }; for x in v { if x - x != 0.0 { return .None } }; c.reals = move v; return .Some((move c, a.count)) }
+    let .Some(d) = g.accessor_bytes(id) else { return .None }
     let n = d.len() / a.component_type.byte_len()
     c.wholes = Vec.with_capacity<i32>(n)
     for i in 0..n { c.wholes.push(match a.component_type {

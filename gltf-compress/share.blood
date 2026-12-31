@@ -1,0 +1,10 @@
+namespace gltf_compress
+
+/// The order in which threads should take work of these sizes: the largest first, so that none of it is still running when all else is done. Also returns the place of each in that order
+priv fn largest_first(sizes: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+    let sorted = [(0xffffffffffffffff - sizes[i], i) for i in 0..sizes.len()]
+    sorted.sort()
+    let place = Vec.filled(sizes.len(), 0u64)
+    for k in 0..sorted.len() { place[sorted[k].1] = k }
+    ([x.1 for x in sorted], place)
+}

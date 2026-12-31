@@ -93,7 +93,7 @@ fn Files.view(f: Files, m: Model, i: u64) -> Option<[u8]> from { f } {
     .Some(b[v.from..v.from + std.num.min(v.length, b.len() - v.from)])
 }
 priv fn side_of(external: [gltf.ExternalFile], uri: str) -> u64 { for i in 0..external.len() { if external[i].uri == uri { return i } }; NONE }
-priv fn resources(mut c: Check, d: Option<view std.json.Value>, m: Model, move f: Files, mut kinds: Vec<str>) {
+priv fn resources(mut c: Check, d: Option<view std.json.Value>, m: Model, move f: Files, mut kinds: Vec<str>, each: |Accessors| -> Vec<Found> from {}) {
     let buffers = get(d, "buffers")
     for i in 0..count(buffers) {
         let v = item(buffers, i)
@@ -124,7 +124,7 @@ priv fn resources(mut c: Check, d: Option<view std.json.Value>, m: Model, move f
             else if f.addresses.images[i].good { let s = side_of(f.external, text(v, "uri")); if s != NONE { kinds[i] = image(mut c, f.external[s].data, at, "uri", kinds[i]) } else if c.options.report_missing { c.note_at("IO_ERROR", "$at/uri", "The file isn't there") } }
         } else if f.view(m, whole(v, "bufferView")) is .Some(b) { if b.len() == m.views[whole(v, "bufferView")].length { kinds[i] = image(mut c, b, at, "bufferView", kinds[i]) } }
     }
-    numbers(mut c, d, m, f)
+    numbers(mut c, d, m, f, each)
 }
 
 // ---- numbers
@@ -199,25 +199,62 @@ priv fn changes(mut c: Check, m: Model, f: Files, i: u64) -> Changes {
     r
 }
 
-priv fn numbers(mut c: Check, d: Option<view std.json.Value>, m: Model, f: Files) {
-    let list = get(d, "accessors")
+/// The accessors of a file whose numbers are left to check. Each can be checked on its own, also by several threads at once
+pub struct Accessors { priv d: Option<view std.json.Value>, priv m: view Model, priv f: view Files, priv new: view Vec<Changes>, priv jobs: view Vec<Vec<u64>>, priv options: view Options, priv work: u64 }
+/// What's wrong with one accessor. work: how many steps it took
+pub struct Found { priv report: Report, priv work: u64 }
+
+pub fn Accessors.len(a: Accessors) -> u64 { a.m.accessors.len() }
+/// How many bytes accessor `i` has, about
+@overflow(wrap)
+pub fn Accessors.size(a: Accessors, i: u64) -> u64 { let x = a.m.accessors[i]; if x.good { std.num.min(x.count, 1u64 << 40) * x.size().1 * (1 + a.jobs[i].len()) } else { 0 } }
+/// Checks accessor `i`
+pub fn Accessors.check(a: Accessors, i: u64) -> Found {
+    let c = Check { options: a.options.to_owned(), work: a.work }
+    // no more room than its numbers need
+    let block: Vec<f64> = Vec.filled(std.num.min(BLOCK, a.m.accessors[i].count) * 16, 0.0)
+    accessor(mut c, a, i, mut block)
+    Found { report: std.mem.take(mut c.report), work: a.work - c.work }
+}
+
+priv fn accessor(mut c: Check, a: Accessors, i: u64, mut block: Vec<f64>) {
+    if move reader(a.m, a.f, i, a.new[i]) is .Some(r) {
+        if !c.may(r.acc.count) { return }
+        bounds(mut c, a.f, a.m, mut r, item(get(a.d, "accessors"), i), i, mut block)
+        for j in a.jobs[i] {
+            if !c.may(r.acc.count) { break }
+            r.changes.next = 0
+            job(mut c, a.f, a.m, mut r, a.m.todo[j], mut block)
+        }
+    }
+}
+
+/// each: what `Accessors.check` finds for all of them, in order. With nothing, they are checked here
+priv fn numbers(mut c: Check, d: Option<view std.json.Value>, m: Model, f: Files, each: |Accessors| -> Vec<Found> from {}) {
     let new: Vec<Changes> = []
     for i in 0..m.accessors.len() { new.push(changes(mut c, m, f, i)) }
     let jobs: Vec<Vec<u64>> = Vec.filled(m.accessors.len(), [])
     for i in 0..m.todo.len() { jobs[m.todo[i].accessor].push(i) }
-    let block: Vec<f64> = Vec.filled(BLOCK * 16, 0.0)
-    for i in 0..m.accessors.len() {
-        if move reader(m, f, i, new[i]) is .Some(r) {
-            if !c.may(r.acc.count) { continue }
-            bounds(mut c, f, m, mut r, item(list, i), i, mut block)
-            for j in jobs[i] {
-                if !c.may(r.acc.count) { break }
-                r.changes.next = 0
-                job(mut c, f, m, mut r, m.todo[j], mut block)
-            }
-        }
-    }
+    let options = c.options.clone()
+    let a = Accessors { d, m, f, new, jobs, options, work: c.work }
+    let found = each(a)
+    let work = 0u64
+    let partial = false
+    for x in found { work += std.num.min(x.work, c.work); partial = partial || x.report.partial }
+    // if they took more steps than there are left together, it has to end where it would have ended one after the other
+    if found.len() != a.len() || partial || work > c.work {
+        let block: Vec<f64> = Vec.filled(BLOCK * 16, 0.0)
+        for i in 0..a.len() { accessor(mut c, a, i, mut block) }
+    } else { for x in found { c.add(x) } }
     for b in m.bones { bones(mut c, d, m, f, new, b) }
+}
+fn Check.add(mut c: Check, x: Found) {
+    c.work -= x.work
+    c.report.errors += x.report.errors
+    c.report.warnings += x.report.warnings
+    c.report.infos += x.report.infos
+    c.report.hints += x.report.hints
+    for i in x.report.issues { if c.options.max_issues == 0 || c.report.issues.len() < c.options.max_issues { c.report.issues.push(i.clone()) } }
 }
 
 /// Infinity, NaN, and whether min and max are what they should be

@@ -61,15 +61,17 @@ fn Check.may(mut c: Check, n: u64) -> bool { if c.work < n { c.report.partial = 
 fn Check.see(mut c: Check, kind: gltf.Kind, i: u64) { let k = kind.at(); if i < c.used[k].len() { c.used[k][i] = true } }
 
 /// Checks a .glb or .gltf. `external` has the buffers and images that a .gltf refers to
-pub fn validate(file: [u8], external: [gltf.ExternalFile], options: Options) -> Report {
+pub fn validate(file: [u8], external: [gltf.ExternalFile], options: Options) -> Report { validate_with(file, external, options) { _ => [] } }
+/// Like `validate`, but the program can call `Accessors.check` for all accessors itself, with several threads. `each` gives what that finds, in order. The report is the same. `gltf_validate.parallel` does it
+pub fn validate_with(file: [u8], external: [gltf.ExternalFile], options: Options, each: |Accessors| -> Vec<Found> from {}) -> Report {
     let c = Check { options: options.clone() }
     let g = container(mut c, file)
-    if g.text.1 > 0 { document(mut c, file, g, external) }
+    if g.text.1 > 0 { document(mut c, file, g, external, each) }
     std.mem.take(mut c.report)
 }
 impl std.Default for Report { fn default() -> Report { Report {} } }
 
-priv fn document(mut c: Check, file: [u8], g: Container, external: [gltf.ExternalFile]) {
+priv fn document(mut c: Check, file: [u8], g: Container, external: [gltf.ExternalFile], each: |Accessors| -> Vec<Found> from {}) {
     let json = file[g.text.0..g.text.0 + g.text.1]
     if json.len() > 2 && json[0] == 0xefu8 && json[1] == 0xbbu8 && json[2] == 0xbfu8 { c.note_at("INVALID_JSON", "", "There's a byte order mark before the JSON"); return }
     let doc = try { std.json.Value.parse_bytes(json)? } catch { std.json.Bad { .. } => { c.note_at("INVALID_JSON", "", "The JSON can't be read"); return } }
@@ -82,7 +84,7 @@ priv fn document(mut c: Check, file: [u8], g: Container, external: [gltf.Externa
     let addresses = addresses(mut c, good)
     let kinds: Vec<str> = []
     for i in 0..count(get(good, "images")) { kinds.push(text(item(get(good, "images"), i), "mimeType")) }
-    if !g.broken { resources(mut c, good, m, Files { file, bin: g.bin, external, addresses, sources: [] }, mut kinds) }
+    if !g.broken { resources(mut c, good, m, Files { file, bin: g.bin, external, addresses, sources: [] }, mut kinds, each) }
     pictures(mut c, good, kinds)
 }
 
