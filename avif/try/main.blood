@@ -24,6 +24,27 @@ fn run(a: Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { blood_avif.B
         let best: u64 = 1000000000
         for _ in 0..10 { let t = std.perf.now_ns(); let f = blood_avif.File.open(b)?; let p = f.planes()?; assert p.y.len() > 0; let n = (std.perf.now_ns() - t) / 1000; if n < best { best = n } }
         std.sys.Stdio.eprintln("$best us")
+    } else if a[0] == "damage" {
+        // changes some bytes, again and again. Nothing but an error may come of it
+        let (fine, slow) = (0u64, 0u64)
+        let r = std.num.parse_u64(a[2]) ?? 1
+        for _ in 0..std.num.parse_u64(a[3]) ?? 1000 {
+            let c = b.clone()
+            for _ in 0..1 + r % 4 {
+                r = (r * 1103515245 + 12345) & 0x7fffffff
+                let at = if r & 0x300 == 0 { (r >> 10) % c.len() } else { (r >> 10) % 600 }
+                r = (r * 1103515245 + 12345) & 0x7fffffff
+                if at < c.len() { c[at] = ((r >> 12) & 255).to_u8() }
+            }
+            if r & 0x7000 == 0 { let n = (r >> 15) % c.len(); while c.len() > n { let _ = c.try_pop() } }
+            let t = std.perf.now_ns()
+            let ok = try { let f = blood_avif.File.open(c)?; let _ = f.pixels()?; true } catch { _ => false }
+            if ok { fine += 1 }
+            let t = (std.perf.now_ns() - t) / 1000
+            if t > slow { slow = t }
+        }
+        std.sys.Stdio.eprintln("$fine still read, the slowest $slow us")
+        return
     } else {
         let f = blood_avif.File.open(b)?
         std.sys.Stdio.eprintln("${f.width}x${f.height}, ${f.depth} bits, alpha ${f.alpha}, primaries ${f.primaries}, curve ${f.transfer}, matrix ${f.matrix}, full ${f.full}, turn ${f.turn}, light ${if f.light is .Some(l) { "${l.0} ${l.1}" } else { "-" }}")

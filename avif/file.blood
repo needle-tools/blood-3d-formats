@@ -124,8 +124,11 @@ fn Boxes.parts_of(b: Boxes, t: Item) -> Vec<u32> { for l in b.links { if l.0 == 
 /// Decodes a picture
 fn Boxes.picture(b: Boxes, x: [u8], t: Item) -> (Raw, Sequence) needs { std.tasks.Tasks } fails { Bad } {
     let data = b.data(x, t)?
-    let c = Coded.open(data[..], t.point.to_u64(), t.layer, MOST_PIXELS)?
-    let (w, h) = (c.frame.up_width.to_u64(), c.frame.height.to_u64())
+    let (w, h) = (t.width.to_u64(), t.height.to_u64())
+    if w * h > MOST_PIXELS { fail broken("too many pixels") }
+    let c = Coded.open(data[..], t.point.to_u64(), t.layer, w * h)?
+    // before anything is allocated for it
+    if c.frame.up_width.to_u64() != w || c.frame.height.to_u64() != h { fail broken("a picture with another size than it says") }
     let p = c.decode(data[..], true)?
     let s = c.sequence
     (Raw { p, w, h, sx: if s.half_x { 1 } else { 0 }, sy: if s.half_y { 1 } else { 0 }, mono: s.mono, depth: s.depth, full: s.full }, s)
@@ -133,9 +136,8 @@ fn Boxes.picture(b: Boxes, x: [u8], t: Item) -> (Raw, Sequence) needs { std.task
 /// Decodes an image, which can be a grid of pictures
 fn Boxes.image(b: Boxes, x: [u8], t: Item, w: u64, h: u64) -> (Raw, Sequence) needs { std.tasks.Tasks } fails { Bad } {
     if t.kind != name4("grid") {
-        let (r, s) = b.picture(x, t)?
-        if r.w != w || r.h != h { fail broken("a picture with another size than it says") }
-        return (r, s)
+        if t.width.to_u64() != w || t.height.to_u64() != h { fail broken("alpha of another size than the picture") }
+        return b.picture(x, t)?
     }
     let head = b.data(x, t)?
     if head.len() < 8 { fail broken("a damaged grid") }
@@ -151,11 +153,15 @@ fn Boxes.image(b: Boxes, x: [u8], t: Item, w: u64, h: u64) -> (Raw, Sequence) ne
     for i in 0..parts.len() {
         let at = b.find(parts[i]) ?? b.items.len()
         if at >= b.items.len() || b.items[at].kind != name4("av01") { fail broken("a damaged grid") }
+        let (pw, ph) = (b.items[at].width.to_u64(), b.items[at].height.to_u64())
+        if i == 0 {
+            tw = pw
+            th = ph
+            if tw * cols < w || th * rows < h || (cols > 1 && tw * (cols - 1) >= w) || (rows > 1 && th * (rows - 1) >= h) { fail broken("a damaged grid") }
+        }
+        if pw != tw || ph != th { fail broken("a grid of different pictures") }
         let (r, s) = b.picture(x, b.items[at])?
         if i == 0 {
-            tw = r.w
-            th = r.h
-            if tw * cols < w || th * rows < h || (cols > 1 && tw * (cols - 1) >= w) || (rows > 1 && th * (rows - 1) >= h) { fail broken("a damaged grid") }
             if (r.sx == 1 && cols > 1 && tw & 1 == 1) || (r.sy == 1 && rows > 1 && th & 1 == 1) { fail broken("a grid of pictures with an odd size") }
             let (uw, uh) = if r.mono { (0u64, 0u64) } else { ((w + r.sx.to_u64()) >> r.sx, (h + r.sy.to_u64()) >> r.sy) }
             first = .Some(s)
@@ -163,7 +169,7 @@ fn Boxes.image(b: Boxes, x: [u8], t: Item, w: u64, h: u64) -> (Raw, Sequence) ne
         }
         let (sx, sy, mono, depth) = (whole[0].sx, whole[0].sy, whole[0].mono, whole[0].depth)
         {
-            if r.w != tw || r.h != th || r.sx != sx || r.sy != sy || r.mono != mono || r.depth != depth { fail broken("a grid of different pictures") }
+            if r.sx != sx || r.sy != sy || r.mono != mono || r.depth != depth { fail broken("a grid of different pictures") }
             for k in 0..if mono { 1u64 } else { 3u64 } {
                 let (sx, sy) = if k > 0 { (sx, sy) } else { (0u32, 0u32) }
                 let (x0, y0) = ((i % cols) * tw >> sx, (i / cols) * th >> sy)

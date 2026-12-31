@@ -739,7 +739,10 @@ fn Tile.residual(mut t: Tile, g: Shared, b: Block) {
     let y: u64 = 0
     let uv: u64 = 0
     if b.colour {
-        uv = MAX_TX[PLANE_SIZE[b.size * 4 + (g.sx * 2 + g.sy).to_u64()].to_u64()].to_u64()
+        let small = PLANE_SIZE[b.size * 4 + (g.sx * 2 + g.sy).to_u64()].to_u64()
+        // 4:2:2 has no colour for some shapes
+        if small >= MAX_TX.len() { t.bad = true; return }
+        uv = MAX_TX[small].to_u64()
         // colour has no transforms of 64
         let (lw, lh) = (TX_W_LOG2[uv], TX_H_LOG2[uv])
         if lw == 6u8 || lh == 6u8 { uv = if lw == 4u8 { 9 } else if lh == 4u8 { 10 } else { 3 } }
