@@ -19,6 +19,10 @@ pub const BC6H_SIGNED: u32 = 9
 pub const RGBA16F: u32 = 10
 pub const RGB9E5: u32 = 11
 
+/// Blocks of EAC for one and two channels
+pub const EAC_R11: u32 = 12
+pub const EAC_RG11: u32 = 13
+
 /// Results of `ktx2_levels`
 pub const GOOD: u32 = 0
 pub const DAMAGED: u32 = 1
@@ -30,7 +34,7 @@ pub const UNKNOWN: u32 = 2
 pub struct Ktx2 { width: u64, height: u64, levels: u64, kind: u32, second: u32, alpha: bool, srgb: bool, scheme: u64, faces: u64 = 1 }
 pub const NO_KTX2: Ktx2 = Ktx2 { width: 0, height: 0, levels: 0, kind: 0, second: 0, alpha: false, srgb: false, scheme: 0, faces: 1 }
 /// Whether the colors are light without an upper limit
-pub fn Ktx2.hdr(k: Ktx2) -> bool { k.kind >= ASTC_HDR }
+pub fn Ktx2.hdr(k: Ktx2) -> bool { k.kind >= ASTC_HDR && k.kind <= RGB9E5 }
 
 @inline(always)
 priv fn word(d: [u8], at: u64) -> u64 { std.bytes.load_u32_le(d, at).to_u64() }
@@ -78,7 +82,7 @@ pub fn ktx2_info(d: [u8], mut r: Ktx2) -> u32 {
     else if format == 157 || format == 158 { r.kind = ASTC; r.alpha = true } else if format == 147 || format == 148 { r.kind = ETC2 }
     else if format == 151 || format == 152 { r.kind = ETC2_ALPHA; r.alpha = true }
     // UASTC HDR is ASTC as it stands, only with fewer kinds of blocks
-    else if format == 1000066000 { r.kind = ASTC_HDR } else if format == 143 { r.kind = BC6H } else if format == 144 { r.kind = BC6H_SIGNED } else if format == 97 { r.kind = RGBA16F } else { return UNKNOWN }
+    else if format == 1000066000 { r.kind = ASTC_HDR } else if format == 143 { r.kind = BC6H } else if format == 144 { r.kind = BC6H_SIGNED } else if format == 97 { r.kind = RGBA16F } else if format == 153 { r.kind = EAC_R11 } else if format == 155 { r.kind = EAC_RG11 } else { return UNKNOWN }
     GOOD
 }
 
@@ -90,7 +94,7 @@ pub fn ktx2_level_size(k: Ktx2, level: u64, to: u32) -> u64 {
     if k.kind == RGBA8 { return w * h * k.faces * 4 }
     if k.kind == RGBA16F && to >= RGBA16F { return w * h * k.faces * (if to == RGBA16F { 8 } else { 4 }) }
     let n = (w + 3) / 4 * ((h + 3) / 4) * k.faces
-    if to == RGBA16F { n * 128 } else if to == RGBA8 || to == RGB9E5 { n * 64 } else if to == ETC2 && !k.alpha { n * 8 } else { n * 16 }
+    if to == RGBA16F { n * 128 } else if to == RGBA8 || to == RGB9E5 { n * 64 } else if (to == ETC2 && !k.alpha) || to == EAC_R11 { n * 8 } else { n * 16 }
 }
 @inline(always)
 priv fn side(v: u64, level: u64) -> u64 { if (v >> level) == 0 { 1 } else { v >> level } }

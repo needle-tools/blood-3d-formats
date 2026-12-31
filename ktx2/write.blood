@@ -24,6 +24,8 @@ priv fn shape_of(k: Ktx2) -> Option<Shape> {
         else if k.kind == ASTC { Shape { vulkan: [157, 158], model: 162, side: 4, bytes: 16, samples: [sample(0, 128, 0, 0, ALL)] } }
         else if k.kind == ETC2 { Shape { vulkan: [147, 148], model: 161, side: 4, bytes: 8, samples: [sample(0, 64, 2, 0, ALL)] } }
         else if k.kind == ETC2_ALPHA { Shape { vulkan: [151, 152], model: 161, side: 4, bytes: 16, samples: [sample(0, 64, if k.srgb { 31 } else { 15 }, 0, ALL), sample(64, 64, 2, 0, ALL)] } }
+        else if k.kind == EAC_R11 { Shape { vulkan: [153, 0], model: 161, side: 4, bytes: 8, samples: [sample(0, 64, 0, 0, ALL)] } }
+        else if k.kind == EAC_RG11 { Shape { vulkan: [155, 0], model: 161, side: 4, bytes: 16, samples: [sample(0, 64, 0, 0, ALL), sample(64, 64, 1, 0, ALL)] } }
         else if k.kind == UASTC { Shape { vulkan: [0, 0], model: 166, side: 4, bytes: 16, samples: [sample(0, 128, if k.alpha { 3 } else { 0 }, 0, ALL)] } }
         else if k.kind == ASTC_HDR { Shape { vulkan: [1000066000, 0], model: 162, side: 4, bytes: 16, samples: [sample(0, 128, 0xc0, LESS_BITS, ONE_BITS)] } }
         else if k.kind == BC6H { Shape { vulkan: [143, 0], model: 133, side: 4, bytes: 16, samples: [sample(0, 128, 0x80, 0, ONE_BITS)] } }
