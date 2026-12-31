@@ -1,4 +1,4 @@
-namespace blood_gltf
+namespace gltf_plan
 
 // The plan is one list of 32-bit words. Nothing in it needs the binary data: the host copies the byte ranges it lists into one GPU buffer, and
 // everything else refers to words of that buffer. web/gltf.js and web/shader.js of blood-renderer read the same layout.

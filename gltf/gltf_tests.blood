@@ -1,0 +1,70 @@
+namespace gltf.gltf_tests
+
+const BOX: str = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"children\":[1,2],\"extras\":{\"a\":1}},{\"mesh\":0},{\"mesh\":0,\"skin\":0}],\"skins\":[{\"joints\":[0,1]}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1,\"material\":2}]}],\"materials\":[{\"name\":\"no\",\"normalTexture\":{\"index\":0}},{\"name\":\"no\"},{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":1,\"extensions\":{\"KHR_texture_transform\":{\"scale\":[2,2]}}},\"roughnessFactor\":0.5},\"extensions\":{\"KHR_materials_ior\":{},\"KHR_materials_volume\":{\"thicknessFactor\":2}}}],\"textures\":[{\"source\":0},{\"source\":1,\"sampler\":0},{\"source\":1,\"sampler\":1}],\"samplers\":[{},{\"name\":\"b\"}],\"images\":[{\"uri\":\"a.png\"},{\"uri\":\"b.png\"}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6}],\"buffers\":[{\"byteLength\":44,\"uri\":\"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAABAAIAAAA=\"}],\"extensionsUsed\":[\"KHR_texture_transform\",\"KHR_materials_ior\",\"KHR_materials_volume\"]}"
+fn box() -> gltf.Gltf fails { gltf.Bad } { gltf.open(std.bytes.of_str(BOX), [])? }
+
+test "a file is typed, and the same again after writing" {
+    let g = box()?
+    assert g.nodes.len() == 3 && g.nodes[1].mesh == .Some(gltf.MeshId { at: 0 })
+    assert g.materials[2].khr_materials_ior is .Some(_)
+    if g.materials[2].khr_materials_volume is .Some(v) { assert v.thickness_factor == 2.0 && v.attenuation_color == [1.0, 1.0, 1.0] } else { assert false }
+    assert gltf.extra(g.nodes[0].more, .Key, "extras") is .Some(_)
+    assert g.accessors[0].component_type == .F32 && g.meshes[0].primitives[0].mode == .Triangles
+    let again = gltf.open(g.glb(), [])?
+    assert again.json() == g.json()
+    assert (g.reals(gltf.AccessorId { at: 0 }) ?? []) == [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    assert (again.wholes(gltf.AccessorId { at: 1 }) ?? []) == [0u32, 1, 2]
+}
+test "what isn't used goes, and numbers follow" {
+    let g = box()?
+    try { g.prune([.Material, .Texture, .Image, .Sampler], [])? } catch { gltf.Unknown { .. } => { assert false } }
+    assert g.materials.len() == 1 && g.textures.len() == 1 && g.images.len() == 1 && g.samplers.len() == 1
+    assert g.images[0].uri == "b.png" && g.meshes[0].primitives[0].material == .Some(gltf.MaterialId { at: 0 })
+    if g.materials[0].pbr_metallic_roughness is .Some(p) { if p.base_color_texture is .Some(t) { assert t.index.at == 0 && t.khr_texture_transform is .Some(_) } else { assert false } } else { assert false }
+}
+test "a thing that's taken out takes along what needs it" {
+    let g = box()?
+    try { g.remove(.Node, [1], [])? } catch { gltf.Unknown { .. } => { assert false } }
+    // the skin has lost a joint, so it goes as well, and its node loses it
+    assert g.nodes.len() == 2 && g.skins.len() == 0 && g.nodes[1].skin is .None
+    assert g.nodes[0].children == [gltf.NodeId { at: 1 }]
+}
+test "the same things are joined" {
+    let g = box()?
+    try { g.join([])? } catch { gltf.Unknown { .. } => { assert false } }
+    assert g.samplers.len() == 1 && g.textures.len() == 2 && g.materials.len() == 3
+}
+test "unknown extensions stop it" {
+    let g = gltf.open(std.bytes.of_str(BOX.replace("\"extensionsUsed\":[", "\"extensionsUsed\":[\"MY_thing\",")), [])?
+    let names: Vec<str> = []
+    try { g.prune([.Material], [])? } catch { gltf.Unknown { names: n } => { names = n } }
+    assert names == ["MY_thing"] && g.materials.len() == 3
+    try { g.prune([.Material], ["MY_thing"])? } catch { gltf.Unknown { .. } => { assert false } }
+    assert g.materials.len() == 1
+}
+test "pointers of animations have the new numbers, and what they point to stays" {
+    let g = gltf.open(std.bytes.of_str(BOX.replace("\"extensionsUsed\":[", "\"animations\":[{\"samplers\":[{\"input\":0,\"output\":0}],\"channels\":[{\"sampler\":0,\"target\":{\"path\":\"pointer\",\"extensions\":{\"KHR_animation_pointer\":{\"pointer\":\"/materials/1/alphaCutoff\"}}}}]}],\"extensionsUsed\":[\"KHR_animation_pointer\",")), [])?
+    try { g.prune([.Material], [])? } catch { gltf.Unknown { .. } => { assert false } }
+    assert g.materials.len() == 2
+    if g.animations[0].channels[0].target.khr_animation_pointer is .Some(p) { assert p.pointer == "/materials/0/alphaCutoff" } else { assert false }
+}
+test "keyframes on the way go" {
+    let g = gltf.Gltf { asset: gltf.Asset { version: "2.0" } }
+    let times = g.add_reals([0.0f32, 1.0, 2.0, 3.0], .Scalar, .None)
+    let values = g.add_reals([0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0], .Vec3, .None)
+    g.nodes.push(gltf.Node {})
+    g.animations.push(gltf.Animation { samplers: [gltf.AnimationSampler { input: times, output: values }], channels: [gltf.AnimationChannel { sampler: 0, target: gltf.AnimationChannelTarget { node: .Some(gltf.NodeId { at: 0 }), path: .Translation } }] })
+    g.resample(0.00001)
+    assert (g.reals(g.animations[0].samplers[0].input) ?? []) == [0.0f32, 2.0, 3.0]
+    assert (g.reals(g.animations[0].samplers[0].output) ?? []) == [0.0f32, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0]
+}
+test "errors say where" {
+    let why = try { let _ = gltf.open(b"{\"asset\":{\"version\":\"2.0\"},\"accessors\":[{\"componentType\":5126,\"type\":\"VEC3\"}]}", [])?; "" } catch { gltf.Bad { why } => why }
+    assert why == "/accessors/0/count is missing or has the wrong type"
+}
+test "all kinds at once leave animations and packed data as they are" {
+    let g = gltf.open(std.bytes.of_str(BOX.replace("\"extensionsUsed\":[", "\"animations\":[{\"samplers\":[{\"input\":0,\"output\":0}],\"channels\":[{\"sampler\":0,\"target\":{\"node\":1,\"path\":\"scale\"}}]}],\"extensionsUsed\":[\"EXT_meshopt_compression\",").replace("{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6}", "{\"buffer\":0,\"byteLength\":6,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6,\"byteStride\":2,\"count\":3,\"mode\":\"INDICES\"}}}")), [])?
+    try { g.prune(gltf.KINDS, [])?; g.join([])? } catch { gltf.Unknown { .. } => { assert false } }
+    let r = gltf.open(g.glb(), [])?
+    assert r.animations[0].samplers.len() == 1 && r.animations[0].channels.len() == 1 && r.buffer_views[1].ext_meshopt_compression is .Some(_)
+}

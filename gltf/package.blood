@@ -1,6 +1,6 @@
-/// `blood_gltf`: turns the JSON of a glTF 2.0 file into a flat plan that a GPU can draw from.
+/// `gltf`: a glTF file as typed data that can be read, changed and written.
 Package {
-    name: "blood_gltf"
+    name: "gltf"
     version: "0.1.0"
     src: "."
     caps: []

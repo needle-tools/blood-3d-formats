@@ -5,7 +5,7 @@ blood-3d-formats reads and writes glTF files and everything that can be inside: 
 ## Usage
 
 ```sh
-blood pkg add github:needle-tools/blood-3d-formats@v0.1.0 --name=blood_gltf --path=gltf
+blood pkg add github:needle-tools/blood-3d-formats@v0.1.0 --name=gltf_plan --path=gltf-plan
 ```
 
 This program counts the triangles of a model:
@@ -13,10 +13,10 @@ This program counts the triangles of a model:
 ```blood
 namespace app
 
-fn triangles(json: [u8]) -> u32 fails { blood_gltf.Bad } {
-    let p = blood_gltf.plan(json)?
+fn triangles(json: [u8]) -> u32 fails { gltf_plan.Bad } {
+    let p = gltf_plan.plan(json)?
     let n = 0u32
-    for i in 0..p[5].to_u64() { n += p[p[4].to_u64() + i * blood_gltf.DRAW + 26] / 3 }
+    for i in 0..p[5].to_u64() { n += p[p[4].to_u64() + i * gltf_plan.DRAW + 26] / 3 }
     n
 }
 
@@ -62,7 +62,7 @@ Files and compression:
 
 | Package | Folder | |
 | --- | --- | --- |
-| `blood_gltf` | [`gltf/`](gltf) | Reads the JSON. Programs can add extensions of their own |
+| `gltf_plan` | [`gltf-plan/`](gltf-plan) | Reads the JSON. Programs can add extensions of their own |
 | `gltf_write` | [`gltf-write/`](gltf-write) | Writes GLB files. Packs geometry and animations with Draco or meshopt, and unpacks them |
 | `blood_jpeg` | [`jpeg/`](jpeg) | Baseline and progressive JPEG, as coefficients for a GPU |
 | `blood_png` | [`png/`](png) | The rows of PNG files |
@@ -89,7 +89,7 @@ glTF extensions, in folders with their names:
 | `needle_box_impostor` | [`NEEDLE_box_impostor/`](NEEDLE_box_impostor) | Boxes with pictures |
 | `needle_pixel_impostor` | [`NEEDLE_pixel_impostor/`](NEEDLE_pixel_impostor) | Voxels |
 
-`blood_gltf` itself reads the extensions that only add numbers or textures. The four `NEEDLE_` packages change the file: their `open()` replaces the extension with meshes and materials. They share [`gltf-edit/`](gltf-edit), which you can use for extensions of your own.
+`gltf_plan` itself reads the extensions that only add numbers or textures. The four `NEEDLE_` packages change the file: their `open()` replaces the extension with meshes and materials. They share [`gltf-edit/`](gltf-edit), which you can use for extensions of your own.
 
 Add a package with its own `--name` and `--path`, and Blood also adds what it needs. None of them can access files or the network.
 
@@ -142,7 +142,7 @@ Most folders have a `cabi` package that exports their functions. `./build.sh` bu
 | --- | --: | --: |
 | `avif.wasm`, reads | 452 KB | 177 KB |
 | `avif_write.wasm`, writes | 417 KB | 163 KB |
-| `gltf.wasm` | 308 KB | 118 KB |
+| `gltf-plan.wasm` | 308 KB | 118 KB |
 | `ktx2.wasm` | 279 KB | 95 KB |
 | `draco.wasm` | 164 KB | 62 KB |
 | `webp.wasm` | 148 KB | 53 KB |

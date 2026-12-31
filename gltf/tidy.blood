@@ -1,0 +1,174 @@
+namespace gltf
+
+/// Extensions that nobody here knows, so nothing can be taken out or put in another order: they may count on the old numbers
+pub struct Unknown { names: Vec<str> }
+
+/// The names in `extensionsUsed` that are really used, in the file's order
+pub fn Gltf.unknown(g: Gltf) -> Vec<str> { let m = Marks.of(g); see_all(g, mut m, []); m.odd }
+
+/// Takes out everything of these `kinds` that nothing refers to. `known`: extensions that you know don't refer to them.
+/// Nodes stay if a scene, a skin or an animation has them.
+pub fn Gltf.prune(mut g: Gltf, kinds: [Kind], known: [str]) fails { Unknown } {
+    // these are what a file is there for
+    let maybe = [k for k in kinds if !(k is .Animation | .Scene | .Variant | .Packet | .Buffer)]
+    let m = Marks.of(g)
+    see_all(g, mut m, maybe)
+    refuse(m, known)?
+    let to = Moves.of(g)
+    for k in maybe {
+        for i in 0..g.count(k) { if !m.used[k.at()][i] { drop(mut to, k, i) } }
+        count_again(mut to, k, [])
+    }
+    let _ = move_all(mut g, to)
+}
+priv fn refuse(m: Marks, known: [str]) fails { Unknown } { let names: Vec<str> = [x.clone() for x in m.odd if !among(known, x)]; if names.len() > 0 { fail Unknown { names } } }
+
+/// Takes these things out, and everything that can't be there without them: a skin without one of its joints, or the channel of an animation without its node.
+/// What only has a reference to them loses it.
+pub fn Gltf.remove(mut g: Gltf, kind: Kind, list: [u64], known: [str]) fails { Unknown } {
+    let m = Marks.of(g)
+    see_all(g, mut m, [])
+    refuse(m, known)?
+    let next: Vec<(u64, u64)> = [(kind.at(), i) for i in list if i < g.count(kind)]
+    // each round takes out at least one thing
+    while next.len() > 0 {
+        let to = Moves.of(g)
+        for (k, i) in next { drop(mut to, KINDS[k], i) }
+        for k in KINDS { count_again(mut to, k, []) }
+        next = move_all(mut g, to)
+    }
+}
+
+/// Keeps one of each group of things that are the same. Names don't count for data, pictures, textures and samplers. Materials and meshes with different names stay, and so do those that an
+/// animation changes by a pointer.
+pub fn Gltf.join(mut g: Gltf, known: [str]) fails { Unknown } {
+    let m = Marks.of(g)
+    see_all(g, mut m, [])
+    refuse(m, known)?
+    // what others are made of comes first
+    for k in [Kind.Accessor, .Image, .Sampler, .Texture, .Material, .Mesh] {
+        let seen: std.Map<Vec<u8>, u64> = std.Map.new<Vec<u8>, u64>()
+        let into: Vec<u64> = Vec.filled(g.count(k), GONE)
+        let to = Moves.of(g)
+        let some = false
+        // the numbers in the pointers of animations as they are now
+        let now = Marks.of(g)
+        if k is .Material | .Mesh | .Texture { see_all(g, mut now, []) }
+        for i in 0..into.len() {
+            if now.pointed.contains((k.at(), i)) { continue }
+            let .Some(text) = g.about(k, i) else { continue }
+            if seen.get_view(text) is .Some(j) { into[i] = j.to_owned(); drop(mut to, k, i); some = true } else { seen.insert(move text, i) }
+        }
+        if !some { continue }
+        count_again(mut to, k, into)
+        let _ = move_all(mut g, to)
+    }
+}
+/// Everything that makes a thing what it is. None if it can't be joined with others
+priv fn Gltf.about(g: Gltf, k: Kind, i: u64) -> Option<Vec<u8>> {
+    let o = std.bytes.Bytes.with_capacity(256)
+    match k {
+        // The bytes count, not where they are. A view that both would share could need a stride, so views aren't joined themselves. Data that nothing refers to isn't written
+        .Accessor => {
+            let a = g.accessors[i].clone()
+            a.name = ""
+            let mine = g.raw(AccessorId { at: i })
+            if mine is .Some(_) { if a.buffer_view is .Some(v) { let t = g.buffer_views[v.at].target; if t is .Some(x) { o.push_u64(x.number()) } }; a.buffer_view = .None; a.byte_offset = 0; a.sparse = .None }
+            put_accessor(mut o, a)
+            if mine is .Some(d) { o.push_bytes(d) }
+        }
+        .Image => {
+            let x = g.images[i].clone()
+            x.name = ""
+            let mine = match x.buffer_view { .Some(v) => g.view(v), .None => Option<[u8]>.None }
+            if mine is .Some(_) { x.buffer_view = .None }
+            put_image(mut o, x)
+            if mine is .Some(d) { o.push_bytes(d) }
+        }
+        .Sampler => { let x = g.samplers[i].clone(); x.name = ""; put_sampler(mut o, x) }
+        .Texture => { let x = g.textures[i].clone(); x.name = ""; put_texture(mut o, x) }
+        .Material => put_material(mut o, g.materials[i])
+        .Mesh => put_mesh(mut o, g.meshes[i])
+        _ => { return .None }
+    }
+    .Some(std.bytes.Bytes.into_vec(move o))
+}
+
+/// Takes out keyframes that change nothing: those that lie where the animation goes anyway, within `close`
+pub fn Gltf.resample(mut g: Gltf, close: f32) {
+    // samplers with the same times and values get the same new ones
+    let done: std.Map<str, (u64, u64)> = std.Map.new<str, (u64, u64)>()
+    for i in 0..g.animations.len() { for s in 0..g.animations[i].samplers.len() {
+        let (input, output, how) = (g.animations[i].samplers[s].input, g.animations[i].samplers[s].output, g.animations[i].samplers[s].interpolation.clone())
+        if !(how is .Linear | .Step) || output.at >= g.accessors.len() { continue }
+        let turn = false
+        for c in g.animations[i].channels { if c.sampler == s && c.target.path is .Rotation { turn = true } }
+        // what an extension animates can be a turn as well
+        if g.accessors[output.at].kind is .Vec4 { for c in g.animations[i].channels { if c.sampler == s && !(c.target.path is .Rotation | .Weights) { if c.target.khr_animation_pointer is .Some(p) { if p.pointer.ends_with("/rotation") { turn = true } } } } }
+        let step = how is .Step
+        let name = "${input.at} ${output.at} $turn $step"
+        if done.get_view(name) is .None {
+            let (.Some(times), .Some(values)) = (g.reals(input), g.reals(output)) else { continue }
+            if times.len() == 0 || values.len() == 0 || values.len() % times.len() != 0 { continue }
+            let keep = frames(times, values, turn, step, close)
+            if keep.len() == times.len() { done.insert(name.clone(), (input.at, output.at)) } else {
+                let each = values.len() / times.len()
+                let left = [times[k] for k in keep]; let a = g.add_reals(left, .Scalar, .None)
+                // the same type as before, so nothing is lost
+                let old = g.raw(output) ?? []
+                let wide = old.len() / times.len()
+                let data: Vec<u8> = Vec.with_capacity(keep.len() * wide)
+                for k in keep { for b in 0..wide { data.push(old[k * wide + b]) } }
+                let v = g.add_view(data, .None)
+                let o = g.accessors[output.at].clone()
+                let parts = std.num.max(o.kind.parts(), 1)
+                o.buffer_view = .Some(v)
+                o.byte_offset = 0
+                o.sparse = .None
+                o.count = keep.len() * each / parts
+                o.min = []
+                o.max = []
+                g.accessors.push(move o)
+                done.insert(name.clone(), (a.at, g.accessors.len() - 1))
+            }
+        }
+        if done.get_view(name) is .Some(x) { g.animations[i].samplers[s].input = AccessorId { at: x.0 }; g.animations[i].samplers[s].output = AccessorId { at: x.1 } }
+    } }
+}
+/// The keyframes that are needed. Each stretch between two of them is as long as all that it leaves out stays close to it
+@overflow(wrap)
+priv fn frames(times: Vec<f32>, values: Vec<f32>, turn: bool, step: bool, close: f32) -> Vec<u64> {
+    let (n, each) = (times.len(), values.len() / times.len())
+    let keep: Vec<u64> = [0]
+    let v: [f32] = values
+    let last = 0u64
+    for i in 1..n {
+        if i + 1 == n { keep.push(i); break }
+        let fine = times[last] < times[i] && times[i] < times[i + 1]
+        // all of those left out so far, not only the last one, so that small steps don't add up
+        let k = last + 1
+        while fine && k <= i {
+            fine = if step { same(v, last * each, k * each, each, close) } else { on_way(v, last * each, k * each, (i + 1) * each, each, (times[k] - times[last]) / (times[i + 1] - times[last]), turn, close) }
+            k += 1
+            // a long stretch is looked at in a few places only, and always at its newest one
+            if i - last > 64 && k < i { k = std.num.min(k + (i - last) / 32, i) }
+        }
+        if !fine { keep.push(i); last = i }
+    }
+    keep
+}
+priv fn same(v: [f32], a: u64, b: u64, n: u64, close: f32) -> bool { for c in 0..n { if !((v[a + c] - v[b + c]).abs() <= close) { return false } }; true }
+@overflow(wrap)
+priv fn on_way(v: [f32], a: u64, x: u64, b: u64, n: u64, t: f32, turn: bool, close: f32) -> bool {
+    if !turn || n != 4 { for c in 0..n { if !((v[a + c] + (v[b + c] - v[a + c]) * t - v[x + c]).abs() <= close) { return false } }; return true }
+    let dot = 0.0f64
+    for c in 0..4u64 { dot += v[a + c].to_f64() * v[b + c].to_f64() }
+    let sign = if dot < 0.0 { -1.0f64 } else { 1.0 }
+    dot = dot * sign
+    // more than a third of a turn can go another way once keyframes are gone
+    if dot < 0.5 { return false }
+    let (p, q) = (1.0 - t.to_f64(), t.to_f64())
+    if dot < 0.999999 { let w = dot.acos(); let s = w.sin(); p = (p * w).sin() / s; q = (q * w).sin() / s }
+    for c in 0..4u64 { if !((p * v[a + c].to_f64() + q * sign * v[b + c].to_f64() - v[x + c].to_f64()).abs() <= close.to_f64()) { return false } }
+    true
+}

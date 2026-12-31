@@ -1,6 +1,6 @@
 namespace materialx
 
-/// A material of a document, in the numbers that gltf/plan.blood has for materials.
+/// A material of a document, in the numbers that gltf-plan/plan.blood has for materials.
 /// words: which word, and its bits. All others keep their usual values. flags: word 12
 /// solid: light goes through a body with a volume, and word 18 needs its thickness. notes: what isn't as the document wants it. lift: how it moves the surface
 pub struct Material { pub name: str, pub words: Vec<(u32, u32)>, pub flags: u32, pub solid: bool, pub graph: Option<Graph>, pub images: Vec<Image>, pub notes: Vec<str>, pub lift: Option<Lift> = .None }

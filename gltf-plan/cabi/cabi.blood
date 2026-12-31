@@ -1,10 +1,10 @@
-namespace blood_gltf.cabi
+namespace gltf_plan.cabi
 
 /// Writes the plan for `json` to `out` and returns its words. variant: 0 for none, 1 for the first one of the file. scene: 0 for the one that the file says, 1 for the first one. More than fit: nothing was written, call again with more room.
 /// 0xffffffff: not JSON, 0xfffffffe: not glTF 2, 0xfffffffd: nothing to show, 0xfffffffc: it requires an extension that isn't known here. Then `out` starts with the length of its name and the name.
 @export("gltf_plan")
 pub fn plan(json: [u8], mut out: [u32], variant: u32, scene: u32) -> u32 {
-    let p = try { blood_gltf.plan(json, if variant == 0 { .None } else { .Some((variant - 1).to_u64()) }, if scene == 0 { .None } else { .Some((scene - 1).to_u64()) })? } catch { blood_gltf.Bad.Json => { return 0xffffffff }, blood_gltf.Bad.Version => { return 0xfffffffe }, blood_gltf.Bad.NoScene => { return 0xfffffffd }, blood_gltf.Bad.Needs(name) => {
+    let p = try { gltf_plan.plan(json, if variant == 0 { .None } else { .Some((variant - 1).to_u64()) }, if scene == 0 { .None } else { .Some((scene - 1).to_u64()) })? } catch { gltf_plan.Bad.Json => { return 0xffffffff }, gltf_plan.Bad.Version => { return 0xfffffffe }, gltf_plan.Bad.NoScene => { return 0xfffffffd }, gltf_plan.Bad.Needs(name) => {
         for i in 0..out.len() { out[i] = 0 }
         let n = std.num.min(name.len(), std.num.min(out.len() * 4, 260) - 4)
         out[0] = n.to_u32()
@@ -15,12 +15,12 @@ pub fn plan(json: [u8], mut out: [u32], variant: u32, scene: u32) -> u32 {
     p.len().to_u32()
 }
 
-/// Writes the names in blood_gltf.known() to `out`, each with a line break behind it, and returns their bytes. What doesn't fit stays away
+/// Writes the names in gltf_plan.known() to `out`, each with a line break behind it, and returns their bytes. What doesn't fit stays away
 @overflow(wrap)
 @export("gltf_extensions")
 pub fn extensions(mut out: [u8]) -> u32 {
     let at: u64 = 0
-    for x in blood_gltf.known() {
+    for x in gltf_plan.known() {
         for i in 0..x.name.len() { if at < out.len() { out[at] = x.name.byte(i) }; at += 1 }
         if at < out.len() { out[at] = 10 }
         at += 1
