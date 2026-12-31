@@ -1,0 +1,129 @@
+namespace blood_hdr
+
+// Writes Radiance .hdr files, in RGBE with run lengths.
+
+/// What pixels are made of
+priv trait Source { fn light(v: Self) -> f32 }
+impl Source for f32 { @inline(always) fn light(v: f32) -> f32 { v } }
+impl Source for u16 { @inline(always) fn light(v: u16) -> f32 { f16.to_f32(f16.from_bits(v)) } }
+
+/// A Radiance file. `pixels`: R G B or R G B A as floats, the top row first. The format has no alpha, so it is left out.
+/// The brightest channel of a pixel keeps 8 bits, and the others have steps of the same size. Negative values and those that are no numbers become 0, and nothing is larger than 1.69e38.
+/// None if the size is 0 or more than `File.open()` takes, or doesn't fit the number of values.
+pub fn hdr_write(width: u64, height: u64, pixels: [f32]) -> Option<Vec<u8>> needs { std.tasks.Tasks } { written(width, height, pixels) }
+
+/// `hdr_write` for half floats
+pub fn hdr_write_halves(width: u64, height: u64, pixels: [u16]) -> Option<Vec<u8>> needs { std.tasks.Tasks } { written(width, height, pixels) }
+
+priv const BAND: u64 = 16
+
+priv fn written<T: Source + std.Copy + std.Portable>(w: u64, h: u64, pixels: [T]) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    if w == 0 || h == 0 || w > 65536 || h > 65536 || w * h > 0x10000000 || (pixels.len() != w * h * 3 && pixels.len() != w * h * 4) { return .None }
+    let n = pixels.len() / (w * h)
+    let bands = [i for i in 0..(h + BAND - 1) / BAND]
+    let made = std.tasks.par_map_dynamic(bands, 1) { i => band_of(pixels[i * BAND * w * n..std.num.min((i + 1) * BAND, h) * w * n], w, n) }
+    let size: u64 = 64
+    for m in made { size += m.len() }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y $h +X $w\n")
+    for m in made { out.push_bytes(m) }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// The scan lines of some rows
+@overflow(wrap)
+priv fn band_of<T: Source + std.Copy>(pixels: [T], w: u64, n: u64) -> Vec<u8> {
+    let rows = pixels.len() / (w * n)
+    // runs can't make a line longer than this
+    let out = std.Vec.zeroed_u8(rows * (w * 4 + w / 32 + 16))
+    let o: u64 = 0
+    // other widths can only have plain pixels. They can't look like runs, because the largest mantissa is never below 128
+    let packed = w >= 8 && w <= 32767
+    let planes = std.Vec.zeroed_u8(w * 4)
+    for y in 0..rows {
+        let from = pixels[y * w * n..(y + 1) * w * n]
+        if !packed { for x in 0..w { std.bytes.store_u32_le_slice(mut out, o, rgbe_of(from[x * n].light(), from[x * n + 1].light(), from[x * n + 2].light())); o += 4 }; continue }
+        for x in 0..w {
+            let v = rgbe_of(from[x * n].light(), from[x * n + 1].light(), from[x * n + 2].light())
+            planes[x] = v.to_u8()
+            planes[w + x] = (v >> 8).to_u8()
+            planes[w * 2 + x] = (v >> 16).to_u8()
+            planes[w * 3 + x] = (v >> 24).to_u8()
+        }
+        out[o] = 2u8
+        out[o + 1] = 2u8
+        out[o + 2] = (w >> 8).to_u8()
+        out[o + 3] = w.to_u8()
+        o += 4
+        for c in 0..4u64 { o = with_runs(planes[c * w..(c + 1) * w], mut out, o) }
+    }
+    out.truncate(o)
+    out
+}
+
+/// One plane of a scan line. Returns where its bytes end.
+@overflow(wrap)
+priv fn with_runs(v: [u8], mut out: [u8], at: u64) -> u64 {
+    let n = v.len()
+    let o = at
+    let i: u64 = 0
+    // where the values start that wait to be stored as they are
+    let start: u64 = 0
+    while i < n {
+        let b = v[i]
+        let end = i + 1
+        while end < n && v[end] == b { end += 1 }
+        // three equal values between others take as much space either way
+        if end - i > 3 || (end - i > 1 && start == i) {
+            o = plain_run(v[start..i], mut out, o)
+            while i < end {
+                let k = std.num.min(end - i, 127)
+                out[o] = (128 + k).to_u8()
+                out[o + 1] = b
+                o += 2
+                i += k
+            }
+            start = end
+        }
+        i = end
+    }
+    plain_run(v[start..n], mut out, o)
+}
+
+@overflow(wrap)
+priv fn plain_run(v: [u8], mut out: [u8], at: u64) -> u64 {
+    let o = at
+    let i: u64 = 0
+    while i < v.len() {
+        let k = std.num.min(v.len() - i, 128)
+        out[o] = k.to_u8()
+        for j in 0..k { out[o + 1 + j] = v[i + j] }
+        o += k + 1
+        i += k
+    }
+    o
+}
+
+/// Three mantissas, and above them the exponent they share
+@inline(always)
+@overflow(wrap)
+priv fn rgbe_of(r_: f32, g_: f32, b_: f32) -> u32 {
+    let (r, g, b) = (positive(r_), positive(g_), positive(b_))
+    let most = if r > g { r } else { g }
+    if b > most { most = b }
+    // smaller values would need exponents that floats don't have
+    if most < 1.1754944e-38 { return 0 }
+    let e = (f32.to_bits(most) >> 23) + 2
+    // 2 to the power of 136 - e, in two steps, because it can be too large for a float
+    let s = f32.from_bits((263 - e - (68 - (e >> 1))) << 23)
+    let t = f32.from_bits((127 + 68 - (e >> 1)) << 23)
+    if most * s * t + 0.5 >= 256.0 { e += 1; s = s * 0.5 }
+    (r * s * t + 0.5).to_u32() | (g * s * t + 0.5).to_u32() << 8 | (b * s * t + 0.5).to_u32() << 16 | e << 24
+}
+
+/// The largest value that RGBE has, 255 * 2^119
+priv const MOST: f32 = 1.6947657e38
+
+/// Without negative values, those that are too large, and those that are no numbers
+@inline(always)
+priv fn positive(v: f32) -> f32 { if v > 0.0 { if v > MOST { MOST } else { v } } else { 0.0 } }
