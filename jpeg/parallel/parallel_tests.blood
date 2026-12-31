@@ -1,0 +1,134 @@
+namespace blood_jpeg.parallel_tests
+
+/// A JPEG of random coefficients, with one interleaved scan. The symbols of DC codes are 0 to 11, those of AC codes some with short runs and values
+priv struct Writer { out: Vec<u8>, acc: u64, have: u64, x: u64 }
+@overflow(wrap)
+priv fn Writer.random(mut w: Writer, n: u64) -> u64 {
+    w.x = w.x ^ (w.x << 13)
+    w.x = w.x ^ (w.x >> 7)
+    w.x = w.x ^ (w.x << 17)
+    (w.x >> 20) % n
+}
+@overflow(wrap)
+priv fn Writer.put(mut w: Writer, v: u64, n: u64) {
+    w.acc = w.acc << n | v
+    w.have += n
+    while w.have >= 8 {
+        w.have -= 8
+        let b = (w.acc >> w.have & 255).to_u8()
+        w.out.push(b)
+        if b == 255u8 { w.out.push(0u8) }
+    }
+}
+/// A code of `counts.len()` lengths, whose symbols are `symbols`: puts symbol `i`
+@overflow(wrap)
+priv fn Writer.symbol(mut w: Writer, counts: [u64], i: u64) {
+    let code: u64 = 0
+    let before: u64 = 0
+    for l in 0..counts.len() {
+        if i < before + counts[l] { w.put(code + i - before, l + 1); return }
+        code = (code + counts[l]) << 1
+        before += counts[l]
+    }
+}
+priv const DC: [u64; 6] = [0, 1, 3, 4, 2, 2]
+priv const AC: [u64; 7] = [0, 1, 2, 3, 5, 6, 3]
+@overflow(wrap)
+priv fn picture(w: u64, h: u64, nc: u64, sx: u64, sy: u64, seed: u64) -> Vec<u8> {
+    let o = Writer { out: [0xffu8, 0xd8u8], acc: 0, have: 0, x: seed * 0x9e3779b97f4a7c15 + 1 }
+    for v in [0xffu8, 0xc0u8, 0u8] { o.out.push(v) }
+    o.out.push((8 + nc * 3).to_u8())
+    for v in [8u64, h >> 8, h & 255, w >> 8, w & 255, nc] { o.out.push(v.to_u8()) }
+    for c in 0..nc { o.out.push((c + 1).to_u8()); o.out.push(if c == 0 { (sx << 4 | sy).to_u8() } else { 0x11u8 }); o.out.push(0u8) }
+    // the second tables have the same codes in another order
+    let ac: Vec<u8> = []
+    for t in 0..2u64 {
+        o.out.push(0xffu8); o.out.push(0xc4u8); o.out.push(0u8); o.out.push(2 + 17 + 12); o.out.push(t.to_u8())
+        for l in 0..16u64 { o.out.push(if l < 6 { DC[l].to_u8() } else { 0u8 }) }
+        for i in 0..12u64 { o.out.push((if t == 0 { i } else { (i + 5) % 12 }).to_u8()) }
+        o.out.push(0xffu8); o.out.push(0xc4u8); o.out.push(0u8); o.out.push(2 + 17 + 20); o.out.push((16 + t).to_u8())
+        for l in 0..16u64 { o.out.push(if l < 7 { AC[l].to_u8() } else { 0u8 }) }
+        for i in 0..20u64 {
+            let s = [0x01u8, 0x00, 0x02, 0x11, 0x03, 0x12, 0x21, 0x04, 0x31, 0x05, 0x13, 0x41, 0xf0, 0x06, 0x22, 0x51, 0x07, 0x08, 0x61, 0x0a][(i + t * 3) % 20]
+            o.out.push(s)
+            ac.push(s)
+        }
+    }
+    o.out.push(0xffu8); o.out.push(0xdau8); o.out.push(0u8); o.out.push((6 + nc * 2).to_u8()); o.out.push(nc.to_u8())
+    for c in 0..nc { o.out.push((c + 1).to_u8()); o.out.push(if c == 0 { 0u8 } else { 0x11u8 }) }
+    for v in [0u8, 63u8, 0u8] { o.out.push(v) }
+    let (mw, mh) = ((w + 8 * sx - 1) / (8 * sx), (h + 8 * sy - 1) / (8 * sy))
+    for _ in 0..mw * mh { for i in 0..(if nc == 1 { 1 } else { sx * sy + 2 }) {
+        let t: u64 = if i < sx * sy { 0 } else { 1 }
+        let d = o.random(6)
+        o.symbol(DC[..], d)
+        let k = if t == 0 { d } else { (d + 5) % 12 }
+        if k > 0 { let v = o.random(1 << k); o.put(v, k) }
+        let z: u64 = 1
+        let last = o.random(20)
+        loop {
+            if z >= 64 { break }
+            let i = if z > last { (21 - t * 3) % 20 } else { o.random(20) }
+            let s = ac[t * 20 + i].to_u64()
+            if s == 0 { o.symbol(AC[..], i); break }
+            if z + (s >> 4) > 63 { continue }
+            o.symbol(AC[..], i)
+            z += (s >> 4) + 1
+            if s & 15 > 0 { let v = o.random(1 << (s & 15)); o.put(v, s & 15) }
+        }
+    } }
+    if o.have > 0 { let n = 8 - o.have; o.put((1u64 << n) - 1, n) }
+    o.out.push(0xffu8)
+    o.out.push(0xd9u8)
+    std.mem.take(mut o.out)
+}
+
+/// Whether both ways to decode a file give the same. Gives what they returned, or nothing if they differ
+@overflow(wrap)
+priv fn both(f: [u8], w: u64, h: u64, room: u64) -> Option<u32> needs { std.tasks.Tasks } {
+    let blocks = (w / 8 + 2) * (h / 8 + 2) * 3
+    let r: Vec<u32> = []
+    let outs: Vec<Vec<u8>> = []
+    for way in 0..2u64 {
+        let src = f.to_vec()
+        for _ in 0..16 { src.push(0u8) }
+        let coef = Vec.filled((w / 8 + 2) * 6 * 64, 0u16)
+        let mask = Vec.filled((w / 8 + 2) * 6, 0u64)
+        let tab = Vec.filled(64 * 3392, 0u32)
+        let starts = Vec.filled(blocks / 64 + 1, 0u32)
+        let counts = Vec.filled(blocks, 0u8)
+        let out = Vec.filled(room, 0u8)
+        let n = f.len().to_u32()
+        let size = if way == 0 { blood_jpeg.decode_tokens(mut src, n, mut coef, mut mask, mut tab, mut starts, mut counts, mut out) } else { blood_jpeg.parallel.decode_tokens(mut src, n, mut coef, mut mask, mut tab, mut starts, mut counts, mut out) }
+        r.push(size)
+        if size == 0xffffffff { outs.push([]); continue }
+        let all = out[0..size.to_u64()].to_vec()
+        all.append_copy(counts)
+        for v in starts { for k in 0..4u32 { all.push((v >> (k * 8) & 255).to_u8()) } }
+        outs.push(move all)
+    }
+    if r[0] == r[1] && outs[0] == outs[1] { .Some(r[0]) } else { .None }
+}
+
+test "several cores decode a JPEG to the same bytes" { provide { std.tasks.PoolTasks } {
+    for (w, h, nc, sx, sy) in [(1500u64, 1000u64, 3u64, 1u64, 1u64), (1601, 1203, 3, 2, 2), (1600, 1000, 3, 2, 1), (1600, 1000, 3, 1, 2), (2000, 1500, 1, 1, 1), (40, 40, 3, 2, 2), (600, 520, 3, 2, 2)] {
+        let f = picture(w, h, nc, sx, sy, w + nc)
+        let size = both(f, w, h, f.len() * 3 + 65536) ?? 0xffffffff
+        assert size != 0xffffffff
+        // just enough room, and too little
+        for more in [0u64, 100, 255, 256] { assert both(f, w, h, size.to_u64() + more) is .Some(_) }
+    }
+} }
+
+test "several cores refuse the same damaged JPEG files" { provide { std.tasks.PoolTasks } {
+    let f = picture(1200, 900, 3, 2, 2, 5)
+    let room = f.len() * 3 + 65536
+    for i in 0..100u64 {
+        let at = f.len() * i / 100
+        let was = f[at]
+        f[at] = was ^ (1u8 << (i & 7).to_u8())
+        assert both(f, 1200, 900, room) is .Some(_)
+        f[at] = was
+        assert both(f[0..at], 1200, 900, room) is .Some(_)
+    }
+} }

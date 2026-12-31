@@ -1,0 +1,78 @@
+namespace blood_png.parallel
+
+// Most filters need the row above, but some rows only their own pixels, and there a core can begin. So each core takes a number of rows and does those from the first one of that kind on.
+// The rows between are done in order afterwards, while the next part of the stream is decompressed.
+
+/// Rows for one core at a time
+priv const ROWS: u64 = 64
+
+/// The rows that a core does on its own if it gets `from..to`: from the first that doesn't need the one above, a multiple of eight, which the vectors do at once
+@overflow(wrap)
+priv fn own_rows(rows: [u8], row: u64, from: u64, to: u64) -> (u64, u64) {
+    for y in from..to { if blood_png.stands_alone(rows[y * (row + 1)]) { return (y, y + ((to - y) & 0xfffffffffffffff8)) } }
+    (to, to)
+}
+
+@overflow(wrap)
+priv fn do_own_rows(rows: [u8], w: u64, from: u64, to: u64, n: u64, mut out: [u8]) -> bool needs { std.tasks.Tasks } {
+    if from >= to { return true }
+    let good = std.sync.Atomic.new(true)
+    let row = w * n
+    std.tasks.par_for_chunks_mut(mut out[from * row..to * row], ROWS * row) { i, mut part =>
+        let first = from + i * ROWS
+        let (a, b) = own_rows(rows, row, first, std.num.min(first + ROWS, to))
+        if a < b && !blood_png.unfilter_more(rows[a * (row + 1)..], w, 0, b - a, n, mut part[(a - first) * row..]) { good.store(false, .Relaxed) }
+    }
+    std.sync.Atomic.into_inner(move good)
+}
+
+/// The rows of `from..to` that `do_own_rows` left. The last ones can wait for more, unless `all`. Gives how many rows are done, or nothing if the data is damaged
+@overflow(wrap)
+priv fn do_rows_between(rows: [u8], w: u64, from: u64, to: u64, n: u64, all: bool, pixels: std.sync.Mutex<Vec<u8>>) -> Option<u64> { pixels.with { mut out => rows_between(rows, w, from, to, n, all, mut out) } }
+@overflow(wrap)
+priv fn rows_between(rows: [u8], w: u64, from: u64, to: u64, n: u64, all: bool, mut out: [u8]) -> Option<u64> {
+    let done = from
+    let at = from
+    while at < to {
+        let end = std.num.min(at + ROWS, to)
+        let (a, b) = own_rows(rows, w * n, at, end)
+        if a < b {
+            // eight at once, also if some of them are there already
+            if !blood_png.unfilter_more(rows, w, done, std.num.min(done + (a - done + 7) / 8 * 8, to), n, mut out) { return .None }
+            done = b
+        }
+        at = end
+    }
+    let end = if all { to } else { done + ((to - done) & 0xfffffffffffffff8) }
+    if blood_png.unfilter_more(rows, w, done, end, n, mut out) { .Some(end) } else { .None }
+}
+
+/// The pixels of a PNG without interlacing, 8 bits for each of the `n` channels. `src`: the data of its IDAT chunks in the first `used_bytes`, 16 more readable. Several cores decompress the data and undo the filters.
+/// Nothing if the data is damaged
+@overflow(wrap)
+pub fn decode(src: [u8], used_bytes: u64, w: u64, h: u64, n: u64) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    // no stream becomes more than this
+    if w == 0 || w > 0x7fffffff || h == 0 || h > 0x7fffffff || n == 0 || n > 4 || (w * n + 1) * h > used_bytes * 1032 { return .None }
+    let size = (w * n + 1) * h
+    let rows = std.Vec.zeroed_u8(size + 64)
+    let out = std.Vec.zeroed_u8(w * n * h)
+    if !blood_deflate.parallel.is_worth_it(used_bytes, size) { return if blood_deflate.inflate_checked(src, used_bytes, mut rows, size) && blood_png.unfilter_more(rows, w, 0, h, n, mut out) { .Some(move out) } else { .None } }
+    let s = blood_deflate.parallel.Stream.of(src, used_bytes)?
+    let from: u64 = 0
+    while !s.ended {
+        let end = s.done / (w * n + 1)
+        if !do_own_rows(rows, w, from, end, n, mut out) { return .None }
+        let pixels = std.sync.Mutex.new(move out)
+        let done = scope {
+            let task = fork { do_rows_between(rows, w, from, end, n, false, pixels) }
+            s.look(src, used_bytes)
+            std.tasks.Task.join_ok(move task)
+        }
+        out = std.sync.Mutex.into_inner(move pixels)
+        from = done?
+        if !s.place(src, used_bytes, mut rows, size) { return .None }
+    }
+    if !do_own_rows(rows, w, from, h, n, mut out) { return .None }
+    let _ = rows_between(rows, w, from, h, n, true, mut out)?
+    .Some(move out)
+}

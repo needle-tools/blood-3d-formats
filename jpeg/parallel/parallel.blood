@@ -1,0 +1,123 @@
+namespace blood_jpeg.parallel
+
+// The Huffman codes of a baseline file have no marks where a program could begin, but a decoder that starts anywhere is soon in step with them. So each core decodes a piece from a guessed place on.
+// Then the blocks from the end of each piece to the first right one of the next are decoded, and the DC values, which count on from the block before, get what was missing.
+
+/// Bits of a file for one core at a time, and the size from which on several cores are worth it
+priv const PIECE: u64 = 262144
+priv const LEAST: u64 = 65536
+
+/// Blocks from..to of a piece, whose `long` bytes start at `byte`. at, block: where they go in the result. add: what the DC values of each component lack. before: the last DC values in front of them
+priv struct Part { q: blood_jpeg.Piece, from: u64, to: u64, byte: u64, long: u64, at: u64, block: u64, add: [u32; 3], before: [u32; 3] }
+
+/// Like `blood_jpeg.decode_tokens`, with several cores for baseline files without restart markers, as most are. One core does the others. The result is the same
+@overflow(wrap)
+pub fn decode_tokens(mut src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], mut tab: [u32], mut starts: [u32], mut counts: [u8], mut out: [u8]) -> u32 needs { std.tasks.Tasks } {
+    if used_bytes.to_u64() < LEAST || std.tasks.Tasks.width() < 3 { return blood_jpeg.decode_tokens(mut src, used_bytes, mut coef, mut mask, mut tab, mut starts, mut counts, mut out) }
+    let p = match blood_jpeg.plain_of(mut src, used_bytes, mut tab) { .Some(x) => x, .None => { return blood_jpeg.decode_tokens(mut src, used_bytes, mut coef, mut mask, mut tab, mut starts, mut counts, mut out) } }
+    if out.len() < 256 || counts.len() < p.blocks || starts.len() < p.blocks + 63 >> 6 { return 0xffffffff }
+    if pieces(p, src, tab) is .Some(parts) { if joined(mut parts, p.blocks, out.len()) is .Some(size) {
+        place(p, mut parts, size, mut starts, mut counts, mut out)
+        return size.to_u32()
+    } }
+    // a piece never fell into step, or the data is damaged
+    p.all(src, tab, mut starts, mut counts, mut out)
+}
+
+/// The pieces, and behind each one what `follow` found, in the order of the file. Nothing if one never fell into step
+@overflow(wrap)
+priv fn pieces(p: blood_jpeg.Plain, src: [u8], tab: [u32]) -> Option<Vec<Part>> needs { std.tasks.Tasks } {
+    let many = (p.end - p.start) / PIECE + 1
+    let all: Vec<Part> = Vec.with_capacity<Part>(many * 2)
+    for _ in 0..many * 2 { all.push(Part { q: blood_jpeg.new_piece(), from: 0, to: 0, byte: 0, long: 0, at: 0, block: 0, add: [0u32; 3], before: [0u32; 3] }) }
+    std.tasks.par_for_chunks_mut(mut all, 2) { i, mut two =>
+        let from = p.start + i * PIECE
+        p.decode(src, tab, from, std.num.min(from + PIECE, p.end), i == 0, mut two[0].q)
+        two[0].to = two[0].q.counts.len()
+        two[0].long = two[0].q.used
+    }
+    let done = all.view_of()
+    let gaps: Vec<u64> = Vec.with_capacity<u64>(many)
+    for i in 0..many - 1 { gaps.push(i) }
+    let between = std.tasks.par_map_dynamic(gaps, 1) { i =>
+        let q = blood_jpeg.new_piece()
+        let first = p.follow(src, tab, done[i * 2].q, done[i * 2 + 2].q, mut q)
+        (first, q)
+    }
+    between.reverse()
+    for i in 0..many - 1 {
+        let (first, q) = between.try_pop()?
+        let a = first?
+        all[i * 2 + 1].to = q.counts.len()
+        all[i * 2 + 1].long = q.used
+        all[i * 2 + 1].q = move q
+        // what is wrong at the start of the next one
+        let byte: u64 = 0
+        let before = [0u32; 3]
+        for k in 0..a {
+            before[p.component(all[i * 2 + 2].q, k)] = std.bytes.load_u16_le(all[i * 2 + 2].q.stream, byte).to_u32()
+            byte += all[i * 2 + 2].q.counts[k].to_u64()
+        }
+        all[i * 2 + 2].from = a
+        all[i * 2 + 2].byte = byte
+        all[i * 2 + 2].long = all[i * 2 + 2].q.used - byte
+        all[i * 2 + 2].before = before
+    }
+    .Some(move all)
+}
+
+/// Finds the place of each part. Gives the size of the result, or nothing if it isn't all there or needs more than `room`
+@overflow(wrap)
+priv fn joined(mut parts: [Part], blocks: u64, room: u64) -> Option<u64> {
+    let (at, block) = (0u64, 0u64)
+    let pred = [0u32; 3]
+    for i in 0..parts.len() {
+        let left = blocks - block
+        // more than the picture has is what fills up the last byte
+        while parts[i].to - parts[i].from > left { parts[i].to -= 1; parts[i].long -= parts[i].q.counts[parts[i].to].to_u64() }
+        if !parts[i].q.good && left > parts[i].to - parts[i].from { return .None }
+        parts[i].at = at
+        parts[i].block = block
+        for c in 0..3u64 { parts[i].add[c] = pred[c] - parts[i].before[c]; pred[c] = parts[i].q.pred[c] + parts[i].add[c] }
+        at += parts[i].long
+        block += parts[i].to - parts[i].from
+    }
+    if block == blocks && at + 256 <= room { .Some(at) } else { .None }
+}
+
+/// Puts the parts together
+@overflow(wrap)
+priv fn place(p: blood_jpeg.Plain, mut parts: [Part], size: u64, mut starts: [u32], mut counts: [u8], mut out: [u8]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut parts, 1) { _, mut one =>
+        let at = one[0].byte
+        // an MCU has 1, 3, 4 or 6 blocks
+        let comp = [0u64; 12]
+        for i in 0..12u64 { comp[i] = p.component(one[0].q, one[0].from + i) }
+        let i: u64 = 0
+        for k in one[0].from..one[0].to {
+            let v = std.bytes.load_u16_le(one[0].q.stream, at).to_u32() + one[0].add[comp[i]]
+            one[0].q.stream[at] = (v & 255).to_u8()
+            one[0].q.stream[at + 1] = (v >> 8 & 255).to_u8()
+            at += one[0].q.counts[k].to_u64()
+            i = if i == 11 { 0 } else { i + 1 }
+        }
+    }
+    let all = parts[..]
+    std.tasks.par_for_chunks_mut(mut out[0..size], 65536) { i, mut piece =>
+        let from = i * 65536
+        for q in all {
+            let (a, b) = (std.num.max(from, q.at), std.num.min(from + piece.len(), q.at + q.long))
+            if a < b { let _ = std.slice.copy_from(mut piece[a - from..b - from], q.q.stream[q.byte + a - q.at..q.byte + b - q.at]) }
+        }
+    }
+    let block: u64 = 0
+    let at: u64 = 0
+    for q in all {
+        for k in q.from..q.to {
+            if block & 63 == 0 { starts[block >> 6] = at.to_u32() }
+            counts[block] = q.q.counts[k]
+            at += q.q.counts[k].to_u64()
+            block += 1
+        }
+    }
+}

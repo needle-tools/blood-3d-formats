@@ -1,7 +1,7 @@
 /// `blood_jpeg`: the coefficients of JPEG files, so that a GPU can do the rest.
 Package {
     name: "blood_jpeg"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
 }

@@ -57,9 +57,9 @@ priv fn next(src: [u8], n: u64, mut b: Bits) {
 }
 
 /// Makes a scan from `at` up to the marker at `end` ready for `next`: takes out the stuffing and turns the bytes of every word
-/// around, in place. Returns where it starts now. Up to 7 bytes behind `end` are lost, so all headers have to be read before.
+/// around, in place. Returns where it starts and ends now. Up to 7 bytes behind `end` are lost, so all headers have to be read before.
 @overflow(wrap)
-priv fn prepare(mut src: [u8], at: u64, end: u64) -> u64 {
+priv fn prepare(mut src: [u8], at: u64, end: u64) -> (u64, u64) {
     let start = at & 0xfffffffffffffffc
     let i = at
     let o = start
@@ -85,6 +85,7 @@ priv fn prepare(mut src: [u8], at: u64, end: u64) -> u64 {
             if i < end && src[i] == 0u8 { i += 1 }
         }
     }
+    let last = o
     let stop = (o + 7) & 0xfffffffffffffffc
     while o < stop { src[o] = 0u8; o += 1 }
     let turn = std.simd.u8x16.from_array([3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12])
@@ -95,7 +96,7 @@ priv fn prepare(mut src: [u8], at: u64, end: u64) -> u64 {
         for k in 0..4u64 { src[i + k] = ((w >> (24 - k.to_u32() * 8)) & 255).to_u8() }
         i += 4
     }
-    start
+    (start, last)
 }
 
 /// At least 32 valid bits, from either kind of scan.
@@ -645,7 +646,7 @@ priv fn whole(mut src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], 
     if mask.len() < mw * nb || coef.len() < mw * nb * 64 || bs.len() < (if tokens { mw * mh * nb + 63 >> 6 } else { mw * mh * nb + 1 }) || tokens && counts.len() < mw * mh * nb { return FAILED }
     for k in 0..scans {
         // order in the file, so what is lost behind a scan is never the start of another one
-        if runs[k].restart == 0 { runs[k].b.ip = prepare(mut src, runs[k].b.ip, runs[k].end) }
+        if runs[k].restart == 0 { runs[k].b.ip = prepare(mut src, runs[k].b.ip, runs[k].end).0 }
     }
     let r = runs[0]
     let order = r.ns == f.nc

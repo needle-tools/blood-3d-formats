@@ -1,0 +1,122 @@
+namespace blood_deflate.parallel
+
+// A deflate stream has no marks where a program could begin. But a dynamic block starts with a description of its codes that hardly anything else looks like. So the cores search for one, each in its own part of
+// the stream, and decode from there on. What a copy takes from before that place stays a number until the bytes in front are known. A part only counts if the one before it ends exactly where it starts.
+// If nothing is found that way, one core does the rest as usual, and decides whether the data is damaged.
+
+/// Shorter streams stay with one core
+priv const LEAST: u64 = 262144
+/// Bytes of the stream for one core at a time
+priv const PART: u64 = 98304
+/// A part that becomes more bytes for each one of the stream is left to one core: it's quick there, and takes less memory
+priv const MOST: u64 = 32
+
+/// Part of a stream. data: as from `inflate_span`. at: its place in the result. before: the bytes in front of it
+priv struct Part { data: Vec<u8>, span: Option<blood_deflate.Span>, at: u64, before: Vec<u8> }
+
+/// A stream on its way. done: how many bytes of the result are there. ended: that's all of them. bit: where the rest starts. alone: one core does the rest
+pub struct Stream { done: u64, ended: bool, priv bit: u64, priv alone: bool, priv history: Vec<u8>, priv parts: Vec<Part> }
+
+/// Whether several cores are worth it for a stream of `used_bytes` that becomes `size`
+pub fn is_worth_it(used_bytes: u64, size: u64) -> bool needs { std.tasks.Tasks } { used_bytes >= LEAST && size / used_bytes < MOST / 2 && std.tasks.Tasks.width() > 2 }
+
+/// Starts with the zlib stream in the first `used_bytes` of `src`, behind which 16 more can be read. Nothing if it isn't one
+pub fn Stream.of(src: [u8], used_bytes: u64) -> Option<Stream> {
+    if used_bytes < 6 || src.len() < used_bytes + 16 || (src[0] & 15u8) != 8u8 || (src[1] & 32u8) != 0u8 { return .None }
+    .Some(Stream { done: 0, ended: false, bit: 16, alone: false, history: [], parts: [] })
+}
+
+/// Decodes the next parts of the stream. It doesn't touch the result, so that a program can use what is there meanwhile. `place` comes next
+@overflow(wrap)
+pub fn Stream.look(mut s: Stream, src: [u8], used_bytes: u64) needs { std.tasks.Tasks } {
+    let first = s.bit
+    // the final block: nothing to look for in there
+    if (src[first >> 3] >> (first & 7).to_u8()) & 1u8 != 0u8 { s.alone = true }
+    if s.alone || s.ended { return }
+    let many = std.num.min(std.tasks.Tasks.width() * 2, (used_bytes * 8 - first) / (PART * 8) + 1)
+    while s.parts.len() < many { s.parts.push(Part { data: [], span: .None, at: 0, before: [] }) }
+    while s.parts.len() > many { let _ = s.parts.try_pop() }
+    std.tasks.par_for_chunks_mut(mut s.parts, 1) { i, mut p =>
+        let from = first + i * PART * 8
+        p[0].span = blood_deflate.inflate_span(src, used_bytes, from, i == 0, from + PART * 8, PART * MOST, mut p[0].data)
+    }
+}
+
+/// Puts what `look` found into `out`, which needs 64 bytes more than `size`, the exact length of the result. False if the data is damaged
+@overflow(wrap)
+pub fn Stream.place(mut s: Stream, src: [u8], used_bytes: u64, mut out: [u8], size: u64) -> bool needs { std.tasks.Tasks } {
+    if out.len() < size + 64 { return false }
+    if s.ended { return true }
+    if !s.alone {
+        let used = s.join(size)
+        // no part but the first fits: the stream has other blocks
+        s.alone = !s.ended && used < 2
+        let from = s.done
+        let end = from
+        for p in s.parts { if p.span is .Some(q) { end = std.num.max(end, p.at + q.units) } }
+        let parts = s.parts.view_of()
+        if end > from { std.tasks.par_for_chunks_mut(mut out[from..end], 65536) { i, mut piece =>
+            let at = from + i * 65536
+            for p in parts { if p.span is .Some(q) {
+                let (a, b) = (std.num.max(at, p.at), std.num.min(at + piece.len(), p.at + q.units))
+                if a < b { let _ = blood_deflate.fill_placeholders(p.data[(32768 + a - p.at) * 2..], (b - a).to_u32(), p.before, mut piece[a - at..b - at]) }
+            } }
+        } }
+        s.done = end
+        return !s.ended || s.done == size
+    }
+    let a = blood_deflate.seek_bit(src, s.bit)
+    let lit = [0u32; 6400]
+    let dist = [0u32; 2048]
+    let inside: u32 = 0
+    let end = blood_deflate.inflate_step(src, used_bytes, mut a, mut out, s.done, size, mut s.ended, mut lit, mut dist, blood_deflate.NONE, mut inside)
+    s.done = size
+    end == size && s.ended
+}
+
+/// Finds out which parts follow each other, and what is in front of each. The others have no span afterwards. Gives their number
+@overflow(wrap)
+priv fn Stream.join(mut s: Stream, size: u64) -> u64 {
+    let at = s.done
+    let used: u64 = 0
+    let last: u64 = 0
+    let good = true
+    for i in 0..s.parts.len() {
+        let q = match s.parts[i].span { .Some(x) => x, .None => { good = good && i > 0; continue } }
+        good = good && !s.ended && q.start == s.bit && at + q.units <= size
+        if good && at < 32768 {
+            // no copy can start in front of the result. The first ones do it here if at all
+            let d = s.parts[i].data.view_of()
+            for k in 32768..32768 + std.num.min(q.units, 32768) { let v = std.bytes.load_u16_le(d, k * 2).to_u64(); if v >= 32768 && v - 32768 < 32768 - at { good = false } }
+        }
+        if !good { s.parts[i].span = .None; continue }
+        let before = std.mem.take(mut s.parts[i].before)
+        if before.len() == 0 { before = std.Vec.zeroed_u8(32768) }
+        if used == 0 { before = std.mem.take(mut s.history); if before.len() == 0 { before = std.Vec.zeroed_u8(32768) } }
+        else { let p = s.parts[last].data.view_of(); let _ = blood_deflate.fill_placeholders(p[(at - s.parts[last].at) * 2..], 32768, s.parts[last].before, mut before) }
+        s.parts[i].before = move before
+        s.parts[i].at = at
+        at += q.units
+        s.bit = q.end
+        s.ended = q.ended
+        last = i
+        used += 1
+    }
+    if used > 0 {
+        s.history = std.Vec.zeroed_u8(32768)
+        let p = s.parts[last].data.view_of()
+        let _ = blood_deflate.fill_placeholders(p[(at - s.parts[last].at) * 2..], 32768, s.parts[last].before, mut s.history)
+    }
+    used
+}
+
+/// Like `blood_deflate.inflate_checked`, with several cores. The result is the same
+pub fn inflate_checked(src: [u8], used_bytes: u64, mut out: [u8], size: u64) -> bool needs { std.tasks.Tasks } {
+    if !is_worth_it(used_bytes, size) { return blood_deflate.inflate_checked(src, used_bytes, mut out, size) }
+    let s = match Stream.of(src, used_bytes) { .Some(x) => x, .None => { return false } }
+    while !s.ended {
+        s.look(src, used_bytes)
+        if !s.place(src, used_bytes, mut out, size) { return false }
+    }
+    true
+}

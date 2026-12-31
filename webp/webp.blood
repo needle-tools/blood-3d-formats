@@ -145,6 +145,20 @@ pub fn decode(src: [u8], used_bytes: u32, mut out: [u8], mut info: [u32]) -> u32
 
 @overflow(wrap)
 priv fn webp_into(src: [u8], n: u64, mut out: [u8], mut info: [u32]) -> u32 needs { Progress } fails { Damaged } {
+    let t = task_of(src, n, mut out, mut info)?
+    if out.len() < t.size { return t.size.to_u32() }
+    if t.lossless { read_lossless(src[t.at..t.end], t.w, t.h, mut out[0..t.size])?; return t.size.to_u32() }
+    let size = t.size.to_u32()
+    read_lossy(src, t.at, t.end, t.w, t.h, t.planar, std.mem.take(mut t.alpha), t.filter, mut out[0..t.size])?
+    size
+}
+
+/// What to do for a file. size: bytes of the result. at, end: the picture in the file. alpha, filter: as for Alpha
+priv struct Task { size: u64, lossless: bool, planar: bool, at: u64, end: u64, w: u64, h: u64, alpha: Vec<u8>, filter: u32 }
+
+/// Reads the headers, and alpha that is a picture of its own, for which `out` serves as a scratch pad
+@overflow(wrap)
+priv fn task_of(src: [u8], n: u64, mut out: [u8], mut info: [u32]) -> Task fails { Damaged } {
     if src.len() < n + 16 || info.len() < 4 || n < 12 { fail Damaged { at: 0 } }
     if std.bytes.load_u32_le(src, 0) != 0x46464952 || std.bytes.load_u32_le(src, 8) != 0x50424557 { fail Damaged { at: 0 } }
     let c = chunks_of(src[12..n])?
@@ -161,9 +175,8 @@ priv fn webp_into(src: [u8], n: u64, mut out: [u8], mut info: [u32]) -> u32 need
     info[1] = h.to_u32()
     info[2] = if planar { 0u32 } else { 4 }
     info[3] = (if planar { across * 16 } else { w * 4 }).to_u32()
-    if out.len() < size { return size.to_u32() }
-    if c.lossless { read_lossless(src[12 + c.at..12 + c.end], w, h, mut out[0..size])?; return size.to_u32() }
-    if planar { read_lossy(src, 12 + c.at, 12 + c.end, w, h, true, [], 0, mut out[0..size])?; return size.to_u32() }
+    let t = Task { size, lossless: c.lossless, planar, at: 12 + c.at, end: 12 + c.end, w, h, alpha: [], filter: 0 }
+    if out.len() < size || c.lossless || planar { return t }
     // Alpha is a picture of its own, whose green counts. With all its colours it is unpacked where those of the picture go later
     let a = src[12 + c.alpha..12 + c.alpha_end]
     if a.len() < 2 { fail Damaged { at: 0 } }
@@ -182,8 +195,9 @@ priv fn webp_into(src: [u8], n: u64, mut out: [u8], mut info: [u32]) -> u32 need
             for i in 0..w * h { to[i] = out[i * 4 + 1] }
         }
     }
-    read_lossy(src, 12 + c.at, 12 + c.end, w, h, false, move alpha, (how >> 2) & 3, mut out[0..size])?
-    size.to_u32()
+    t.alpha = move alpha
+    t.filter = (how >> 2) & 3
+    t
 }
 
 /// The payload of a `VP8 ` chunk at src[at..end]
@@ -198,4 +212,49 @@ priv fn read_lossy(src: [u8], at: u64, end: u64, w: u64, h: u64, planar: bool, m
     let canvas = canvas_of(w, h, planar)
     if !planar { canvas.alpha = Alpha { values: move alpha, filter, row: Vec.filled(w + 32, 0u8), above: Vec.filled(w + 32, 0u8) } }
     if vp8_with(src, at.to_u32(), end.to_u32(), mut mb, mut top, mut en, mut info, mut canvas, mut out) == FAILED { fail Damaged { at } }
+}
+
+/// A lossy picture whose rows are read here and painted by a Painter, which can be on another core. rows: how many rows of macroblocks it has. size: bytes of the result
+pub struct Reader { rows: u64, size: u64, priv next: u64, priv f: Frame, priv mb: Vec<u32>, priv top: Vec<u8>, priv en: Vec<u32> }
+/// A row of macroblocks: their modes and coefficients
+pub struct Row { mb: Vec<u32>, en: Vec<u32> }
+pub struct Painter { priv next: u64, priv filter: u32, priv canvas: Canvas, priv mb: Vec<u32> }
+
+/// The two for a file, whose alpha is already read then. Nothing for a lossless or damaged file, or without enough room in `out`. The arguments are those of `decode`, and `info` is filled in
+@overflow(wrap)
+pub fn open_lossy(src: [u8], used_bytes: u32, mut out: [u8], mut info: [u32]) -> Option<(Reader, Painter)> {
+    let t = try { task_of(src, used_bytes.to_u64(), mut out, mut info)? } catch { Damaged { at: _ } => { return .None } }
+    if t.lossless || out.len() < t.size { return .None }
+    let f = open_frame(src, t.at, t.end)?
+    let words = f.mw * f.mh * 4 + 1
+    let canvas = canvas_of(t.w, t.h, t.planar)
+    if !t.planar { canvas.alpha = Alpha { values: std.mem.take(mut t.alpha), filter: t.filter, row: Vec.filled(t.w + 32, 0u8), above: Vec.filled(t.w + 32, 0u8) } }
+    let painter = Painter { next: 0, filter: f.filter, canvas: move canvas, mb: Vec.filled(words, 0u32) }
+    let top = Vec.filled(f.mw * 12, 0u8)
+    // no macroblock has more than 416
+    let en = Vec.filled((f.mw + 1) * 416, 0u32)
+    .Some((Reader { rows: f.mh, size: t.size, next: 0, f, mb: Vec.filled(words, 0u32), top: move top, en: move en }, move painter))
+}
+
+/// The next row. Nothing if the data is damaged
+@overflow(wrap)
+pub fn Reader.read(mut r: Reader, src: [u8]) -> Option<Row> {
+    if r.next >= r.rows { return .None }
+    let op: u64 = 0
+    if !r.f.read_row(src, r.next, mut r.mb, mut r.top, mut r.en, mut op) { return .None }
+    let words = r.f.mw * 4
+    let from = r.next * words
+    r.next += 1
+    .Some(Row { mb: r.mb[from..from + words + 1].to_vec(), en: r.en[0..op].to_vec() })
+}
+
+/// Paints the next row into `out`
+@overflow(wrap)
+pub fn Painter.paint(mut p: Painter, row: Row, mut out: [u8]) {
+    let words = p.canvas.across * 4
+    if p.next >= p.canvas.down || row.mb.len() != words + 1 { return }
+    let _ = std.slice.copy_from(mut p.mb[p.next * words..(p.next + 1) * words + 1], row.mb)
+    paint_row(mut p.canvas, p.next, p.mb, row.en)
+    finish_row_of(mut p.canvas, p.next, p.mb, p.filter, mut out)
+    p.next += 1
 }

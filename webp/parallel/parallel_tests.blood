@@ -1,0 +1,65 @@
+namespace blood_webp.parallel_tests
+
+layer Quiet: blood_webp.Progress { fn rows(done: u32, entries: u32) {} }
+
+@overflow(wrap)
+priv fn word_of(mut out: Vec<u8>, v: u32) { for i in 0..4u32 { out.push((v >> (i * 8) & 255).to_u8()) } }
+
+/// A lossy file whose modes and coefficients are random bits, of which the format allows any. alpha: with raw alpha
+@overflow(wrap)
+priv fn picture(w: u64, h: u64, seed: u64, alpha: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in [0x46464952u32, 0, 0x50424557] { word_of(mut out, v) }
+    let x = seed * 0x9e3779b97f4a7c15 + 1
+    let (first, rest) = (w * h / 16 + 400, w * h * 3)
+    if alpha {
+        for v in [0x58385056u32, 10] { word_of(mut out, v) }
+        for v in [16u64, 0, 0, 0, w - 1 & 255, w - 1 >> 8, 0, h - 1 & 255, h - 1 >> 8, 0] { out.push(v.to_u8()) }
+        for v in [0x48504c41u32, (w * h + 1).to_u32()] { word_of(mut out, v) }
+        out.push((seed % 4 << 2).to_u8())
+        for i in 0..w * h { out.push((i * seed >> 3 & 255).to_u8()) }
+        if w * h & 1 == 0 { out.push(0u8) }
+    }
+    for v in [0x20385056u32, (10 + first + rest).to_u32()] { word_of(mut out, v) }
+    let tag = 16 | first << 5
+    for v in [tag & 255, tag >> 8 & 255, tag >> 16, 0x9d, 1, 0x2a, w & 255, w >> 8, h & 255, h >> 8] { out.push(v.to_u8()) }
+    for i in 0..first + rest {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        out.push((x >> 24 & 255).to_u8())
+    }
+    out
+}
+
+/// Whether both ways to decode a file give the same. Gives how many bytes, or nothing if they differ
+priv fn both(f: [u8]) -> Option<u32> needs { std.tasks.Tasks } {
+    let src = f.to_vec()
+    for _ in 0..16 { src.push(0u8) }
+    let n = f.len().to_u32()
+    let (a, b): (Vec<u8>, Vec<u8>) = ([], [])
+    let (i, j) = ([0u32; 4], [0u32; 4])
+    provide { Quiet } {
+        let size = blood_webp.decode(src, n, mut a, mut i).to_u64()
+        a = Vec.filled(size, 0u8)
+        b = Vec.filled(size, 0u8)
+        let (x, y) = (blood_webp.decode(src, n, mut a, mut i), blood_webp.parallel.decode(src, n, mut b, mut j))
+        if x == y && i == j && (x == 0 || a == b) { .Some(x) } else { .None }
+    }
+}
+
+test "two cores decode a WebP to the same bytes" { provide { std.tasks.PoolTasks } {
+    let good: u64 = 0
+    for seed in 1..40u64 { for alpha in [false, true] {
+        let size = both(picture(256 + seed * 7, 256 + seed, seed, alpha))
+        assert size is .Some(_)
+        if (size ?? 0u32) > 0u32 { good += 1 }
+    } }
+    assert good > 9
+    assert both(picture(17, 9, 3, false)) is .Some(_)
+} }
+
+test "two cores refuse the same damaged WebP files" { provide { std.tasks.PoolTasks } {
+    let f = picture(300, 300, 5, true)
+    for i in 0..60u64 { assert both(f[0..f.len() * i / 60]) is .Some(_) }
+} }

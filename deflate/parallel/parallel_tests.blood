@@ -1,0 +1,72 @@
+namespace blood_deflate.parallel_tests
+
+/// Bytes that repeat now and then, the same for the same seed. `values`: how many different ones
+@overflow(wrap)
+priv fn noise(n: u64, seed: u64, values: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let x = seed * 0x9e3779b97f4a7c15 + 12345
+    while out.len() < n {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        let back = (x >> 32) & 32767
+        if x & 15 == 0 && back < out.len() { for _ in 0..(x >> 16 & 63) + 3 { if out.len() < n { out.push(out[out.len() - 1 - back]) } } }
+        else { out.push((x >> 24 & 255).to_u8() % values.to_u8()) }
+    }
+    out
+}
+priv fn padded(z: Vec<u8>) -> Vec<u8> { let r = z.clone(); for _ in 0..16 { r.push(0u8) }; r }
+/// Whether both ways to inflate give the same
+priv fn same(z: [u8], n: u64, size: u64) -> bool needs { std.tasks.Tasks } {
+    let (a, b) = (std.Vec.zeroed_u8(size + 64), std.Vec.zeroed_u8(size + 64))
+    let (x, y) = (blood_deflate.inflate_checked(z, n, mut a, size), blood_deflate.parallel.inflate_checked(z, n, mut b, size))
+    x == y && (!x || a[0..size] == b[0..size])
+}
+
+test "several cores inflate to the same bytes" { provide { std.tasks.PoolTasks } {
+    for (values, size) in [(200u64, 3000000u64), (16, 5000000), (2, 9000000), (200, 1000), (200, 1), (16, 700001)] { for level in [0u8, 1, 6] {
+        let raw = noise(size, values + level.to_u64(), values)
+        let z = std.compress.deflate.deflate_zlib_level(raw, level)
+        let ready = padded(z)
+        let out = std.Vec.zeroed_u8(size + 64)
+        assert blood_deflate.parallel.inflate_checked(ready, z.len(), mut out, size)
+        assert out[0..size] == raw[..]
+        // too long or too short
+        assert !blood_deflate.parallel.inflate_checked(ready, z.len(), mut out, size - 1)
+        let more = std.Vec.zeroed_u8(size + 65)
+        assert !blood_deflate.parallel.inflate_checked(ready, z.len(), mut more, size + 1)
+    } }
+} }
+
+test "several cores refuse the same damaged streams" { provide { std.tasks.PoolTasks } {
+    let size: u64 = 1500000
+    let z = std.compress.deflate.deflate_zlib_level(noise(size, 7, 64), 6u8)
+    let ready = padded(z)
+    for i in 0..60u64 {
+        let at = z.len() * i / 60
+        let was = ready[at]
+        ready[at] = was ^ (1u8 << (i & 7).to_u8())
+        assert same(ready, z.len(), size)
+        ready[at] = was
+    }
+    // the end is missing
+    for i in 1..12u64 { let n = z.len() * i / 12; let cut = padded(ready[0..n].to_vec()); assert same(cut, n, size) }
+} }
+
+test "a copy from before the start is refused" { provide { std.tasks.PoolTasks } {
+    // the same stream without its first blocks: its copies go too far back
+    let size: u64 = 3000000
+    let z = std.compress.deflate.deflate_zlib_level(noise(size, 9, 200), 6u8)
+    let ready = padded(z)
+    let buffer: Vec<u8> = []
+    let part = blood_deflate.inflate_span(ready, z.len(), 100000, false, 8000000, 4000000, mut buffer)
+    if part is .Some(p) {
+        // shifted so that the block starts right behind the two bytes of the header
+        let cut: Vec<u8> = [ready[0], ready[1]]
+        let by = (p.start & 7).to_u8()
+        for i in p.start / 8..z.len() { cut.push(if by == 0u8 { ready[i] } else { (ready[i] >> by) | (ready[i + 1] << (8u8 - by)) }) }
+        let n = cut.len()
+        let left = padded(cut)
+        for size in [size, size - 50000, size - 100000] { assert same(left, n, size) }
+    } else { assert false }
+} }

@@ -1,0 +1,189 @@
+namespace blood_jpeg
+
+// A baseline file in pieces, for programs that decode them at the same time. A piece can start anywhere: its first blocks are wrong then, but Huffman codes soon fall into step again. `follow` finds out from which block on
+// a piece is right, and decodes the few blocks before that. DC values count from the start of their piece.
+
+/// A baseline file with one scan of all components and without restart markers. blocks: how many it has. start, end: the bits of its data in `src`, after `plain_of` has changed that
+pub struct Plain { blocks: u64, start: u64, end: u64, priv f: Frame, priv r: Run }
+
+/// Decoded blocks. used: the bytes in stream. stream, counts: as for `decode_tokens`, but the DC values start with 0. end: the bit behind them. pred: the last DC value of each component
+pub struct Piece { stream: Vec<u8>, counts: Vec<u8>, end: u64, pred: [u32; 3], good: bool, used: u64, priv from: u64, priv marks: Vec<u32>, priv first: u64 }
+
+/// An empty piece
+pub fn new_piece() -> Piece { Piece { stream: [], counts: [], end: 0, pred: [0u32; 3], good: true, used: 0, from: 0, marks: [], first: 0 } }
+
+/// Reads the headers and prepares the data, as `decode_tokens` does. Nothing for any other kind of file, or if it's damaged; `src` is as it was then
+@overflow(wrap)
+pub fn plain_of(mut src: [u8], used_bytes: u32, mut tab: [u32]) -> Option<Plain> {
+    let n = used_bytes.to_u64()
+    if !is_plain(src, n) { return .None }
+    let none = [0u64; 3]
+    let runs = [Run { b: Bits { ip: 0, acc: 0, have: 0, pad: 0 }, s: Scan { mode: 0, from: 0, to: 0, low: 0 }, eob: 0, left: 0, restart: 0, end: 0, ns: 0, which: none, dc: none, ac: none, pred: [0u32; 3] }; 64]
+    let f = frame()
+    let scans = headers(src, n, mut tab, mut runs, mut f)
+    let r = runs[0]
+    if scans != 1 || r.s.mode != 0 || r.restart != 0 || r.ns != f.nc { return .None }
+    for i in 0..r.ns { if r.which[i] != i && r.ns > 1 { return .None } }
+    let (start, end) = prepare(mut src, r.b.ip, r.end)
+    r.b.ip = start
+    .Some(Plain { blocks: f.mw * f.mh * f.nb, start: start * 8, end: end * 8, f, r })
+}
+
+/// Whether the first headers are those of a baseline file, so that others don't cost anything
+@overflow(wrap)
+priv fn is_plain(src: [u8], n: u64) -> bool {
+    let ip: u64 = 2
+    while ip + 4 <= n && ip + 4 <= src.len() && src[ip] == 0xffu8 {
+        let kind = src[ip + 1]
+        if kind == 0xc0u8 || kind == 0xc1u8 { return true }
+        if kind == 0xc2u8 || kind == 0xdau8 { return false }
+        ip += 2 + ((src[ip + 2].to_u64() << 8) | src[ip + 3].to_u64())
+    }
+    false
+}
+
+/// All blocks one after the other, as `decode_tokens` gives them
+pub fn Plain.all(p: Plain, src: [u8], tab: [u32], mut starts: [u32], mut counts: [u8], mut out: [u8]) -> u32 {
+    let used: u64 = 0
+    let none = [0u32; 1]
+    if out.len() > 255 && counts.len() >= p.blocks && starts.len() >= p.blocks + 63 >> 6 && baseline_tokens(src, p.f, p.r, tab, mut none, mut starts, mut out, mut counts, mut used) { used.to_u32() } else { FAILED }
+}
+
+/// Which component block `i` of a piece belongs to
+pub fn Plain.component(p: Plain, q: Piece, i: u64) -> u64 { components(p.f)[(q.first + i) % p.f.nb] }
+
+@inline(always)
+@overflow(wrap)
+priv fn at_bit(src: [u8], bit: u64) -> Bits {
+    let b = Bits { ip: bit >> 5 << 2, acc: 0, have: 0, pad: 0 }
+    next(src, src.len(), mut b)
+    let _ = bits(mut b, bit & 31)
+    b
+}
+
+/// The component of each block of an MCU
+@overflow(wrap)
+priv fn components(f: Frame) -> [u64; 8] {
+    let comp = [0u64; 8]
+    for i in 0..f.nb { comp[i] = if f.nc == 1 || i < f.ch[0] * f.cv[0] { 0u64 } else { i - f.ch[0] * f.cv[0] + 1 } }
+    comp
+}
+
+/// One block of a baseline scan in the compact form, to `stream` from `op` on. False for bad data. The same as in `baseline`, which has a loop of its own because WebAssembly is much slower otherwise
+@inline(always)
+@overflow(wrap)
+priv fn one_block(src: [u8], mut b: Bits, tab: [u32], dc: u64, ac: u64, mut pred: u32, mut stream: [u8], mut op: u64) -> bool {
+    let n = src.len()
+    next(src, n, mut b)
+    let k = symbol(tab, dc, mut b)
+    if k > 15 { return false }
+    pred += extended(mut b, k)
+    stream[op] = (pred & 255).to_u8()
+    stream[op + 1] = (pred >> 8 & 255).to_u8()
+    op += 2
+    let z: u64 = 1
+    while z < 64 {
+        next(src, n, mut b)
+        let e = tab[ac + 1344 + (b.acc >> (64 - QUICK))]
+        if e != 0 {
+            let l = (e & 63).to_u64()
+            b.acc = b.acc << l
+            b.have -= l
+            z += ((e >> 6) & 255).to_u64()
+            if (e & 16384) != 0 {
+                if z > 64 { return false }
+                op = token(mut stream, op, (e >> 6 & 255) - 1, e >> 16)
+            } else if z < 64 {
+                stream[op] = 248u8
+                op += 1
+            }
+            continue
+        }
+        let rs = symbol(tab, ac, mut b)
+        let q = rs & 15
+        if q == 0 {
+            if rs == 0xf0 { z += 16; if z < 64 { stream[op] = 248u8; op += 1 }; continue }
+            return rs == 0
+        }
+        z += rs >> 4
+        if z > 63 { return false }
+        let v = extended(mut b, q)
+        op = token(mut stream, op, (rs >> 4).to_u32(), v)
+        z += 1
+    }
+    true
+}
+
+/// The blocks from bit `from` on that start before `until`. Unless `known`, no block has to start there
+@overflow(wrap)
+pub fn Plain.decode(p: Plain, src: [u8], tab: [u32], from: u64, until: u64, known: bool, mut q: Piece) {
+    let nb = p.f.nb
+    let comp = components(p.f)
+    let b = at_bit(src, from)
+    let pred = [0u32; 3]
+    let op: u64 = 0
+    let i: u64 = 0
+    q.from = from
+    q.good = true
+    q.counts.clear()
+    q.marks.clear()
+    if q.stream.len() < 65536 { q.stream = std.Vec.zeroed_u8(65536) }
+    let room = (until - from) / 8 * 2
+    if q.stream.len() < room { q.stream = std.Vec.zeroed_u8(room) }
+    while q.counts.len() < p.blocks {
+        let bit = b.ip * 8 - b.have
+        if bit >= until { break }
+        if op + 256 > q.stream.len() { std.Vec.resize_u8(mut q.stream, q.stream.len() * 2, 0u8) }
+        let c = comp[i]
+        let start = op
+        if !one_block(src, mut b, tab, p.r.dc[c], p.r.ac[c], mut pred[c], mut q.stream, mut op) {
+            if known { q.good = false }
+            // the last byte is filled up
+            if known || bit + 8 > p.end { op = start; b = at_bit(src, bit); break }
+            // it can't have been the start of a block
+            b = at_bit(src, std.num.max(bit + 1, b.ip * 8 - b.have))
+            pred = [0u32; 3]
+            op = 0
+            i = 0
+            q.counts.clear()
+            q.marks.clear()
+            continue
+        }
+        q.marks.push((bit - from).to_u32())
+        q.counts.push((op - start & 255).to_u8())
+        i = if i + 1 == nb { 0 } else { i + 1 }
+    }
+    q.first = 0
+    q.end = b.ip * 8 - b.have
+    q.pred = pred
+    q.used = op
+}
+
+/// The blocks between the end of piece `a` and the first right one of piece `b`, which comes next. Gives the number of that one, or nothing if there is none
+@overflow(wrap)
+pub fn Plain.follow(p: Plain, src: [u8], tab: [u32], a: Piece, b: Piece, mut q: Piece) -> Option<u64> {
+    let nb = p.f.nb
+    let comp = components(p.f)
+    let r = at_bit(src, a.end)
+    let pred = [0u32; 3]
+    let op: u64 = 0
+    let i = (a.first + a.counts.len()) % nb
+    let j: u64 = 0
+    q.from = a.end
+    q.first = i
+    q.good = true
+    q.counts.clear()
+    if q.stream.len() < 4096 { q.stream = std.Vec.zeroed_u8(4096) }
+    loop {
+        let bit = r.ip * 8 - r.have
+        while j < b.marks.len() && b.from + b.marks[j].to_u64() < bit { j += 1 }
+        if j == b.marks.len() { return .None }
+        if b.from + b.marks[j].to_u64() == bit && j % nb == i { q.end = bit; q.pred = pred; q.used = op; return .Some(j) }
+        if op + 256 > q.stream.len() { std.Vec.resize_u8(mut q.stream, q.stream.len() * 2, 0u8) }
+        let c = comp[i]
+        let start = op
+        if !one_block(src, mut r, tab, p.r.dc[c], p.r.ac[c], mut pred[c], mut q.stream, mut op) { return .None }
+        q.counts.push((op - start & 255).to_u8())
+        i = if i + 1 == nb { 0 } else { i + 1 }
+    }
+}

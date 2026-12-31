@@ -1,0 +1,42 @@
+namespace blood_png.parallel_tests
+
+/// Rows with filters: for each a filter below `filters`, then bytes that look random
+@overflow(wrap)
+priv fn rows_of(w: u64, h: u64, n: u64, first: u64, filters: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>((w * n + 1) * h)
+    let x = seed * 0x9e3779b97f4a7c15 + 12345
+    for y in 0..h { for i in 0..w * n + 1 {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        out.push(if i == 0 { (first + (x >> 33) % filters).to_u8() } else { ((x >> 24) & 63).to_u8() })
+    } }
+    out
+}
+
+test "several cores decode a PNG to the same pixels" { provide { std.tasks.PoolTasks } {
+    for (w, h, n) in [(700u64, 1001u64, 1u64), (301, 1024, 2), (512, 517, 3), (640, 700, 4), (1, 1, 4), (3, 9, 3), (5, 200001, 1), (150000, 7, 3)] {
+        for (first, filters) in [(0u64, 5u64), (2, 3), (0, 2), (4, 1)] {
+            let rows = rows_of(w, h, n, first, filters, w + first)
+            let z = std.compress.deflate.deflate_zlib_level(rows, 1u8)
+            let used = z.len()
+            for _ in 0..16 { z.push(0u8); rows.push(0u8) }
+            let out = std.Vec.zeroed_u8(w * n * h + 4)
+            assert blood_png.unfilter_checked(rows, w, h, n, mut out)
+            let both = blood_png.parallel.decode(z, used, w, h, n) ?? []
+            assert both[..] == out[0..w * n * h]
+            assert blood_png.parallel.decode(z, used, w, h + 1, n) is .None
+        }
+    }
+} }
+
+test "several cores refuse a filter that doesn't exist" { provide { std.tasks.PoolTasks } {
+    for y in [0u64, 1, 63, 64, 500, 698, 699] {
+        let rows = rows_of(640, 700, 3, 0, 5, 3)
+        rows[y * (640 * 3 + 1)] = 5u8
+        let z = std.compress.deflate.deflate_zlib_level(rows, 1u8)
+        let used = z.len()
+        for _ in 0..16 { z.push(0u8) }
+        assert blood_png.parallel.decode(z, used, 640, 700, 3) is .None
+    }
+} }

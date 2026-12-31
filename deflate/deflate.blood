@@ -194,13 +194,15 @@ priv fn dynamic(src: [u8], n: u64, mut a: BitPosition, mut lit: [u32], mut dist:
     let lens = [0u8; 320]
     let prev: u8 = 0
     let i: u64 = 0
+    // how much of the first code is taken. `build` checks it again, but what isn't a header mostly ends here
+    let taken: u64 = 0
     while i < nl + nd {
         if a.ip > n + 8 { return false }
         refill(src, mut a)
         let e = map[a.acc & 127].to_u64()
         let _ = take(mut a, e >> 5)
         let s = e & 31
-        if s < 16 { prev = s.to_u8(); lens[i] = prev; i += 1; continue }
+        if s < 16 { prev = s.to_u8(); lens[i] = prev; i += 1; if s != 0 { taken += 32768 >> s; if taken > 32768 && i <= nl { return false } }; continue }
         let run: u64 = 0
         if s == 16 { if i == 0 { return false }; run = 3 + take(mut a, 2) }
         else if s == 17 { prev = 0u8; run = 3 + take(mut a, 3) }
@@ -208,6 +210,7 @@ priv fn dynamic(src: [u8], n: u64, mut a: BitPosition, mut lit: [u32], mut dist:
         if i + run > nl + nd { return false }
         for k in 0..run { lens[i + k] = prev }
         i += run
+        if prev != 0u8 { taken += run * (32768 >> prev.to_u64()); if taken > 32768 && i <= nl { return false } }
     }
     if lens[256] == 0u8 { return false }
     build(lens[0..nl], mut lit, LIT_BITS, false) && build(lens[nl..nl + nd], mut dist, DIST_BITS, true)
@@ -440,12 +443,91 @@ pub fn inflate_partial(src: [u8], used_bytes: u32, first: u32, known: u32, stop:
     FAILED
 }
 
+/// What `inflate_span` found: how many units, the bits where it starts and ends, and whether the stream ended there
+@derive(Copy)
+pub struct Span { units: u64, start: u64, end: u64, ended: bool }
+
+/// How much of the code three lengths of 3 bits take, in 128ths
+@overflow(wrap)
+priv fn shares() -> [u16; 512] {
+    let t = [0u16; 512]
+    for i in 0..512u64 { for l in [i & 7, (i >> 3) & 7, i >> 6] { if l != 0 { t[i] += (128u64 >> l).to_u16() } } }
+    t
+}
+/// Whether the code for the code lengths of a dynamic block is complete, which hardly any other place in a stream looks like. `at` is the bit of the header
+@inline(always)
+@overflow(wrap)
+priv fn full_code(src: [u8], at: u64, shares: [u16; 512]) -> bool {
+    let left = ((std.bytes.load_u32_le(src, (at + 13) >> 3).to_u64() >> ((at + 13) & 7)) & 15) + 4
+    let v = (std.bytes.load_u64_le(src, (at + 17) >> 3) >> ((at + 17) & 7)) & ((1u64 << (left * 3)) - 1)
+    shares[v & 511] + shares[(v >> 9) & 511] + shares[(v >> 18) & 511] + shares[(v >> 27) & 511] + shares[(v >> 36) & 511] + shares[(v >> 45) & 511] + shares[(v >> 54) & 511] == 128u16
+}
+
+/// The first bit from `from` on, before `end`, where the header of a dynamic block that isn't the last could be
+@overflow(wrap)
+priv fn next_header(src: [u8], from: u64, end: u64, shares: [u16; 512]) -> u64 {
+    let base = from
+    while base < end {
+        // 40 places at once: 100, then two counts below 30
+        let x = std.bytes.load_u64_le(src, base >> 3) >> (base & 7)
+        let not = x | (x >> 1) | ((x >> 4) & (x >> 5) & (x >> 6) & (x >> 7)) | ((x >> 9) & (x >> 10) & (x >> 11) & (x >> 12))
+        let may = (x >> 2) & (not ^ 0xffffffffffffffff) & 0xffffffffff
+        while may != 0 {
+            let bit = base + may.trailing_zeros()
+            if full_code(src, bit, shares) { return if bit < end { bit } else { NONE } }
+            may = may & (may - 1)
+        }
+        base += 40
+    }
+    NONE
+}
+
+/// Like `inflate_partial`, for streams of any length and results whose size isn't known. Unless `known`, it starts at the first dynamic block from bit `first` on, and there is nothing if `stop` comes before that.
+/// `out` grows as it has to. Nothing as well if the data is damaged, or needs more than `most` units
+@inline(never)
+@overflow(wrap)
+pub fn inflate_span(src: [u8], used_bytes: u64, first: u64, known: bool, stop: u64, most: u64, mut out: Vec<u8>) -> Option<Span> {
+    if src.len() < used_bytes + 16 { return .None }
+    if out.len() < 262144 { out = std.Vec.zeroed_u8(262144) }
+    for i in 0..32768u64 { out[i * 2] = (i & 255).to_u8(); out[i * 2 + 1] = (128 | (i >> 8)).to_u8() }
+    let share = shares()
+    let bit = first
+    let end = std.num.min(stop, used_bytes * 8)
+    let lit = [0u32; 6400]
+    let dist = [0u32; 2048]
+    loop {
+        if !known { bit = next_header(src, bit, end, share); if bit == NONE { return .None } }
+        let a = seek_bit(src, bit)
+        let ended = false
+        let inside: u32 = 0
+        let op: u64 = 32768
+        loop {
+            // a stored block can be this long, and other data goes a little past the mark
+            let limit = out.len() / 2 - 64
+            let mark = limit - 65536
+            op = decode(src, used_bytes, mut a, stop, mut out, op, limit, true, mut ended, mut lit, mut dist, true, mark, mut inside)
+            if op == NONE || op - 32768 > most { op = NONE; break }
+            if op < mark || ended { break }
+            std.Vec.resize_u8(mut out, out.len() * 2, 0u8)
+        }
+        if op != NONE { return .Some(Span { units: op - 32768, start: bit, end: a.ip * 8 - a.have, ended }) }
+        if known { return .None }
+        bit += 1
+    }
+}
+
 /// Turns the 16-bit units of `inflate_partial` into bytes, once the 32768 bytes before them are known as `history`
 @overflow(wrap)
 pub fn fill_placeholders(from: [u8], units: u32, history: [u8], mut to: [u8]) -> u32 {
     let n = units.to_u64()
     if from.len() < n * 2 || history.len() < 32768 || to.len() < n { return FAILED }
     let pick = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 0, 2, 4, 6, 8, 10, 12, 14])
+    // what each unit stands for, without a decision: bytes first, then the history
+    let bytes = [0u8; 33024]
+    if n >= 4096 {
+        for i in 0..256u64 { bytes[i] = i.to_u8() }
+        let _ = std.slice.copy_from(mut bytes[256..33024], history[0..32768])
+    }
     let i: u64 = 0
     while i < n {
         if i + 24 <= n {
@@ -454,6 +536,20 @@ pub fn fill_placeholders(from: [u8], units: u32, history: [u8], mut to: [u8]) ->
                 std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(from, i * 2), pick), mut to, i)
                 std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(from, i * 2 + 16), pick), mut to, i + 8)
                 i += 16
+                continue
+            }
+            if n >= 4096 {
+                for k in 0..2u64 {
+                    let v = std.bytes.load_u64_le(from, i * 2)
+                    let w = std.bytes.load_u64_le(from, i * 2 + 8)
+                    let out: u64 = 0
+                    for c in 0..4u64 {
+                        let (a, b) = ((v >> (c * 16)) & 0xffff, (w >> (c * 16)) & 0xffff)
+                        out = out | (bytes[(a & 0x7fff) + (a >> 15 << 8)].to_u64() << (c * 8)) | (bytes[(b & 0x7fff) + (b >> 15 << 8)].to_u64() << (c * 8 + 32))
+                    }
+                    std.bytes.store_u64_le_slice(mut to, i, out)
+                    i += 8
+                }
                 continue
             }
         }

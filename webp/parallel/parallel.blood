@@ -1,0 +1,47 @@
+namespace blood_webp.parallel
+
+// The coefficients of a lossy file are one stream of arithmetic code, where every bit depends on the one before, so one core has to read them. Another one predicts, filters and converts the rows that are there.
+// The format allows up to eight streams, but files hardly ever have more than one. The streams of a lossless file, which copy earlier pixels, need one core as well.
+
+/// Pixels from which on two cores are worth it
+priv const LEAST: u64 = 65536
+
+/// Like `blood_webp.decode`, with a second core for lossy files. The result is the same
+pub fn decode(src: [u8], used_bytes: u32, mut out: [u8], mut info: [u32]) -> u32 needs { std.tasks.Tasks, blood_webp.Progress } {
+    if std.tasks.Tasks.width() < 2 || !is_worth_it(src) { return blood_webp.decode(src, used_bytes, mut out, mut info) }
+    match blood_webp.open_lossy(src, used_bytes, mut out, mut info) {
+        .Some((reader, painter)) => two_cores(src, move reader, mut painter, mut out),
+        // lossless or damaged
+        .None => blood_webp.decode(src, used_bytes, mut out, mut info),
+    }
+}
+
+@overflow(wrap)
+priv fn is_worth_it(src: [u8]) -> bool {
+    if src.len() < 46 { return false }
+    // the size of a file with nothing but the picture, or of the long form
+    let name = std.bytes.load_u32_le(src, 12)
+    let (a, b) = (std.bytes.load_u32_le(src, 26).to_u64(), std.bytes.load_u64_le(src, 24))
+    if name == 0x20385056 { (a & 0x3fff) * (a >> 16 & 0x3fff) >= LEAST } else { name == 0x58385056 && ((b & 0xffffff) + 1) * ((b >> 24 & 0xffffff) + 1) >= LEAST }
+}
+
+priv fn two_cores(src: [u8], move reader: blood_webp.Reader, mut painter: blood_webp.Painter, mut out: [u8]) -> u32 needs { std.tasks.Tasks } {
+    let rows = std.sync.Channel.new<blood_webp.Row>(16)
+    let (many, size) = (reader.rows, reader.size)
+    let own = std.sync.Mutex.new(move reader)
+    let done: u64 = 0
+    scope {
+        let task = fork { read_all(own, src, rows) }
+        while next_row(rows) is .Some(row) { painter.paint(row, mut out); done += 1 }
+        std.tasks.Task.join_ok(move task)
+    }
+    let _ = std.sync.Mutex.into_inner(move own)
+    std.sync.Channel.release(move rows)
+    if done == many { size.to_u32() } else { 0 }
+}
+priv fn next_row(rows: std.sync.Channel<blood_webp.Row>) -> Option<blood_webp.Row> { try { .Some(rows.recv()?) } catch { std.sync.ChannelClosed { .. } => .None } }
+priv fn read_all(own: std.sync.Mutex<blood_webp.Reader>, src: [u8], rows: std.sync.Channel<blood_webp.Row>) {
+    while next_of(own, src) is .Some(row) { let _ = rows.send(move row) }
+    rows.close()
+}
+priv fn next_of(own: std.sync.Mutex<blood_webp.Reader>, src: [u8]) -> Option<blood_webp.Row> { own.with { mut r => r.read(src) } }
