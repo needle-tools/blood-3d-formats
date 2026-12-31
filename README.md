@@ -2,7 +2,9 @@
 
 Read, edit, validate, compress and write glTF files in [Blood](https://github.com/anomalyco/blood), with decoders and encoders for everything inside: Draco, meshopt, KTX2, WebP, AVIF, HDR environments, Gaussian splats and MaterialX.
 
-Every format is a small package of its own. Use them in Blood, as WebAssembly, or as a C library.
+Draco meshes decode about three times as fast as with Google's decoder, to exactly the same values. Textures can stay compressed all the way to the GPU. And unknown extensions survive when you edit a file.
+
+Every format is a small package of its own. Use the packages in Blood, or most of them as WebAssembly or a C library.
 
 ## Quick start
 
@@ -40,7 +42,7 @@ fn compress(file: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { gltf.Error,
 }
 ```
 
-Count the errors in a file:
+Check a file for errors before you publish it:
 
 ```blood
 fn count_errors(file: [u8]) -> u64 { gltf_validate.validate(file, [], gltf_validate.Options {}).errors }
@@ -108,14 +110,14 @@ The four `NEEDLE_` packages have one function, `expand()`. It replaces the exten
 
 ## Edit glTF files
 
-`gltf.open(file, external)` takes a GLB, or a .gltf with its buffers and images as `external`. Names follow the glTF specification: `g.meshes[0].primitives[0].material`, `g.materials[0].khr_materials_clearcoat`. Every reference has a type of its own, so you can't pass an `AccessorId` where a `MaterialId` belongs.
+`gltf.open(file, external)` takes a GLB, or a .gltf with its buffers and images as `external`. Names follow the glTF specification: `g.meshes[0].primitives[0].material`, `g.materials[0].khr_materials_clearcoat`. Every reference has a type of its own, so the compiler catches an `AccessorId` where a `MaterialId` belongs.
 
 | Function | What it does |
 | --- | --- |
 | `g.accessor_f32(id)`, `g.accessor_u32(id)`, `g.accessor_bytes(id)` | Reads the values of an accessor, also normalized and sparse ones |
 | `g.buffer_view_bytes(id)` | Reads a buffer view |
 | `g.add_accessor_f32(…)`, `g.add_indices(…)`, `g.add_buffer_view(…)`, `g.add_primitive(…)` | Adds data |
-| `g.world_matrices(scene)` | All nodes of a scene with their world matrices |
+| `g.world_matrices(scene)` | Returns all nodes of a scene with their world matrices |
 | `g.prune(kinds, allow_unknown)` | Removes everything that nothing refers to |
 | `g.dedup(allow_unknown)` | Merges equal accessors, images, textures, samplers, materials and meshes |
 | `g.remove(kind, indices, allow_unknown)` | Removes things, and whatever can't exist without them |
@@ -142,7 +144,7 @@ Unknown extensions and `extras` are kept in `untyped` and written again unchange
 
 ## Validate glTF files
 
-`gltf_validate` reports the same codes, severities and JSON pointers as the [Khronos validator](https://github.com/KhronosGroup/glTF-Validator). It also checks extensions that the original skips, and follows animation pointers to their target.
+`gltf_validate` uses the codes, severities and JSON pointers of the [Khronos validator](https://github.com/KhronosGroup/glTF-Validator). It also checks extensions that the original skips, and follows animation pointers to their target. To check the contents of Draco or meshopt data, decompress the file first.
 
 ```sh
 blood run gltf_validate.try.main -- model.glb
