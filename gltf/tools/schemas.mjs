@@ -41,7 +41,7 @@ const OWN = [
   // its version is a number or a text
   ['NEEDLE_pixel_impostor', 'mesh.primitive', {version: {}, storage: TEXT, dimensions: LIST(3), volumeMin: LIST(3), volumeSize: LIST(3), occupiedMin: LIST(3), occupiedSize: LIST(3), atlasColumns: INT, atlasRows: INT, surfaceAtlasSize: LIST(2), indexAtlasSize: LIST(2), alphaCutoff: REAL,
     surfacePoints: ID, atlas: INFO, normalAtlas: INFO, ormAtlas: INFO, indexAtlas: INFO, display: {type: 'object', properties: {mode: TEXT, snapMode: TEXT, projectedNormalMix: REAL, pixelSize: REAL, splatScale: REAL, pbr: BOOL}}}],
-  ['NEEDLE_hull_effect', 'scene', {version: INT, mode: TEXT, values: {type: 'object', additionalProperties: {}}}],
+  ['NEEDLE_hull_effect', 'scene', {version: INT, mode: TEXT, values: {type: 'object', additionalProperties: {}, keep: true}}],
   // what the renderers get from the four above: a shader and its numbers
   ['NEEDLE_look', 'material', {look: {...INT, default: 0}, stands: {...INT, default: 0}, across: {...REAL, default: 4}, numbers: REALS, texture0: INFO, texture1: INFO, texture2: INFO, texture3: INFO, texture4: INFO}],
 ]
@@ -127,7 +127,8 @@ export function types(folder) {
     const t = {name, fields: [], ext: prefix?.ext, extensions: [], rules: {}}; all.set(name, t)
     for (const [key, p] of Object.entries(s.properties)) {
       if (key === 'extensions' || key === 'extras') continue
-      const f = {key, name: snake(key), required: s.required.includes(key), ...(p.default !== undefined ? {default: p.default} : {}), value: value(name, key, p, p.dir ?? dir, prefix ?? {name})}
+      const f = {key, name: snake(key), required: s.required.includes(key), ...(p.keep ? {keep: true} : {}), // written even if it's empty
+        ...(p.default !== undefined ? {default: p.default} : {}), value: value(name, key, p, p.dir ?? dir, prefix ?? {name})}
       if (f.value.is === 'object' && f.default !== undefined) delete f.default
       t.fields.push(f)
     }

@@ -112,3 +112,14 @@ test "the pictures of pixel impostors stay, and keep their numbers right" {
     assert g.images.len() == 2 && g.textures.len() == 2
     assert g.json().contains("\"atlas\":{\"index\":0}") && g.json().contains("\"normalAtlas\":{\"index\":1}") && g.json().contains("\"ormAtlas\":{\"index\":0}")
 }
+
+test "what a file has to have is written even if it's empty" {
+    let g = gltf.read(b"{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"extensions\":{\"NEEDLE_hull_effect\":{\"version\":1,\"mode\":\"outline\",\"values\":{}}}}],\"meshes\":[{\"primitives\":[{\"attributes\":{}}]}]}")?
+    assert g.json().contains("\"values\":{}") && g.json().contains("\"attributes\":{}")
+}
+
+test "an extension goes with the last thing in its list" {
+    let g = gltf.read(b"{\"asset\":{\"version\":\"2.0\"},\"extensionsUsed\":[\"KHR_lights_punctual\"],\"extensions\":{\"KHR_lights_punctual\":{\"lights\":[{\"type\":\"point\"}]}}}")?
+    try { g.prune(gltf.KINDS, [])? } catch { gltf.Unknown { .. } => { assert false } }
+    assert g.khr_lights_punctual is .None && !g.json().contains("lights\":")
+}

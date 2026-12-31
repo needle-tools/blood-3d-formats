@@ -3251,8 +3251,8 @@ priv fn put_animation(mut o: std.bytes.Bytes, x: Animation) {
     put(mut o, "{")
     let n = o.len()
     if x.name.len() > 0 { key(mut o, n, "name"); quoted(mut o, x.name) }
-    if x.channels.len() > 0 { key(mut o, n, "channels"); put(mut o, "["); for i0 in 0..x.channels.len() { if i0 > 0 { put(mut o, ",") }; put_animation_channel(mut o, x.channels[i0]) }; put(mut o, "]") }
-    if x.samplers.len() > 0 { key(mut o, n, "samplers"); put(mut o, "["); for i0 in 0..x.samplers.len() { if i0 > 0 { put(mut o, ",") }; put_animation_sampler(mut o, x.samplers[i0]) }; put(mut o, "]") }
+    key(mut o, n, "channels"); put(mut o, "["); for i0 in 0..x.channels.len() { if i0 > 0 { put(mut o, ",") }; put_animation_channel(mut o, x.channels[i0]) }; put(mut o, "]")
+    key(mut o, n, "samplers"); put(mut o, "["); for i0 in 0..x.samplers.len() { if i0 > 0 { put(mut o, ",") }; put_animation_sampler(mut o, x.samplers[i0]) }; put(mut o, "]")
     let at = open_extensions(mut o, n, x.more)
     if ALL { if x.khr_xmp_json_ld is .Some(y) { extension_key(mut o, n, mut at, "KHR_xmp_json_ld"); put_khr_xmp_json_ld_packet(mut o, y) } }
     if at != 0 { put(mut o, "}") }
@@ -3469,7 +3469,7 @@ priv fn put_mesh(mut o: std.bytes.Bytes, x: Mesh) {
     put(mut o, "{")
     let n = o.len()
     if x.name.len() > 0 { key(mut o, n, "name"); quoted(mut o, x.name) }
-    if x.primitives.len() > 0 { key(mut o, n, "primitives"); put(mut o, "["); for i0 in 0..x.primitives.len() { if i0 > 0 { put(mut o, ",") }; put_primitive(mut o, x.primitives[i0]) }; put(mut o, "]") }
+    key(mut o, n, "primitives"); put(mut o, "["); for i0 in 0..x.primitives.len() { if i0 > 0 { put(mut o, ",") }; put_primitive(mut o, x.primitives[i0]) }; put(mut o, "]")
     if x.weights.len() > 0 { key(mut o, n, "weights"); put(mut o, "["); for i0 in 0..x.weights.len() { if i0 > 0 { put(mut o, ",") }; put_real(mut o, x.weights[i0]) }; put(mut o, "]") }
     let at = open_extensions(mut o, n, x.more)
     if ALL { if x.khr_xmp_json_ld is .Some(y) { extension_key(mut o, n, mut at, "KHR_xmp_json_ld"); put_khr_xmp_json_ld_packet(mut o, y) } }
@@ -3482,7 +3482,7 @@ priv fn put_mesh(mut o: std.bytes.Bytes, x: Mesh) {
 priv fn put_primitive(mut o: std.bytes.Bytes, x: Primitive) {
     put(mut o, "{")
     let n = o.len()
-    if x.attributes.len() > 0 { key(mut o, n, "attributes"); put(mut o, "{"); for i0 in 0..x.attributes.len() { if i0 > 0 { put(mut o, ",") }; quoted(mut o, x.attributes[i0].0); put(mut o, ":"); put_whole(mut o, x.attributes[i0].1.at) }; put(mut o, "}") }
+    key(mut o, n, "attributes"); put(mut o, "{"); for i0 in 0..x.attributes.len() { if i0 > 0 { put(mut o, ",") }; quoted(mut o, x.attributes[i0].0); put(mut o, ":"); put_whole(mut o, x.attributes[i0].1.at) }; put(mut o, "}")
     if x.indices is .Some(y) { key(mut o, n, "indices"); put_whole(mut o, y.at) }
     if x.material is .Some(y) { key(mut o, n, "material"); put_whole(mut o, y.at) }
     if x.mode != Mode.Triangles { key(mut o, n, "mode"); put_whole(mut o, x.mode.number()) }
@@ -3556,7 +3556,7 @@ priv fn put_skin(mut o: std.bytes.Bytes, x: Skin) {
     let n = o.len()
     if x.name.len() > 0 { key(mut o, n, "name"); quoted(mut o, x.name) }
     if x.inverse_bind_matrices is .Some(y) { key(mut o, n, "inverseBindMatrices"); put_whole(mut o, y.at) }
-    if x.joints.len() > 0 { key(mut o, n, "joints"); put(mut o, "["); for i0 in 0..x.joints.len() { if i0 > 0 { put(mut o, ",") }; put_whole(mut o, x.joints[i0].at) }; put(mut o, "]") }
+    key(mut o, n, "joints"); put(mut o, "["); for i0 in 0..x.joints.len() { if i0 > 0 { put(mut o, ",") }; put_whole(mut o, x.joints[i0].at) }; put(mut o, "]")
     if x.skeleton is .Some(y) { key(mut o, n, "skeleton"); put_whole(mut o, y.at) }
     if open_extensions(mut o, n, x.more) != 0 { put(mut o, "}") }
     put_rest(mut o, n, x.more)
@@ -3590,7 +3590,7 @@ priv fn put_khr_draco_mesh_compression(mut o: std.bytes.Bytes, x: KhrDracoMeshCo
     put(mut o, "{")
     let n = o.len()
     key(mut o, n, "bufferView"); put_whole(mut o, x.buffer_view.at)
-    if x.attributes.len() > 0 { key(mut o, n, "attributes"); put(mut o, "{"); for i0 in 0..x.attributes.len() { if i0 > 0 { put(mut o, ",") }; quoted(mut o, x.attributes[i0].0); put(mut o, ":"); put_whole(mut o, x.attributes[i0].1) }; put(mut o, "}") }
+    key(mut o, n, "attributes"); put(mut o, "{"); for i0 in 0..x.attributes.len() { if i0 > 0 { put(mut o, ",") }; quoted(mut o, x.attributes[i0].0); put(mut o, ":"); put_whole(mut o, x.attributes[i0].1) }; put(mut o, "}")
     if open_extensions(mut o, n, x.more) != 0 { put(mut o, "}") }
     put_rest(mut o, n, x.more)
     put(mut o, "}")
@@ -3610,7 +3610,7 @@ priv fn put_khr_interactivity(mut o: std.bytes.Bytes, x: KhrInteractivity) {
     put(mut o, "{")
     let n = o.len()
     if x.graph != 0 { key(mut o, n, "graph"); put_whole(mut o, x.graph) }
-    if x.graphs.len() > 0 { key(mut o, n, "graphs"); put(mut o, "["); for i0 in 0..x.graphs.len() { if i0 > 0 { put(mut o, ",") }; put_khr_interactivity_graph(mut o, x.graphs[i0]) }; put(mut o, "]") }
+    key(mut o, n, "graphs"); put(mut o, "["); for i0 in 0..x.graphs.len() { if i0 > 0 { put(mut o, ",") }; put_khr_interactivity_graph(mut o, x.graphs[i0]) }; put(mut o, "]")
     if open_extensions(mut o, n, x.more) != 0 { put(mut o, "}") }
     put_rest(mut o, n, x.more)
     put(mut o, "}")
@@ -3726,7 +3726,7 @@ priv fn put_khr_interactivity_graph_variable(mut o: std.bytes.Bytes, x: KhrInter
 priv fn put_khr_lights_punctual(mut o: std.bytes.Bytes, x: KhrLightsPunctual) {
     put(mut o, "{")
     let n = o.len()
-    if x.lights.len() > 0 { key(mut o, n, "lights"); put(mut o, "["); for i0 in 0..x.lights.len() { if i0 > 0 { put(mut o, ",") }; put_khr_lights_punctual_light(mut o, x.lights[i0]) }; put(mut o, "]") }
+    key(mut o, n, "lights"); put(mut o, "["); for i0 in 0..x.lights.len() { if i0 > 0 { put(mut o, ",") }; put_khr_lights_punctual_light(mut o, x.lights[i0]) }; put(mut o, "]")
     if open_extensions(mut o, n, x.more) != 0 { put(mut o, "}") }
     put_rest(mut o, n, x.more)
     put(mut o, "}")
@@ -3881,7 +3881,7 @@ priv fn put_khr_materials_unlit(mut o: std.bytes.Bytes, x: KhrMaterialsUnlit) {
 priv fn put_khr_materials_variants(mut o: std.bytes.Bytes, x: KhrMaterialsVariants) {
     put(mut o, "{")
     let n = o.len()
-    if x.variants.len() > 0 { key(mut o, n, "variants"); put(mut o, "["); for i0 in 0..x.variants.len() { if i0 > 0 { put(mut o, ",") }; put_khr_materials_variants_variant(mut o, x.variants[i0]) }; put(mut o, "]") }
+    key(mut o, n, "variants"); put(mut o, "["); for i0 in 0..x.variants.len() { if i0 > 0 { put(mut o, ",") }; put_khr_materials_variants_variant(mut o, x.variants[i0]) }; put(mut o, "]")
     if open_extensions(mut o, n, x.more) != 0 { put(mut o, "}") }
     put_rest(mut o, n, x.more)
     put(mut o, "}")
@@ -3897,7 +3897,7 @@ priv fn put_khr_materials_variants_variant(mut o: std.bytes.Bytes, x: KhrMateria
 priv fn put_khr_materials_variants_primitive(mut o: std.bytes.Bytes, x: KhrMaterialsVariantsPrimitive) {
     put(mut o, "{")
     let n = o.len()
-    if x.mappings.len() > 0 { key(mut o, n, "mappings"); put(mut o, "["); for i0 in 0..x.mappings.len() { if i0 > 0 { put(mut o, ",") }; put_khr_materials_variants_primitive_mapping(mut o, x.mappings[i0]) }; put(mut o, "]") }
+    key(mut o, n, "mappings"); put(mut o, "["); for i0 in 0..x.mappings.len() { if i0 > 0 { put(mut o, ",") }; put_khr_materials_variants_primitive_mapping(mut o, x.mappings[i0]) }; put(mut o, "]")
     if open_extensions(mut o, n, x.more) != 0 { put(mut o, "}") }
     put_rest(mut o, n, x.more)
     put(mut o, "}")
@@ -3905,7 +3905,7 @@ priv fn put_khr_materials_variants_primitive(mut o: std.bytes.Bytes, x: KhrMater
 priv fn put_khr_materials_variants_primitive_mapping(mut o: std.bytes.Bytes, x: KhrMaterialsVariantsPrimitiveMapping) {
     put(mut o, "{")
     let n = o.len()
-    if x.variants.len() > 0 { key(mut o, n, "variants"); put(mut o, "["); for i0 in 0..x.variants.len() { if i0 > 0 { put(mut o, ",") }; put_whole(mut o, x.variants[i0].at) }; put(mut o, "]") }
+    key(mut o, n, "variants"); put(mut o, "["); for i0 in 0..x.variants.len() { if i0 > 0 { put(mut o, ",") }; put_whole(mut o, x.variants[i0].at) }; put(mut o, "]")
     key(mut o, n, "material"); put_whole(mut o, x.material.at)
     if x.name.len() > 0 { key(mut o, n, "name"); quoted(mut o, x.name) }
     if open_extensions(mut o, n, x.more) != 0 { put(mut o, "}") }
@@ -3999,7 +3999,7 @@ priv fn put_khr_xmp_json_ld_packet(mut o: std.bytes.Bytes, x: KhrXmpJsonLdPacket
 priv fn put_khr_xmp_json_ld(mut o: std.bytes.Bytes, x: KhrXmpJsonLd) {
     put(mut o, "{")
     let n = o.len()
-    if x.packets.len() > 0 { key(mut o, n, "packets"); put(mut o, "["); for i0 in 0..x.packets.len() { if i0 > 0 { put(mut o, ",") }; put(mut o, x.packets[i0].encode()) }; put(mut o, "]") }
+    key(mut o, n, "packets"); put(mut o, "["); for i0 in 0..x.packets.len() { if i0 > 0 { put(mut o, ",") }; put(mut o, x.packets[i0].encode()) }; put(mut o, "]")
     if open_extensions(mut o, n, x.more) != 0 { put(mut o, "}") }
     put_rest(mut o, n, x.more)
     put(mut o, "}")
@@ -4044,7 +4044,7 @@ priv fn put_cesium_primitive_outline(mut o: std.bytes.Bytes, x: CesiumPrimitiveO
 priv fn put_ext_lights_ies(mut o: std.bytes.Bytes, x: ExtLightsIes) {
     put(mut o, "{")
     let n = o.len()
-    if x.lights.len() > 0 { key(mut o, n, "lights"); put(mut o, "["); for i0 in 0..x.lights.len() { if i0 > 0 { put(mut o, ",") }; put_ext_lights_ies_light_profile(mut o, x.lights[i0]) }; put(mut o, "]") }
+    key(mut o, n, "lights"); put(mut o, "["); for i0 in 0..x.lights.len() { if i0 > 0 { put(mut o, ",") }; put_ext_lights_ies_light_profile(mut o, x.lights[i0]) }; put(mut o, "]")
     if open_extensions(mut o, n, x.more) != 0 { put(mut o, "}") }
     put_rest(mut o, n, x.more)
     put(mut o, "}")
@@ -4073,7 +4073,7 @@ priv fn put_ext_lights_ies_node(mut o: std.bytes.Bytes, x: ExtLightsIesNode) {
 priv fn put_ext_lights_image_based(mut o: std.bytes.Bytes, x: ExtLightsImageBased) {
     put(mut o, "{")
     let n = o.len()
-    if x.lights.len() > 0 { key(mut o, n, "lights"); put(mut o, "["); for i0 in 0..x.lights.len() { if i0 > 0 { put(mut o, ",") }; put_ext_lights_image_based_light(mut o, x.lights[i0]) }; put(mut o, "]") }
+    key(mut o, n, "lights"); put(mut o, "["); for i0 in 0..x.lights.len() { if i0 > 0 { put(mut o, ",") }; put_ext_lights_image_based_light(mut o, x.lights[i0]) }; put(mut o, "]")
     if open_extensions(mut o, n, x.more) != 0 { put(mut o, "}") }
     put_rest(mut o, n, x.more)
     put(mut o, "}")
@@ -4084,8 +4084,8 @@ priv fn put_ext_lights_image_based_light(mut o: std.bytes.Bytes, x: ExtLightsIma
     if x.name.len() > 0 { key(mut o, n, "name"); quoted(mut o, x.name) }
     if x.rotation != [0.0, 0.0, 0.0, 1.0] { key(mut o, n, "rotation"); put_reals(mut o, x.rotation) }
     if x.intensity != 1.0 { key(mut o, n, "intensity"); put_real(mut o, x.intensity) }
-    if x.irradiance_coefficients.len() > 0 { key(mut o, n, "irradianceCoefficients"); put(mut o, "["); for i0 in 0..x.irradiance_coefficients.len() { if i0 > 0 { put(mut o, ",") }; put_reals(mut o, x.irradiance_coefficients[i0]) }; put(mut o, "]") }
-    if x.specular_images.len() > 0 { key(mut o, n, "specularImages"); put(mut o, "["); for i0 in 0..x.specular_images.len() { if i0 > 0 { put(mut o, ",") }; put(mut o, "["); for i1 in 0..x.specular_images[i0].len() { if i1 > 0 { put(mut o, ",") }; put_whole(mut o, x.specular_images[i0][i1].at) }; put(mut o, "]") }; put(mut o, "]") }
+    key(mut o, n, "irradianceCoefficients"); put(mut o, "["); for i0 in 0..x.irradiance_coefficients.len() { if i0 > 0 { put(mut o, ",") }; put_reals(mut o, x.irradiance_coefficients[i0]) }; put(mut o, "]")
+    key(mut o, n, "specularImages"); put(mut o, "["); for i0 in 0..x.specular_images.len() { if i0 > 0 { put(mut o, ",") }; put(mut o, "["); for i1 in 0..x.specular_images[i0].len() { if i1 > 0 { put(mut o, ",") }; put_whole(mut o, x.specular_images[i0][i1].at) }; put(mut o, "]") }; put(mut o, "]")
     key(mut o, n, "specularImageSize"); put_whole(mut o, x.specular_image_size)
     if open_extensions(mut o, n, x.more) != 0 { put(mut o, "}") }
     put_rest(mut o, n, x.more)
@@ -4140,7 +4140,7 @@ priv fn put_ext_mesh_primitive_edge_visibility_line_string(mut o: std.bytes.Byte
 priv fn put_ext_mesh_primitive_restart(mut o: std.bytes.Bytes, x: ExtMeshPrimitiveRestart) {
     put(mut o, "{")
     let n = o.len()
-    if x.primitive_groups.len() > 0 { key(mut o, n, "primitiveGroups"); put(mut o, "["); for i0 in 0..x.primitive_groups.len() { if i0 > 0 { put(mut o, ",") }; put_ext_mesh_primitive_restart_primitive_group(mut o, x.primitive_groups[i0]) }; put(mut o, "]") }
+    key(mut o, n, "primitiveGroups"); put(mut o, "["); for i0 in 0..x.primitive_groups.len() { if i0 > 0 { put(mut o, ",") }; put_ext_mesh_primitive_restart_primitive_group(mut o, x.primitive_groups[i0]) }; put(mut o, "]")
     if open_extensions(mut o, n, x.more) != 0 { put(mut o, "}") }
     put_rest(mut o, n, x.more)
     put(mut o, "}")
@@ -4148,7 +4148,7 @@ priv fn put_ext_mesh_primitive_restart(mut o: std.bytes.Bytes, x: ExtMeshPrimiti
 priv fn put_ext_mesh_primitive_restart_primitive_group(mut o: std.bytes.Bytes, x: ExtMeshPrimitiveRestartPrimitiveGroup) {
     put(mut o, "{")
     let n = o.len()
-    if x.primitives.len() > 0 { key(mut o, n, "primitives"); put(mut o, "["); for i0 in 0..x.primitives.len() { if i0 > 0 { put(mut o, ",") }; put_whole(mut o, x.primitives[i0]) }; put(mut o, "]") }
+    key(mut o, n, "primitives"); put(mut o, "["); for i0 in 0..x.primitives.len() { if i0 > 0 { put(mut o, ",") }; put_whole(mut o, x.primitives[i0]) }; put(mut o, "]")
     key(mut o, n, "indices"); put_whole(mut o, x.indices.at)
     if open_extensions(mut o, n, x.more) != 0 { put(mut o, "}") }
     put_rest(mut o, n, x.more)
@@ -4386,7 +4386,7 @@ priv fn put_needle_hull_effect(mut o: std.bytes.Bytes, x: NeedleHullEffect) {
     let n = o.len()
     if x.version is .Some(y) { key(mut o, n, "version"); put_whole(mut o, y) }
     if x.mode.len() > 0 { key(mut o, n, "mode"); quoted(mut o, x.mode) }
-    if x.values.len() > 0 { key(mut o, n, "values"); put(mut o, "{"); for i0 in 0..x.values.len() { if i0 > 0 { put(mut o, ",") }; quoted(mut o, x.values[i0].0); put(mut o, ":"); put(mut o, x.values[i0].1.encode()) }; put(mut o, "}") }
+    key(mut o, n, "values"); put(mut o, "{"); for i0 in 0..x.values.len() { if i0 > 0 { put(mut o, ",") }; quoted(mut o, x.values[i0].0); put(mut o, ":"); put(mut o, x.values[i0].1.encode()) }; put(mut o, "}")
     if open_extensions(mut o, n, x.more) != 0 { put(mut o, "}") }
     put_rest(mut o, n, x.more)
     put(mut o, "}")

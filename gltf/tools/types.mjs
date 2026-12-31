@@ -99,7 +99,7 @@ for (const t of m.types) {
   for (const f of t.fields) {
     const key = `key(mut o, n, ${q(f.key)}); `, a = `x.${f.name}`
     if (!plain(f)) { p(`    if ${a} is .Some(y) { ${key}${put(f.value, 'y')} }`); continue }
-    const cond = f.required && !many(f.value) ? null : many(f.value) ? `${a}.len() > 0` : f.value.is === 'bool' ? (f.default ? `!${a}` : a) : f.value.is === 'text' && f.default === undefined ? `${a}.len() > 0` : `${a} != ${literal(f.value, f.default)}`
+    const cond = f.required || f.keep ? null : many(f.value) ? `${a}.len() > 0` : f.value.is === 'bool' ? (f.default ? `!${a}` : a) : f.value.is === 'text' && f.default === undefined ? `${a}.len() > 0` : `${a} != ${literal(f.value, f.default)}`
     p(cond ? `    if ${rare(t, f.key) ? 'ALL && ' : ''}${cond} { ${key}${put(f.value, a)} }` : `    ${key}${put(f.value, a)}`)
   }
   if (t.extensions.length) {
