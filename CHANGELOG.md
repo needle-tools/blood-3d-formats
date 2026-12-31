@@ -1,19 +1,24 @@
 # Changelog
 
-## 2026-12-31 – Writing compressed glTF files
+## 2026-12-31 – Reading, changing and writing whole glTF files
 
 ### Added
 
-- `gltf_write` makes GLB files from any glTF file, and packs the geometry with Draco or meshopt. Morph targets, animations and skins become smaller too.
+- `gltf` opens any glTF file as typed data and writes it again. It has a type for everything in glTF 2.0 and 49 extensions, and keeps extensions and `extras` that it doesn't know.
+- `prune()`, `join()`, `remove()` and `resample()` make files smaller or take things out. All references get their new numbers, also those in extensions and animation pointers.
+- `gltf_pack` packs the geometry with Draco or meshopt. Morph targets, animations and skins become smaller too.
 - `unpack()` turns packed geometry back into plain data, for programs that can't read Draco or meshopt.
-- `edited()` changes the JSON of a file by path, and leaves everything else in it as it was.
 - Encoders for Draco, meshopt and Zstandard, in the packages `blood_draco`, `blood_meshopt` and `blood_zstd`.
 - `ktx2_write()` puts compressed textures into KTX2 files, with mipmaps, cube maps and Zstandard.
 - `blood_avif` reads and writes AVIF: 8 to 12 bits, HDR with PQ and HLG, alpha and lossless. A GPU can take the planes as they are, so the picture never has to be in memory as RGBA.
-- glTF files can have AVIF textures (`EXT_texture_avif`), and `gltf_write` takes AVIF pictures.
+- glTF files can have AVIF textures (`EXT_texture_avif`), and `gltf_pack` takes AVIF pictures.
 - `exr_write()` and `hdr_write()` make OpenEXR and Radiance files from floats or half floats, OpenEXR in every compression that can be read.
 - `blood_etc2` makes ETC2 and EAC textures from pixels, in all modes and with three levels of effort, and reads them back.
 - `blood_exr` and `blood_hdr` read whole files as floats or half floats, on all processor cores. OpenEXR files can have tiles and every compression, now also PXR24, B44 and DWA. The lines of Radiance files can be in any order.
+
+### Changed
+
+- The package that prepares files for a renderer is called `gltf_plan`, in the folder `gltf-plan/`.
 
 ## 2026-12-29 – HDR textures and cube maps in KTX2
 

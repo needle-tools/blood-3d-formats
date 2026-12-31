@@ -3,7 +3,8 @@ blood-3d-formats is a workspace of Blood packages, one folder for each format or
 - Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 - Run `blood check` and `blood test --release` after edits, and `./build.sh` to see that WebAssembly still builds. `wasm/` isn't committed.
 - Packages refer to each other by name only (`Dep { name: "blood_deflate" }`). With a path, they can't be added from a Git address.
-- Library packages have `caps: []`. Programs that read files go into a package of their own, like `materialx/try/` and `gltf-write/try/`.
+- Library packages have `caps: []`. Programs that read files go into a package of their own, like `materialx/try/` and `gltf-pack/try/`.
 - `gltf-plan/plan.blood` and `gltf-plan/animation.blood` define the layout of the plan. Renderers and `docs/plan.md` rely on it. Change them together, and count up `VERSION`.
+- `gltf/types.blood` is made by `node gltf/tools/types.mjs <checkout of KhronosGroup/glTF>`. `gltf/tools/schemas.mjs` has what the schemas don't say, like which list an index counts. Don't copy descriptions from the schemas: they aren't free.
 - `materialx/library.blood` is made by `node materialx/tools/library.mjs`, and `materialx/cases.blood` by `node materialx/tools/cases.mjs`.
 - Files are untrusted. A damaged one gives an error, never a trap or an endless loop.

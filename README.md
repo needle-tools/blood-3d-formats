@@ -5,30 +5,30 @@ blood-3d-formats reads and writes glTF files and everything that can be inside: 
 ## Usage
 
 ```sh
-blood pkg add github:needle-tools/blood-3d-formats@v0.1.0 --name=gltf_plan --path=gltf-plan
+blood pkg add github:needle-tools/blood-3d-formats@v0.1.0 --name=gltf --path=gltf
 ```
 
-This program counts the triangles of a model:
+This program makes every material of a model rough, removes what nothing uses, and writes it again:
 
 ```blood
 namespace app
 
-fn triangles(json: [u8]) -> u32 fails { gltf_plan.Bad } {
-    let p = gltf_plan.plan(json)?
-    let n = 0u32
-    for i in 0..p[5].to_u64() { n += p[p[4].to_u64() + i * gltf_plan.DRAW + 26] / 3 }
-    n
+fn rough(file: [u8]) -> Vec<u8> fails { gltf.Bad, gltf.Unknown } {
+    let g = gltf.open(file, [])?
+    for i in 0..g.materials.len() {
+        let p = g.materials[i].pbr_metallic_roughness ?? gltf.PbrMetallicRoughness {}
+        g.materials[i].pbr_metallic_roughness = .Some(gltf.PbrMetallicRoughness { roughness_factor: 1.0, ..p })
+    }
+    g.prune(gltf.KINDS, [])?
+    g.glb()
 }
 
 fn main() -> u8 needs { std.sys.Host } {
-    let file = try { std.sys.Fs.read("model.gltf")? } catch { _ => return 1u8 }
-    let n = try { triangles(file.view_of())? } catch { _ => return 2u8 }
-    std.sys.Stdio.eprintln("$n triangles")
-    0u8
+    try { std.sys.Fs.write("rough.glb", rough(std.sys.Fs.read("model.glb")?)?)?; 0u8 } catch { _ => 1u8 }
 }
 ```
 
-`plan()` turns the JSON of a file into one list of numbers: nodes, draws, materials, textures, animations, and which bytes of the file the GPU needs. [docs/plan.md](docs/plan.md) describes it.
+[Changing files](#changing-files) shows what else you can do with a model.
 
 This turns a KTX2 file into BC7 blocks:
 
@@ -47,14 +47,12 @@ fn blocks(file: [u8]) -> Option<Vec<u8>> {
 This makes a smaller GLB, with its geometry in Draco:
 
 ```blood
-fn smaller(file: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { gltf_write.Bad } {
-    let m = gltf_write.open(file, [])?
-    m.pack(gltf_write.How {})?
-    m.glb()
+fn smaller(file: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { gltf.Bad, gltf_pack.Bad } {
+    let g = gltf.open(file, [])?
+    gltf_pack.pack(mut g, gltf_pack.How {})?
+    g.glb()
 }
 ```
-
-[Writing files](#writing-files) has the other options.
 
 ## Packages
 
@@ -62,8 +60,9 @@ Files and compression:
 
 | Package | Folder | |
 | --- | --- | --- |
-| `gltf_plan` | [`gltf-plan/`](gltf-plan) | Reads the JSON. Programs can add extensions of their own |
-| `gltf_write` | [`gltf-write/`](gltf-write) | Writes GLB files. Packs geometry and animations with Draco or meshopt, and unpacks them |
+| `gltf` | [`gltf/`](gltf) | Whole glTF files as typed data, to read, change and write. Knows 49 extensions, and keeps all others |
+| `gltf_pack` | [`gltf-pack/`](gltf-pack) | Packs geometry and animations with Draco or meshopt, and unpacks them. Swaps pictures |
+| `gltf_plan` | [`gltf-plan/`](gltf-plan) | The fastest way from a file to a renderer: only what a GPU needs, as one list of numbers. Programs can add extensions of their own |
 | `blood_jpeg` | [`jpeg/`](jpeg) | Baseline and progressive JPEG, as coefficients for a GPU |
 | `blood_png` | [`png/`](png) | The rows of PNG files |
 | `blood_webp` | [`webp/`](webp) | Lossy and lossless WebP, with alpha |
@@ -117,22 +116,40 @@ For ordinary pixels, use Blood's own `image` package: it reads and writes JPEG a
 
 – means that there's no encoder here.
 
-## Writing files
+## Changing files
 
-`gltf_write.open(file, sides)` takes a GLB, or a .gltf with its buffers and pictures as `sides`. The `Model` that you get can be changed and written again:
+`gltf.open(file, sides)` takes a GLB, or a .gltf with its buffers and pictures as `sides`. You get a `Gltf` with the names of the specification: `g.meshes[0].primitives[0].material`, `g.materials[0].khr_materials_clearcoat`. The types come from Khronos' schemas. Each reference has its own type, so an `AccessorId` can't end up where a `MaterialId` belongs.
+
+Extensions and `extras` that the package doesn't know stay in the file as they are, in `more`.
 
 | | |
 | --- | --- |
-| `m.pack(how)` | Packs triangles, and swaps pictures. `how.meshes` is `Draco`, `Meshopt` or nothing |
-| `m.unpack()` | Turns Draco and meshopt back into plain data, for programs that can't read them |
-| `m.glb()` | Writes a GLB, without the data that nothing uses |
-| `edited(doc, edits)` | Changes the JSON by path, such as `/materials/0/name` |
+| `g.reals(id)`, `g.wholes(id)`, `g.raw(id)` | The numbers of an accessor, also if they're normalized or sparse |
+| `g.add_reals(…)`, `g.add_indices(…)`, `g.add_view(…)` | New data |
+| `g.prune(kinds, known)` | Removes everything that nothing refers to |
+| `g.join(known)` | Keeps one of the things that are the same: accessors, images, textures, materials, meshes |
+| `g.remove(kind, list, known)` | Removes things, and what can't be there without them |
+| `g.resample(close)` | Removes keyframes that lie on the line between their neighbours |
+| `g.glb()`, `g.gltf(uri)` | Writes a GLB, or JSON and a buffer |
+
+All other references get their new numbers, also those in extensions and animation pointers. An extension that the package doesn't know could count on the old ones, so these functions then fail with its name. If you know that it's safe, put the name into `known`.
+
+`gltf_pack` makes files smaller:
+
+| | |
+| --- | --- |
+| `gltf_pack.pack(mut g, how)` | Packs triangles, and swaps pictures. `how.meshes` is `Draco`, `Meshopt` or nothing |
+| `gltf_pack.unpack(mut g)` | Turns Draco and meshopt back into plain data, for programs that can't read them |
 
 Draco makes the smallest files. Meshopt unpacks several times faster and also packs morph targets, animations and skins, so with `Draco` these use meshopt. `How` also has the precision of each kind of attribute.
 
 Pictures come from your program, already compressed: `how.pictures` takes PNG, JPEG, WebP, AVIF and KTX2 files, and textures get the extension that they need. `blood_ktx2.ktx2_write()` puts blocks that you have into a KTX2 file, with Zstandard if you like.
 
-What `pack()` had to leave alone is in `m.notes`.
+What `pack()` had to leave alone is in `g.notes`.
+
+## Drawing files
+
+`gltf_plan.plan(json)` turns the JSON of a file into one list of numbers: nodes, draws, materials, textures, animations, and which bytes of the file the GPU needs. [docs/plan.md](docs/plan.md) describes it.
 
 ## WebAssembly and C
 
