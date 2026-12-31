@@ -27,6 +27,8 @@ struct Maker {
     pen: Pen, price: [f32; 1025], care: Care
     /// how many squared differences a bit is worth, and how much of a rough comparison
     lambda: f32, rough: f32
+    /// how much more differences in colour count
+    weight: f32
     /// for lossless pictures nothing may be changed, and only bits count
     exact: bool
     // what coefficients cost: sizes up to 3, and what comes on top
@@ -91,24 +93,32 @@ fn Maker.fit_class(mut m: Maker, g: Shared, p: u64, tx: u64, kind: u64, class: u
     let weigh = (p * 19 + tx) * COEFS
     let (dc, ac) = (m.t.steps[p][0].to_f32(), m.t.steps[p][1].to_f32())
     let zero_at = AT_ALL_ZERO + (size * 13 + around) * 2
-    let lam = m.lambda * 64.0
+    let lam = m.lambda * (if p > 0 { 64.0 / m.weight } else { 64.0 })
     // how large they are in steps
     let (by, half) = (allf(1.0 / ac), allf(0.5))
+    // the last column with something in it
+    let far_x: u64 = 0
     for x in 0..w {
         let y: u64 = 0
+        let here = all32(0)
         while y < h {
             let i = x * COLUMN + y
             let v = std.simd.f32x8.abs(std.simd.f32x8.load_slice(m.f[..], i)) * by
             if weighted { let o = [0.0f32; 8]; for k in 0..8u64 { o[k] = 32.0 / g.weights[weigh + i + k].to_f32() }; v = v * std.simd.f32x8.from_array(o) }
-            std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(v + half), mut m.q[..], i)
+            let whole = std.simd.f32x8.to_i32(v + half)
+            std.simd.i32x8.store_slice(whole, mut m.q[..], i)
+            here = here | whole
             y += 8
         }
+        if std.simd.i32x8.reduce_add(here) != 0 { far_x = x + 1 }
     }
     let dc_now = if weighted { ((m.t.steps[p][0] * g.weights[weigh].to_u32() + 16) >> 5).to_f32() } else { dc }
     m.q[0] = (std.f32.abs(m.f[0]) / dc_now + 0.5).to_i32()
     let from = g.scan_at[class * 19 + tx]
     let scan = g.scans[from..from + w * h]
+    // the scan goes by diagonals, so with few columns the search can start early
     let c = w * h
+    if far_x == 0 && m.q[0] == 0 { c = 0 } else if class == 0 && far_x + h < w { c = least(c, (far_x + h) * (far_x + h) / 2 + far_x + h) }
     while c > 0 && m.q[scan[c - 1].to_u64()] == 0 { c -= 1 }
     let none = lam * m.cost(zero_at, 2, 1)
     if c == 0 { return (none / 64.0, 0) }

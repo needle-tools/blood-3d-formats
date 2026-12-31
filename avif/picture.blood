@@ -253,8 +253,9 @@ struct Plan { q: i32, care: Care, filters: u32, tile_pixels: u64 }
 /// Codes a picture. `from` has its planes, with some pixels more on the right and below, up to whole blocks of 8
 fn code(from: [Plane; 3], s: Sequence, plan: Plan) -> Vec<u8> needs { std.tasks.Tasks } {
     let f = Frame.plain(s.width, s.height)
-    f.q = plan.q
+    f.q = plan.q; let less = 0 - lo(8, f.q - 1); f.q_dc[1] = less; f.q_dc[2] = less; f.q_ac[1] = less; f.q_ac[2] = less
     f.find_lossless()
+    if !f.all_lossless { f.matrices = [4u32; 3] }
     f.select_tx = !f.all_lossless
     f.cdef_on = s.cdef && !f.all_lossless
     f.damping = 3 + within(f.q >> 6, 0, 3)

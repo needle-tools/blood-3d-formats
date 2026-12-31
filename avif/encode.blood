@@ -196,7 +196,7 @@ fn Maker.piece(mut m: Maker, g: Shared, b: Block, p: u64, tx: u64, row: u64, col
         m.parts.push(Bunch { p, tx, kind, around, sign, count, from: m.levels.len(), b_mode: mode })
         for i in 0..count { m.levels.push(m.now[i & 1023]) }
     }
-    good + (if m.exact { 0.0 } else { sum32(whole).to_f32() })
+    (good + (if m.exact { 0.0 } else { sum32(whole).to_f32() })) * (if p > 0 { m.weight } else { 1.0 })
 }
 /// The types to try for the transforms of brightness
 @overflow(wrap)
@@ -619,7 +619,7 @@ fn write_tile(g: Shared, from: [Plane; 3], care: Care, row: u64, col: u64) -> Wr
     t.set_steps(g, g.f.q)
     let step = t.steps[0][1].to_f32() / 8.0
     let exact = g.f.all_lossless
-    let m = Maker { t, src, pen: Pen { ops: [] }, price: prices(), care, lambda: if exact { 1.0 } else { 0.18 * step * step }, rough: if exact { 1.0 } else { 0.5 * step }, exact, base: [0.0f32; 1680], more: [0.0f32; 2184], half: [[allf(0.0); 32]; 8], work: [allf(0.0); 64], left: [0i16; 4096], f: [0.0f32; 1304], q: [0i32; 1304], now: [0i32; 1024], best: [0i32; 1024], parts: [], levels: [], any: false, zero_bits: 0.0, nodes: [], leaves: [], kept: Vec.filled(5 * 12288, 0i16) }
+    let m = Maker { t, src, pen: Pen { ops: [] }, price: prices(), care, lambda: if exact { 1.0 } else { 0.18 * step * step }, rough: if exact { 1.0 } else { 0.5 * step }, weight: if exact { 1.0 } else { step * step * 64.0 / (t.steps[1][1] * t.steps[1][1]).to_f32() }, exact, base: [0.0f32; 1680], more: [0.0f32; 2184], half: [[allf(0.0); 32]; 8], work: [allf(0.0); 64], left: [0i16; 4096], f: [0.0f32; 1304], q: [0i32; 1304], now: [0i32; 1024], best: [0i32; 1024], parts: [], levels: [], any: false, zero_bits: 0.0, nodes: [], leaves: [], kept: Vec.filled(5 * 12288, 0i16) }
     m.run(g)
     let px: [Vec<i16>; 3] = [[], [], []]
     let tx: [Vec<u8>; 2] = [[], []]
