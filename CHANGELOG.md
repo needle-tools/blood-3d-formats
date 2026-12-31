@@ -9,6 +9,8 @@
 - `edited()` changes the JSON of a file by path, and leaves everything else in it as it was.
 - Encoders for Draco, meshopt and Zstandard, in the packages `blood_draco`, `blood_meshopt` and `blood_zstd`.
 - `ktx2_write()` puts compressed textures into KTX2 files, with mipmaps, cube maps and Zstandard.
+- `exr_write()` and `hdr_write()` make OpenEXR and Radiance files from floats or half floats, OpenEXR in every compression that can be read.
+- `blood_etc2` makes ETC2 and EAC textures from pixels, in all modes and with three levels of effort, and reads them back.
 - `blood_exr` and `blood_hdr` read whole files as floats or half floats, on all processor cores. OpenEXR files can have tiles and every compression, now also PXR24, B44 and DWA. The lines of Radiance files can be in any order.
 
 ## 2026-12-29 – HDR textures and cube maps in KTX2

@@ -68,8 +68,9 @@ Files and compression:
 | `blood_png` | [`png/`](png) | The rows of PNG files |
 | `blood_webp` | [`webp/`](webp) | Lossy and lossless WebP, with alpha |
 | `blood_ktx2` | [`ktx2/`](ktx2) | KTX2 with UASTC, ETC1S, HDR, cube maps and prefiltered environments, as blocks for the GPU or as pixels. Also writes KTX2 files |
-| `blood_hdr` | [`hdr/`](hdr) | Radiance HDR: scan lines for a GPU, or whole files as floats or half floats |
-| `blood_exr` | [`exr/`](exr) | OpenEXR: single chunks, or whole files with scan lines or tiles in every compression, as floats or half floats |
+| `blood_hdr` | [`hdr/`](hdr) | Radiance HDR: scan lines for a GPU, or whole files as floats or half floats, in both directions |
+| `blood_exr` | [`exr/`](exr) | OpenEXR: single chunks, or whole files with scan lines or tiles in every compression, as floats or half floats. Writes scan lines in the same compressions |
+| `blood_etc2` | [`etc2/`](etc2) | ETC2 and EAC textures: blocks from pixels and back, as RGB, RGBA, R11 and RG11 |
 | `blood_draco` | [`draco/`](draco) | `KHR_draco_mesh_compression`: an encoder, and a decoder that gives the same values as Google's |
 | `blood_meshopt` | [`meshopt/`](meshopt) | `EXT_meshopt_compression` and `KHR_meshopt_compression`, in both directions |
 | `blood_deflate` | [`deflate/`](deflate) | deflate and zlib, for PNG, OpenEXR and KTX2 |
@@ -106,8 +107,9 @@ For ordinary pixels, use Blood's own `image` package: it reads and writes JPEG a
 | ↳ ETC1S | in KTX2 | RGBA | BC7, ETC2 | – | |
 | ↳ UASTC | in KTX2 | RGBA | BC7, ASTC | – | |
 | ↳ HDR: UASTC HDR and ASTC HDR 4x4, BC6H | in KTX2 | Half floats | BC6H, ASTC HDR, RGB9E5 | – | |
-| Radiance HDR | Environments, outside glTF | `blood_hdr`: floats, half floats | `blood_hdr`: RGBE rows | – | |
-| OpenEXR | Environments, outside glTF | `blood_exr`: floats, half floats | `blood_exr`: single chunks | – | Several parts, deep pixels |
+| ↳ ETC2, EAC | in KTX2 | `blood_etc2` | As it is | `blood_etc2` | Signed EAC, 1-bit alpha |
+| Radiance HDR | Environments, outside glTF | `blood_hdr`: floats, half floats | `blood_hdr`: RGBE rows | `blood_hdr` | |
+| OpenEXR | Environments, outside glTF | `blood_exr`: floats, half floats | `blood_exr`: single chunks | `blood_exr` | Several parts, deep pixels. Writing tiles |
 | Zstandard | in KTX2 | `blood_zstd` | | `blood_zstd` | |
 | deflate, zlib | in PNG, OpenEXR and KTX2 | `blood_deflate` | | Blood's `std.compress` | |
 
@@ -141,6 +143,7 @@ Most folders have a `cabi` package that exports their functions. `./build.sh` bu
 | `draco.wasm` | 164 KB | 62 KB |
 | `webp.wasm` | 148 KB | 53 KB |
 | `jpeg.wasm` | 50 KB | 19 KB |
+| `etc2.wasm` | 47 KB | 15 KB |
 | `meshopt.wasm` | 38 KB | 11 KB |
 | `png.wasm` | 29 KB | 12 KB |
 | `exr.wasm` | 22 KB | 9 KB |
@@ -163,7 +166,7 @@ On an M2 Max, in the browser:
 ## Limits
 
 - Draco files can hold triangles, but no strips.
-- `ktx2_write()` doesn't encode pixels: it takes finished BC7, ASTC, ETC2, UASTC, ETC1S or BC6H data.
+- `ktx2_write()` doesn't encode pixels: it takes finished BC7, ASTC, ETC2, UASTC, ETC1S or BC6H data. `blood_etc2` makes the ETC2 blocks.
 - `pack()` only packs triangles, and rounds their numbers to the precision in `How`.
 - OpenEXR files with several parts or deep pixels aren't read, nor those without channels named R, G and B. `exr.wasm` only decodes single chunks, without PXR24, B44 and DWA.
 - The layout of the plan can change between versions. Word 0 is its version.
