@@ -169,19 +169,24 @@ fn Input.planes(n: Input, how: How, alpha: bool, mono: bool, sx: u32, sy: u32) -
 fn flat(p: Plane, w: u64, h: u64, v: i16) -> bool { for y in 0..h { for x in p.px[p.at + y * p.stride..p.at + y * p.stride + w] { if x != v { return false } } }; true }
 /// How long to look, for each effort
 fn care_for(effort: u32) -> (Care, u32) {
-    if effort > 999 {
-        let d = [0u32; 9]
-        let v = effort
-        for i in 0..9u64 { d[8 - i] = v % 10; v = v / 10 }
-        return (Care { tries: d[1].to_u64(), fine: d[2] > 0, filters: d[3] > 0, deeper: d[4].to_u64(), types: d[5].to_u64(), halves: d[6] > 0, thirds: d[6] > 1, tries_uv: d[7].to_u64() }, d[8])
-    }
-    if effort == 0 { (Care { tries: 1, fine: false, filters: false, deeper: 0, types: 1, halves: false, thirds: false, tries_uv: 1 }, 0) }
-    else if effort == 1 { (Care { tries: 1, fine: true, filters: false, deeper: 0, types: 2, halves: false, thirds: false, tries_uv: 1 }, 0) }
-    else if effort == 2 { (Care { tries: 2, fine: true, filters: true, deeper: 1, types: 2, halves: false, thirds: false, tries_uv: 1 }, 1) }
-    else if effort == 3 { (Care { tries: 2, fine: true, filters: true, deeper: 1, types: 3, halves: true, thirds: false, tries_uv: 1 }, 1) }
-    else if effort == 4 { (Care { tries: 3, fine: true, filters: true, deeper: 1, types: 5, halves: true, thirds: true, tries_uv: 2 }, 2) }
-    else if effort == 5 { (Care { tries: 4, fine: true, filters: true, deeper: 2, types: 7, halves: true, thirds: true, tries_uv: 3 }, 2) }
-    else { (Care { tries: 8, fine: true, filters: true, deeper: 2, types: 7, halves: true, thirds: true, tries_uv: 5 }, 2) }
+    let all = [
+        Care { tries: 1, fine: false, filters: false, deeper: 0, types: 1, halves: false, thirds: false, quick: true, tries_uv: 1 }
+        Care { tries: 1, fine: true, filters: false, deeper: 0, types: 2, halves: false, thirds: false, quick: true, tries_uv: 1 }
+        Care { tries: 2, fine: true, filters: true, deeper: 1, types: 2, halves: false, thirds: false, quick: true, tries_uv: 1 }
+        Care { tries: 2, fine: true, filters: true, deeper: 1, types: 2, halves: true, thirds: false, quick: true, tries_uv: 1 }
+        Care { tries: 3, fine: true, filters: true, deeper: 1, types: 3, halves: true, thirds: true, quick: true, tries_uv: 2 }
+        Care { tries: 4, fine: true, filters: true, deeper: 2, types: 5, halves: true, thirds: true, quick: true, tries_uv: 3 }
+        Care { tries: 8, fine: true, filters: true, deeper: 2, types: 7, halves: true, thirds: true, quick: false, tries_uv: 5 }
+    ]
+    let i = if effort > 6 { 6u64 } else { effort.to_u64() }
+    (all[i], [0u32, 0, 1, 1, 2, 2, 2][i])
+}
+/// The quantizer for a quality. The numbers are chosen so that pictures look about as good as those of avifenc with the same number
+fn step_for(quality: u32) -> i32 {
+    let at = [255i32, 171, 159, 137, 114, 85, 57, 40, 27, 11, 1]
+    let q = if quality > 99 { 99u64 } else { quality.to_u64() }
+    let (a, b) = (at[q / 10], at[q / 10 + 1])
+    a + (b - a) * (q % 10).to_i32() / 10
 }
 fn How.make(how: How, n: Input, clear: bool) -> Vec<u8> needs { std.tasks.Tasks } {
     let how = how
@@ -193,7 +198,7 @@ fn How.make(how: How, n: Input, clear: bool) -> Vec<u8> needs { std.tasks.Tasks 
     let mid = (1u32 << (how.depth - 1)).to_i16()
     let mono = !how.lossless && flat(p[1], uw, uh, mid) && flat(p[2], uw, uh, mid)
     let (care, filters) = care_for(how.effort)
-    let q = if how.lossless { 0i32 } else { within(((100 - lo(how.quality.to_i32(), 100)) * 255 + 50) / 100, 1, 255) }
+    let q = if how.lossless { 0i32 } else { step_for(how.quality) }
     let plan = Plan { q, care, filters, tile_pixels: 1u64 << 19 }
     let s = Sequence { profile: if how.depth == 12 { 2 } else if how.full_colour && !mono { 1 } else { 0 }, width: n.w.to_u32(), height: n.h.to_u32(), short: true, width_bits: 0, height_bits: 0, frame_ids: false, id_step_bits: 0, id_bits: 0, order: false, order_bits: 0, screen: 2, whole_vectors: 2, clock: false, even: false, time_bits: 0, removal_bits: 0, points: [], timed: [], big_blocks: false, filter_intra: true, edge_filter: true, superres: false, cdef: !how.lossless, restoration: false, grain: false, separate: false, depth: how.depth, mono, primaries: how.primaries, transfer: how.transfer, matrix: how.matrix, full: true, half_x: !how.full_colour, half_y: !how.full_colour, position: 0 }
     let main = code(p, s, plan)

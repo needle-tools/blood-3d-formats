@@ -11,6 +11,8 @@ struct Care {
     deeper: u64, types: u64
     /// blocks that are halved, and those that are cut into three or four
     halves: bool, thirds: bool
+    /// leaves out what rarely helps
+    quick: bool
     /// how many ways for colour are tried out, beside the one that follows brightness
     tries_uv: u64
 }

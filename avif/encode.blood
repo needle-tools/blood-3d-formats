@@ -50,34 +50,43 @@ fn differ(a: [i16], b: [i16], at: u64, stride: u64, w: u64, h: u64, depth: u32) 
     sum32(sum).to_f32() * (1u32 << (depth - 8)).to_f32() * 0.125
 }
 
-/// What is known around a block, to try something else
+/// What is known around a block, to try something else. For each of up to 16 places above and to the left: how it's predicted, and so on
 @derive(Copy)
-struct Around { up: [[u8; 16]; 8], left: [[u8; 16]; 8], done: [[u64; 36]; 3] }
-@overflow(wrap)
-fn Tile.keep(t: Tile, r: u64, c: u64) -> Around {
-    let a = Around { up: [[0u8; 16]; 8], left: [[0u8; 16]; 8], done: t.done }
-    let n = least(16, t.up_mode.len() - c)
-    for i in 0..n { a.up[0][i] = t.up_mode[c + i]; a.up[1][i] = t.up_mode_uv[c + i]; a.up[2][i] = t.up_skip[c + i]; a.up[3][i] = t.up_size[c + i]; a.up[4][i] = t.up_tx[c + i] }
-    // colour can start one place earlier
-    for p in 0..3u64 { for i in 0..n { a.up[5 + p][i] = t.up_level[p][(if p > 0 { c / 2 } else { c }) + i] } }
-    for i in 0..16u64 {
-        let k = (r + i) & 31
-        a.left[0][i] = t.left_mode[k]; a.left[1][i] = t.left_mode_uv[k]; a.left[2][i] = t.left_skip[k]; a.left[3][i] = t.left_size[k]; a.left[4][i] = t.left_tx[k]
-        for p in 0..3u64 { a.left[5 + p][i] = t.left_level[p][((if p > 0 { r / 2 } else { r }) + i) & 31] }
+struct Around { up: [u64; 16], left: [u64; 16], done: [[u64; 16]; 3] }
+@inline(always) @overflow(wrap)
+fn Tile.keep(t: Tile, g: Shared, r: u64, c: u64, w4: u64, h4: u64) -> Around {
+    let (half, sy) = (g.sx == 1, g.sy)
+    let a = Around { up: [0u64; 16], left: [0u64; 16], done: [[0u64; 16]; 3] }
+    // colour has half as many places, or as many
+    for i in 0..w4 {
+        let (o, u) = (c + i, (c >> 1) + i)
+        a.up[i & 15] = t.up_mode[o].to_u64() | (t.up_mode_uv[o].to_u64() << 8) | (t.up_skip[o].to_u64() << 16) | (t.up_size[o].to_u64() << 24) | (t.up_tx[o].to_u64() << 32) | (t.up_level[0][o].to_u64() << 40) | (t.up_level[1][if half { u } else { o }].to_u64() << 48) | (t.up_level[2][if half { u } else { o }].to_u64() << 56)
+    }
+    for i in 0..h4 {
+        let (o, u) = ((r + i) & 31, ((r >> sy) + i) & 31)
+        a.left[i & 15] = t.left_mode[o].to_u64() | (t.left_mode_uv[o].to_u64() << 8) | (t.left_skip[o].to_u64() << 16) | (t.left_size[o].to_u64() << 24) | (t.left_tx[o].to_u64() << 32) | (t.left_level[0][o].to_u64() << 40) | (t.left_level[1][u].to_u64() << 48) | (t.left_level[2][u].to_u64() << 56)
+        a.done[0][i & 15] = t.done[0][(r & 15) + 1 + i]
+        a.done[1][i & 15] = t.done[1][((r & 15) >> sy) + 1 + i]
+        a.done[2][i & 15] = t.done[2][((r & 15) >> sy) + 1 + i]
     }
     a
 }
-@overflow(wrap)
-fn Tile.back(mut t: Tile, a: Around, r: u64, c: u64) {
-    let n = least(16, t.up_mode.len() - c)
-    for i in 0..n { t.up_mode[c + i] = a.up[0][i]; t.up_mode_uv[c + i] = a.up[1][i]; t.up_skip[c + i] = a.up[2][i]; t.up_size[c + i] = a.up[3][i]; t.up_tx[c + i] = a.up[4][i] }
-    for p in 0..3u64 { for i in 0..n { t.up_level[p][(if p > 0 { c / 2 } else { c }) + i] = a.up[5 + p][i] } }
-    for i in 0..16u64 {
-        let k = (r + i) & 31
-        t.left_mode[k] = a.left[0][i]; t.left_mode_uv[k] = a.left[1][i]; t.left_skip[k] = a.left[2][i]; t.left_size[k] = a.left[3][i]; t.left_tx[k] = a.left[4][i]
-        for p in 0..3u64 { t.left_level[p][((if p > 0 { r / 2 } else { r }) + i) & 31] = a.left[5 + p][i] }
+@inline(always) @overflow(wrap)
+fn Tile.back(mut t: Tile, g: Shared, a: Around, r: u64, c: u64, w4: u64, h4: u64) {
+    let (half, sy) = (g.sx == 1, g.sy)
+    for i in 0..w4 {
+        let (o, u, v) = (c + i, (c >> 1) + i, a.up[i & 15])
+        t.up_mode[o] = (v & 255).to_u8(); t.up_mode_uv[o] = ((v >> 8) & 255).to_u8(); t.up_skip[o] = ((v >> 16) & 255).to_u8(); t.up_size[o] = ((v >> 24) & 255).to_u8(); t.up_tx[o] = ((v >> 32) & 255).to_u8(); t.up_level[0][o] = ((v >> 40) & 255).to_u8()
+        t.up_level[1][if half { u } else { o }] = ((v >> 48) & 255).to_u8(); t.up_level[2][if half { u } else { o }] = (v >> 56).to_u8()
     }
-    t.done = a.done
+    for i in 0..h4 {
+        let (o, u, v) = ((r + i) & 31, ((r >> sy) + i) & 31, a.left[i & 15])
+        t.left_mode[o] = (v & 255).to_u8(); t.left_mode_uv[o] = ((v >> 8) & 255).to_u8(); t.left_skip[o] = ((v >> 16) & 255).to_u8(); t.left_size[o] = ((v >> 24) & 255).to_u8(); t.left_tx[o] = ((v >> 32) & 255).to_u8(); t.left_level[0][o] = ((v >> 40) & 255).to_u8()
+        t.left_level[1][u] = ((v >> 48) & 255).to_u8(); t.left_level[2][u] = (v >> 56).to_u8()
+        t.done[0][(r & 15) + 1 + i] = a.done[0][i & 15]
+        t.done[1][((r & 15) >> sy) + 1 + i] = a.done[1][i & 15]
+        t.done[2][((r & 15) >> sy) + 1 + i] = a.done[2][i & 15]
+    }
 }
 
 /// The blocks that a block is cut into: rows and columns from its start, and sizes
@@ -310,7 +319,7 @@ fn Maker.leaf(mut m: Maker, g: Shared, r: u64, c: u64, size: u64, limit: f32) ->
     let (w4, h4) = (b.w4, b.h4)
     // only 4x4 pixels at a time are predicted if it's lossless. Their first ones have to do for the comparison
     let (tw, th) = (1u64 << TX_W_LOG2[MAX_TX[size].to_u64()].to_u32() >> 2, 1u64 << TX_H_LOG2[MAX_TX[size].to_u64()].to_u32() >> 2)
-    let start = m.t.keep(r, c)
+    let start = m.t.keep(g, r, c, b.w4, b.h4)
     let at = r * 4 * m.t.stride[0] + c * 4
     let (seen_w, seen_h) = (least(tw, m.t.cols - c) * 4, least(th, m.t.rows - r) * 4)
     // all ways of predicting, compared roughly
@@ -327,7 +336,7 @@ fn Maker.leaf(mut m: Maker, g: Shared, r: u64, c: u64, size: u64, limit: f32) ->
             for _ in 0..if m.care.tries > 3 { 3u64 } else { 2u64 } {
                 let k: u64 = 0
                 for i in 1..9u64 { if base[i] < 1.0e29 && (k == 0 || base[i] < base[k]) { k = i } }
-                if k == 0 || base[k] > list[0].0 * 1.3 { break }
+                if k == 0 || base[k] > list[0].0 * 1.15 { break }
                 base[k] = 1.0e30
                 for d in [-3i32, -2, -1, 1, 2, 3] { which[n] = (k, d, 5); n += 1 }
             }
@@ -363,7 +372,7 @@ fn Maker.leaf(mut m: Maker, g: Shared, r: u64, c: u64, size: u64, limit: f32) ->
             if d > 0 { let next = SPLIT_TX[b.tx].to_u64(); if next == b.tx { break }; b.tx = next }
             let more = m.lambda * (bits + (if b.exact || size == 0 { 0.0 } else { m.cost(depth_place, depths, d.to_u32()) }))
             let types = [0u8; 16]
-            m.t.back(start, r, c)
+            m.t.back(g, start, r, c, b.w4, b.h4)
             let v = more + m.bright(g, b, mut types, false, false, best - more)
             if v < best { best = v; o.mode = b.mode; o.angle = b.angle; o.filter = b.filter; o.tx = b.tx; o.types = types }
             // splitting further only if it helped
@@ -371,7 +380,7 @@ fn Maker.leaf(mut m: Maker, g: Shared, r: u64, c: u64, size: u64, limit: f32) ->
             before = v
         }
     }
-    m.t.back(start, r, c)
+    m.t.back(g, start, r, c, b.w4, b.h4)
     b.mode = o.mode
     b.angle = o.angle
     b.filter = o.filter
@@ -405,7 +414,7 @@ fn Maker.note_block(mut m: Maker, g: Shared, mut b: Block) {
 fn Maker.leaf_colour(mut m: Maker, g: Shared, b: Block) -> (f32, (u64, i32, [i32; 2])) {
     let b = b
     let (r, c) = (b.row, b.col)
-    let start = m.t.keep(r, c)
+    let start = m.t.keep(g, r, c, b.w4, b.h4)
     let (any, zeros) = (m.any, m.zero_bits)
     let tx = colour_tx(g, b)
     let (row, col) = (r >> g.sy, c >> g.sx)
@@ -436,19 +445,19 @@ fn Maker.leaf_colour(mut m: Maker, g: Shared, b: Block) -> (f32, (u64, i32, [i32
         b.alpha = [0i32; 2]
         if i == tries {
             if !follows(g, b) { break }
-            m.t.back(start, r, c)
+            m.t.back(g, start, r, c, b.w4, b.h4)
             b.alpha = m.find_follow(g, b)
             if b.alpha[0] == 0 && b.alpha[1] == 0 { break }
             b.mode_uv = 13
             b.angle_uv = 0
         } else { if list[i].0 > 1.0e29 { break }; b.mode_uv = list[i].1; b.angle_uv = list[i].2 }
-        m.t.back(start, r, c)
+        m.t.back(g, start, r, c, b.w4, b.h4)
         let v = m.lambda * m.colour_bits(g, b)
         v += m.colour(g, b, 1, false, best - v)
         if v < best { v += m.colour(g, b, 2, false, best - v) }
         if v < best { best = v; o = (b.mode_uv, b.angle_uv, b.alpha) }
     }
-    m.t.back(start, r, c)
+    m.t.back(g, start, r, c, b.w4, b.h4)
     m.any = any
     m.zero_bits = zeros
     b.mode_uv = o.0
@@ -482,9 +491,11 @@ fn Maker.tree(mut m: Maker, g: Shared, r: u64, c: u64, size: u64, limit: f32) ->
     let n = 1u64 << log
     let half = n >> 1
     let (has_rows, has_cols) = (r + half < m.t.rows, c + half < m.t.cols)
-    let start = m.t.keep(r, c)
+    let start = m.t.keep(g, r, c, n, n)
     let place = m.t.split_at(r, c, most(log.to_u64(), 1).to_u32())
     let (best, node, last) = (limit, 0u64, false)
+    // what it costs as a whole and in four
+    let (as_one, as_four, empty) = (1.0e30f32, 1.0e30f32, false)
     let after = start
     for round in 0..10u64 {
         // whole, in four, in two, in three, in four strips
@@ -497,6 +508,9 @@ fn Maker.tree(mut m: Maker, g: Shared, r: u64, c: u64, size: u64, limit: f32) ->
         if kind != 3 && kind > 0 && has_rows && has_cols && !m.care.halves { break }
         if kind > 3 && (!m.care.thirds || log < 2) { break }
         if kind > 7 && log > 4 { break }
+        // nothing gets better by cutting it if there's nothing left but the prediction, and halves only help if whole and four are close
+        if empty && m.care.quick { break }
+        if kind > 0 && kind != 3 && m.care.quick && as_one < 1.0e29 && as_four < 1.0e29 && (as_one > as_four * 1.15 || as_four > as_one * 1.15) { break }
         let sub = SUBSIZE[kind * 22 + size].to_u64()
         if sub > 21 { continue }
         // 4:2:2 has no colour for some shapes
@@ -506,7 +520,7 @@ fn Maker.tree(mut m: Maker, g: Shared, r: u64, c: u64, size: u64, limit: f32) ->
         v = v * m.lambda
         if v >= best { continue }
         if last { m.pixels(g, r, c, n, false); last = false }
-        m.t.back(start, r, c)
+        m.t.back(g, start, r, c, n, n)
         let now = Node { kind, at: [0u64; 4] }
         let parts = cuts(kind, size)
         for i in 0..4u64 {
@@ -521,18 +535,19 @@ fn Maker.tree(mut m: Maker, g: Shared, r: u64, c: u64, size: u64, limit: f32) ->
             now.at[i] = id
             if v >= best { break }
         }
+        if kind == 0 { as_one = v; empty = !m.any } else if kind == 3 { as_four = v }
         if v < best {
             best = v
             m.nodes.push(now)
             node = m.nodes.len() - 1
-            after = m.t.keep(r, c)
+            after = m.t.keep(g, r, c, n, n)
             last = true
         }
     }
     // nothing was better than the limit
     if m.nodes.len() == 0 || best >= limit { return (1.0e30, 0) }
     if !last { m.pixels(g, r, c, n, true) }
-    m.t.back(after, r, c)
+    m.t.back(g, after, r, c, n, n)
     (best, node)
 }
 /// Writes a square as it was decided
@@ -638,9 +653,9 @@ fn Maker.run(mut m: Maker, g: Shared) {
             m.refresh()
             m.nodes = []
             m.leaves = []
-            let start = m.t.keep(r, c)
+            let start = m.t.keep(g, r, c, 16, 16)
             let (_, node) = m.tree(g, r, c, 12, 1.0e30)
-            m.t.back(start, r, c)
+            m.t.back(g, start, r, c, 16, 16)
             m.t.clear_done(g, r, c, 16)
             m.put_tree(g, r, c, 12, node)
             c += 16
