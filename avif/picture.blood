@@ -125,7 +125,7 @@ fn push_part(mut to: Vec<u8>, kind: u32, x: [u8]) {
 /// Squared differences of two planes
 fn distance(a: Plane, b: Plane, w: u64, h: u64) -> u64 needs { std.tasks.Tasks } {
     let sums: Vec<u64> = Vec.filled((h + 63) / 64, 0u64)
-    std.tasks.par_for_chunks_mut(mut sums[..], 1) { k, mut part => for y in k * 64..least(h, k * 64 + 64) { part[0] += row_distance(a.px[a.at + y * a.stride..a.at + y * a.stride + w], b.px[b.at + y * b.stride..b.at + y * b.stride + w]) } }
+    each_part(mut sums[..], 1) { k, mut part => for y in k * 64..least(h, k * 64 + 64) { part[0] += row_distance(a.px[a.at + y * a.stride..a.at + y * a.stride + w], b.px[b.at + y * b.stride..b.at + y * b.stride + w]) } }
     let all = 0u64
     for v in sums { all += v }
     all
@@ -206,7 +206,7 @@ fn choose_dering(mut p: Picture, mut g: Shared, from: [Plane; 3], care: u32) nee
         let now = p.dering(g)
         for part in 0..2u64 {
             let sums: Vec<u64> = Vec.filled(n, 0u64)
-            std.tasks.par_for_chunks_mut(mut sums[..], wide_) { r, mut line =>
+            each_part(mut sums[..], wide_) { r, mut line =>
                 for i in if part == 0 { 0..1u64 } else { 1..g.planes } {
                     let (sx, sy) = if i > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
                     let (w, h) = seen(g, i)
@@ -272,7 +272,7 @@ fn code(from: [Plane; 3], s: Sequence, plan: Plan) -> Vec<u8> needs { std.tasks.
     let cols = g.f.tile_cols.len() - 1
     let which = Vec.with_capacity(cols * (g.f.tile_rows.len() - 1))
     for i in 0..cols * (g.f.tile_rows.len() - 1) { which.push(i) }
-    let tiles = std.tasks.par_map_dynamic(which, 1) { i => write_tile(g, from, plan.care, i / cols, i % cols) }
+    let tiles = each(which) { i => write_tile(g, from, plan.care, i / cols, i % cols) }
     if !g.f.all_lossless {
         let p = Picture.new(g)
         for t in tiles { p.add(g, t.done) }
@@ -281,7 +281,7 @@ fn code(from: [Plane; 3], s: Sequence, plan: Plan) -> Vec<u8> needs { std.tasks.
         for t in mut tiles { let wide_ = (t.done.cols + 31) >> 5 << 1; for y in 0..(t.done.rows + 15) >> 4 { for x in 0..(t.done.cols + 15) >> 4 { t.done.cdef[y * wide_ + x] = p.cdef[((t.done.row0 >> 4) + y) * ((p.cols + 15) >> 4) + (t.done.col0 >> 4) + x] } } }
     }
     let bits = g.f.cdef_bits
-    let coded = std.tasks.par_map_dynamic(tiles, 1) { t =>
+    let coded = each(tiles) { t =>
         let c = Coder.new()
         for o in t.ops {
             if o >> 31 == 0 { c.add(o); continue }

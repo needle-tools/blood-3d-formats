@@ -1,0 +1,42 @@
+namespace blood_avif
+
+// Work is shared between threads here. WebAssembly (3) has only one, and the scopes of `std.tasks` don't build for it.
+
+/// Each part of `v` with its number
+@inline(always)
+fn each_part<T: std.Portable>(mut v: [T], size: u64, f: |u64, mut [T]| -> () from {}) needs { std.tasks.Tasks } {
+    if std.os.target_os() == 3u8 {
+        let k: u64 = 0
+        while k * size < v.len() { let end = least(v.len(), (k + 1) * size); f(k, mut v[k * size..end]); k += 1 }
+    } else { std.tasks.par_for_chunks_mut(mut v, size, f) }
+}
+/// What `f` makes of each thing, in the same order
+@inline(always)
+fn each<T: std.Shareable, U: std.Portable>(v: [T], f: |T| -> U from {}) -> Vec<U> needs { std.tasks.Tasks } {
+    if std.os.target_os() == 3u8 {
+        let out: Vec<U> = Vec.with_capacity(v.len())
+        for i in 0..v.len() { out.push(f(v[i])) }
+        out
+    } else { std.tasks.par_map_dynamic(v, 1, f) }
+}
+/// How many run at once
+fn hands() -> u64 needs { std.tasks.Tasks } { if std.os.target_os() == 3u8 { 1 } else { std.tasks.Tasks.width() } }
+
+// Nothing of this is called in WebAssembly
+fn never<T: ?Discard>() -> T { never<T>() }
+fn gone<T: ?Discard>(move v: T) { gone<T>(move v) }
+/// For WebAssembly, instead of `std.tasks.PoolTasks`, which doesn't build there. Nowhere else
+pub layer Alone: std.tasks.Tasks {
+    fn scope_enter(parent: std.tasks.CancelToken, max_concurrency: Option<u64>) -> std.tasks.ScopeFrame { never() }
+    fn scope_exit(frame: std.tasks.ScopeFrame) {}
+    fn token(frame: std.tasks.ScopeFrame) -> std.tasks.CancelToken { never() }
+    fn scope_context(next: Option<std.tasks.CancelToken>) -> std.tasks.CancelToken { never() }
+    fn fork(frame: std.tasks.ScopeFrame, job: || -> ()) -> std.tasks.Task<(), std.tasks.NoError> { never() }
+    fn join(task_id: u64, cell: std.tasks.TaskCell) {}
+    fn join_raw(move task: std.tasks.Task<(), std.tasks.NoError>) { gone(move task) }
+    fn cancel(token: std.tasks.CancelToken) {}
+    fn is_cancelled(token: std.tasks.CancelToken) -> bool { false }
+    fn yield_now(frame: std.tasks.ScopeFrame) -> u64 { 0 }
+    fn width() -> u64 { 1 }
+    fn carrier_limit() -> u64 { 1 }
+}

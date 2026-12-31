@@ -251,7 +251,7 @@ fn Picture.smooth_edges(mut p: Picture, g: Shared, only: u64) needs { std.tasks.
         let left = margin - start
         let size = lines * 4 * stride
         let last = start + p.p[i].high * stride
-        std.tasks.par_for_chunks_mut(mut p.p[i].px[start..last], size) { k, mut part =>
+        each_part(mut p.p[i].px[start..last], size) { k, mut part =>
             let row = k * lines
             let rows = if row < seen_h { least(part.len() / stride / 4, seen_h - row) } else { 0 }
             e.across(mut part, left, stride, row, rows)
@@ -259,7 +259,7 @@ fn Picture.smooth_edges(mut p: Picture, g: Shared, only: u64) needs { std.tasks.
         }
         // what touches two of these parts
         if seen_h > lines {
-            std.tasks.par_for_chunks_mut(mut p.p[i].px[start + size / 2..last], size) { k, mut part =>
+            each_part(mut p.p[i].px[start + size / 2..last], size) { k, mut part =>
                 if (k + 1) * lines < seen_h { e2.down(mut part, left + size / 2, stride, (k + 1) * lines) }
             }
         }
@@ -358,7 +358,7 @@ fn Picture.dering(p: Picture, g: Shared) -> [Plane; 3] needs { std.tasks.Tasks }
     let blocks = p.cols / 2
     // the directions of all blocks first, for brightness and colour
     let ways = Vec.filled(blocks * (p.rows / 2), (0u8, -1i32))
-    std.tasks.par_for_chunks_mut(mut ways[..], blocks * 8) { k, mut part =>
+    each_part(mut ways[..], blocks * 8) { k, mut part =>
         for i in 0..part.len() {
             let (r, c) = ((k * 8 + i / blocks) * 2, i % blocks * 2)
             let o = r * p.cols + c
@@ -378,7 +378,7 @@ fn Picture.dering(p: Picture, g: Shared) -> [Plane; 3] needs { std.tasks.Tasks }
         let start = at / stride * stride
         let left = at - start
         let lines = 64u64 >> sy
-        std.tasks.par_for_chunks_mut(mut to[i].px[start..start + from.high * stride], lines * stride) { k, mut part =>
+        each_part(mut to[i].px[start..start + from.high * stride], lines * stride) { k, mut part =>
             let (w, h) = (8u64 >> sx, 8u64 >> sy)
             for row in 0..part.len() / stride / h { for col in 0..blocks {
                 let (d, v) = ways[(k * 8 + row) * blocks + col]
@@ -405,7 +405,7 @@ fn Plane.widen(p: Plane, from: u64, wide: u64, high: u64, depth: u32) -> Plane n
     let err = (wide * step).to_i64() - (from << 14).to_i64()
     let start = ((0 - ((wide - from) << 13).to_i64() + (wide / 2).to_i64()) / wide.to_i64() + 128 - err / 2) & 16383
     let stride = to.stride
-    std.tasks.par_for_chunks_mut(mut to.px[to.at..], stride * 16) { k, mut part =>
+    each_part(mut to.px[to.at..], stride * 16) { k, mut part =>
         for y in 0..16u64 {
             let row = k * 16 + y
             if row >= high { break }
@@ -581,7 +581,7 @@ fn restore(clean: Plane, raw: Plane, units: Vec<Unit>, unit: u64, wide: u64, hig
     let lines = 64u64 >> sy
     let left = to.at % stride
     let start = to.at - left - up * stride
-    std.tasks.par_for_chunks_mut(mut to.px[start..start + (up + high) * stride], lines * stride) { k, mut part =>
+    each_part(mut to.px[start..start + (up + high) * stride], lines * stride) { k, mut part =>
         let top = (k * lines).to_i64() - up.to_i64()
         let (px, line) = window(clean, raw, top, top + lines.to_i64(), wide, high)
         let first = if k == 0 { up } else { 0 }

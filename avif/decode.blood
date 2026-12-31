@@ -13,10 +13,10 @@ fn Coded.decode(x: Coded, data: [u8], grain: bool) -> [Plane; 3] needs { std.tas
     let row: u64 = 0
     while row < g.f.tile_rows.len() - 1 {
         // as many rows as keep all threads busy
-        let more = least(g.f.tile_rows.len() - 1 - row, (std.tasks.Tasks.width() + across - 1) / across)
+        let more = least(g.f.tile_rows.len() - 1 - row, (hands() + across - 1) / across)
         let which = Vec.with_capacity(more * across)
         for i in 0..more * across { which.push(row * across + i) }
-        let done = std.tasks.par_map_dynamic(which, 1) { i =>
+        let done = each(which) { i =>
             read_tile(g, data[x.tiles[i].0..x.tiles[i].0 + x.tiles[i].1], i / across, i % across)
         }
         for d in done { if !d.good { fail broken("a tile") }; p.add(g, d) }

@@ -125,7 +125,7 @@ fn Input.planes(n: Input, how: How, alpha: bool, mono: bool, sx: u32, sy: u32) -
     // 16 rows at a time
     let parts = Vec.with_capacity(ch / 16 + 1)
     for i in 0..(ch + 15) / 16 { parts.push(i) }
-    let done = std.tasks.par_map_dynamic(parts, 1) { k =>
+    let done = each(parts) { k =>
         let rows = least(16, ch - k * 16)
         let (a, u, v) = (Vec.filled(cw * rows, 0i16), Vec.filled((cw >> sx) * (rows >> sy), 0i16), Vec.filled((cw >> sx) * (rows >> sy), 0i16))
         let o = Row.new(cw)

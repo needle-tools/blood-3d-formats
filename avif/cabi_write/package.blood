@@ -1,0 +1,9 @@
+/// `blood_avif.cabi_write`: writing AVIF for C and JavaScript. `avif_write.wasm` is made from it, so that pages that only show pictures load less.
+Package {
+    name: "blood_avif.cabi_write"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "blood_avif" }]
+    ffi: Ffi { symbols: ["avif_write", "avif_write_halves"] }
+}

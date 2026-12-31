@@ -92,7 +92,7 @@ fn add_grain(mut p: [Plane; 3], g: Shared, grain: Grain, identity: bool) needs {
         let left = at % stride
         let start = at - left
         let lines = 32u64 >> sy
-        std.tasks.par_for_chunks_mut(mut p[i].px[start..start + ph * stride], lines * stride) { k, mut part =>
+        each_part(mut p[i].px[start..start + ph * stride], lines * stride) { k, mut part =>
             let stripe = noise.stripe(grain, k, pw, w, sx, sy, center)
             let rows = part.len() / stride
             if grain.overlap && k > 0 {

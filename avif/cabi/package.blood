@@ -1,0 +1,9 @@
+/// `blood_avif.cabi`: `blood_avif` for C and JavaScript. `avif.wasm` is made from it.
+Package {
+    name: "blood_avif.cabi"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "blood_avif" }]
+    ffi: Ffi { symbols: ["avif_info", "avif_planes", "avif_pixels", "avif_halves"] }
+}

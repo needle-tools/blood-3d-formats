@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")" && here=$PWD; cd "$OLDPWD"
 mkdir -p "${1:-$here/wasm}" && out="$(cd "${1:-$here/wasm}" && pwd)"; [ $# = 0 ] || shift
-[ $# -gt 0 ] || set -- gltf jpeg png webp hdr exr deflate ktx2 draco meshopt KHR_gaussian_splatting EXT_lights_image_based
+[ $# -gt 0 ] || set -- gltf jpeg png webp hdr exr avif avif_write deflate ktx2 draco meshopt KHR_gaussian_splatting EXT_lights_image_based
 blood="${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}"
 # a cache of their own: with one that has been in use for a while, the same source can give other bytes
 db="$(mktemp -d)"; trap 'rm -rf "$db"' EXIT
@@ -15,7 +15,8 @@ jobs=()
 for n in "$@"; do
   case $n in
     gltf) one gltf gltf/cabi blood_gltf.cabi 3 ;;
-    jpeg|png|webp|hdr|exr|deflate|ktx2) one $n $n blood_$n.cabi 2 ;;
+    jpeg|png|webp|hdr|exr|avif|deflate|ktx2) one $n $n blood_$n.cabi 2 ;;
+    avif_write) one $n avif blood_avif.cabi_write 2 ;;
     draco|meshopt) one $n $n blood_$n.cabi 3 ;;
     KHR_gaussian_splatting) one $n $n blood_splats.cabi 3 ;;
     EXT_lights_image_based) one $n $n blood_image_light.cabi 3 ;;
