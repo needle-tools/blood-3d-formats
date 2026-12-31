@@ -1,0 +1,280 @@
+namespace blood_avif
+
+// Chooses the coefficients of a transform for writing: what they cost against what they are worth. The probabilities are those of coefficients.blood.
+
+/// How hard to look for the best way to write a picture
+@derive(Copy)
+struct Care {
+    /// the best few ways of predicting are tried out, of all that are compared roughly; angles in between, and predictions by filters
+    tries: u64, fine: bool, filters: bool
+    /// how often a block's transforms can be split, how many types are tried, and whether ones beside those of the block's direction
+    deeper: u64, types: u64
+    /// blocks that are halved, and those that are cut into three or four
+    halves: bool, thirds: bool
+    /// how many ways for colour are tried out, beside the one that follows brightness
+    tries_uv: u64
+}
+/// A transform that is going to be written
+@derive(Copy)
+struct Bunch { p: u64, tx: u64, kind: u64, around: u64, sign: u64, count: u64, from: u64, b_mode: u64 }
+
+/// A tile while it's written
+struct Maker {
+    /// has the pixels as they will be decoded, and what is known about the blocks before
+    t: Tile
+    /// what they should be, in the same places
+    src: [Vec<i16>; 3]
+    pen: Pen, price: [f32; 1025], care: Care
+    /// how many squared differences a bit is worth, and how much of a rough comparison
+    lambda: f32, rough: f32
+    /// for lossless pictures nothing may be changed, and only bits count
+    exact: bool
+    // what coefficients cost: sizes up to 3, and what comes on top
+    base: [f32; 1680], more: [f32; 2184]
+    left: [i16; 4096], f: [f32; 1304], q: [i32; 1304], now: [i32; 1024], best: [i32; 1024]
+    /// the transforms of a block that is written, and their coefficients
+    parts: Vec<Bunch>, levels: Vec<i32>
+    /// whether the block at hand has any coefficients, and the bits that said a transform has none
+    any: bool, zero_bits: f32
+    nodes: Vec<Node>, leaves: Vec<Choice>, kept: Vec<i16>
+}
+/// A block that is cut into others (`kind` 3, then `at` are nodes) or has leaves
+@derive(Copy)
+struct Node { kind: u64, at: [u64; 4] }
+/// Everything that is chosen for a block
+@derive(Copy)
+struct Choice { mode: u64, angle: i32, filter: u64, mode_uv: u64, angle_uv: i32, alpha: [i32; 2], tx: u64, types: [u8; 16] }
+
+/// Bits for a symbol
+@inline(always) @overflow(wrap)
+fn Maker.cost(m: Maker, at: u64, n: u32, k: u32) -> f32 {
+    let upper = if k == 0 { 32768 } else { m.t.c.p[(at + k.to_u64() - 1) & 8191].to_i32() }
+    let lower = if k == n - 1 { 0 } else { m.t.c.p[(at + k.to_u64()) & 8191].to_i32() }
+    m.price[((upper - lower) >> 5).to_u64()]
+}
+@overflow(wrap)
+fn Maker.refresh(mut m: Maker) {
+    for i in 0..420u64 { for k in 0..4u32 { m.base[i * 4 + k.to_u64()] = m.cost(AT_BASE + i * 4, 4, k) } }
+    for i in 0..168u64 {
+        let c = [m.cost(AT_MORE + i * 4, 4, 0), m.cost(AT_MORE + i * 4, 4, 1), m.cost(AT_MORE + i * 4, 4, 2), m.cost(AT_MORE + i * 4, 4, 3)]
+        for k in 0..12u64 { m.more[i * 13 + k] = c[3] * (k / 3).to_f32() + c[k % 3] }
+        m.more[i * 13 + 12] = c[3] * 4.0
+    }
+}
+/// Bits of a number that is written with as many zeros in front
+@inline(always) @overflow(wrap)
+fn long_bits(v: i32) -> f32 { (2 * (31 - v.to_u32().leading_zeros()) + 1).to_f32() }
+/// Bits for the type of a transform
+@overflow(wrap)
+fn Maker.type_bits(m: Maker, tx: u64, mode: u64, kind: u64) -> f32 {
+    let set = type_set(tx, false, false)
+    if set == 0 { return 0.0 }
+    let small = TX_SQR[tx].to_u64()
+    m.cost((if set == 1 { AT_TYPE_7 } else { AT_TYPE_5 }) + (small * 13 + mode) * 8, if set == 1 { 7 } else { 5 }, place_of(set, kind))
+}
+fn place_of(set: u64, kind: u64) -> u32 { for i in 0..16u64 { if TYPES_OF[set - 1][i].to_u64() == kind { return i.to_u32() } }; 0 }
+
+/// The levels that are the best for the coefficients in `f`: into `now`, in the order of the scan. Answers how much better than nothing that is, in squared differences of
+/// pixels with bits counted in (so it's below 0, if there are any), and how many coefficients there are up to the last. `extra` are bits for the type.
+fn Maker.fit(mut m: Maker, g: Shared, p: u64, tx: u64, kind: u64, around: u64, sign: u64, extra: f32) -> (f32, u64) {
+    let class = class_of(kind)
+    if class == 0 { m.fit_class(g, p, tx, kind, 0, around, sign, extra) } else if class == 1 { m.fit_class(g, p, tx, kind, 1, around, sign, extra) } else { m.fit_class(g, p, tx, kind, 2, around, sign, extra) }
+}
+@inline(always) @overflow(wrap)
+fn Maker.fit_class(mut m: Maker, g: Shared, p: u64, tx: u64, kind: u64, class: u64, around: u64, sign: u64, extra: f32) -> (f32, u64) {
+    let (w, h) = coded_size(tx)
+    let size = ((TX_SQR[tx].to_u64() + TX_SQR_UP[tx].to_u64()) + 1) >> 1
+    let colour: u64 = if p > 0 { 1 } else { 0 }
+    let weighted = g.weights.len() > 0 && kind < 9 && g.f.matrices[p] < 15
+    let weigh = (p * 19 + tx) * COEFS
+    let (dc, ac) = (m.t.steps[p][0].to_f32(), m.t.steps[p][1].to_f32())
+    let zero_at = AT_ALL_ZERO + (size * 13 + around) * 2
+    let lam = m.lambda * 64.0
+    // how large they are in steps
+    let (by, half) = (allf(1.0 / ac), allf(0.5))
+    for x in 0..w {
+        let y: u64 = 0
+        while y < h {
+            let i = x * COLUMN + y
+            let v = std.simd.f32x8.abs(std.simd.f32x8.load_slice(m.f[..], i)) * by
+            if weighted { let o = [0.0f32; 8]; for k in 0..8u64 { o[k] = 32.0 / g.weights[weigh + i + k].to_f32() }; v = v * std.simd.f32x8.from_array(o) }
+            std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(v + half), mut m.q[..], i)
+            y += 8
+        }
+    }
+    let dc_now = if weighted { ((m.t.steps[p][0] * g.weights[weigh].to_u32() + 16) >> 5).to_f32() } else { dc }
+    m.q[0] = (std.f32.abs(m.f[0]) / dc_now + 0.5).to_i32()
+    let from = g.scan_at[class * 19 + tx]
+    let scan = g.scans[from..from + w * h]
+    let c = w * h
+    while c > 0 && m.q[scan[c - 1].to_u64()] == 0 { c -= 1 }
+    let none = lam * m.cost(zero_at, 2, 1)
+    if c == 0 { return (none / 64.0, 0) }
+    let most_ = c
+    let shape = if class > 0 { 2 + class } else if TX_W_LOG2[tx] == TX_H_LOG2[tx] { 0 } else if TX_W_LOG2[tx] < TX_H_LOG2[tx] { 1 } else { 2 }
+    let base = g.base[shape * COEFS..(shape + 1) * COEFS]
+    let more = g.more[class * COEFS..(class + 1) * COEFS]
+    let at_base = (size * 2 + colour) * 42
+    let at_more = ((if size > 3 { 3 } else { size }) * 2 + colour) * 21
+    // what it costs to say where the last one is
+    let log = (w * h).trailing_zeros().to_u32() - 4
+    let flat: u64 = if class == 0 { 0 } else { 1 }
+    let ends = [AT_END_16 + (colour * 2 + flat) * 8, AT_END_32 + (colour * 2 + flat) * 8, AT_END_64 + (colour * 2 + flat) * 8, AT_END_128 + (colour * 2 + flat) * 8, AT_END_256 + (colour * 2 + flat) * 16, AT_END_512 + colour * 16, AT_END_1024 + colour * 16][log.to_u64()]
+    // the best so far for all coefficients from here on, and which one is the last then
+    let run = 1.0e30f32
+    let last = c
+    while c > 0 {
+        c -= 1
+        let i = scan[c].to_u64()
+        let q = m.q[i]
+        let mag = m.t.low[(i + 1) & 2047].to_u32() + m.t.low[(i + 36) & 2047].to_u32()
+        if class == 0 { mag += m.t.low[(i + 37) & 2047].to_u32() + m.t.low[(i + 2) & 2047].to_u32() + m.t.low[(i + 72) & 2047].to_u32() }
+        else if class == 1 { mag += m.t.low[(i + 72) & 2047].to_u32() + m.t.low[(i + 108) & 2047].to_u32() + m.t.low[(i + 144) & 2047].to_u32() }
+        else { mag += m.t.low[(i + 2) & 2047].to_u32() + m.t.low[(i + 3) & 2047].to_u32() + m.t.low[(i + 4) & 2047].to_u32() }
+        let x = (mag + 1) >> 1
+        x = (if x > 4 { 4 } else { x }) + base[i].to_u32()
+        if class == 0 && i == 0 { x = 0 }
+        let costs = (at_base + x.to_u64()) * 4
+        if q == 0 { m.now[c & 1023] = 0; run += lam * m.base[costs]; continue }
+        let a = std.f32.abs(m.f[i])
+        let step = if c == 0 { dc_now } else if weighted { ((m.t.steps[p][1] * g.weights[weigh + i].to_u32() + 16) >> 5).to_f32() } else { ac }
+        let sum = m.t.lev[(i + 1) & 2047].to_u32() + m.t.lev[(i + 36) & 2047].to_u32() + m.t.lev[(i + (if class == 0 { 37 } else if class == 1 { 72 } else { 2 })) & 2047].to_u32()
+        let on_top = (at_more + (if (sum + 1) >> 1 > 6 { 6 } else { (sum + 1) >> 1 }).to_u64() + (if i == 0 { 0 } else { more[i].to_u64() })) * 13
+        let below = m.f[i] < 0.0
+        let sign_bits = if c == 0 { m.cost(AT_DC_SIGN + (colour * 3 + sign) * 2, 2, if below { 1 } else { 0 }) } else { 1.0 }
+        // as it is, and one less
+        let v = q
+        let (good, level) = (if m.exact { 1.0e30f32 } else { run + lam * m.base[costs] }, 0i32)
+        let (good_last, level_last) = (1.0e30f32, 0i32)
+        let low_place = if c == 0 { 0u64 } else if c <= w * h / 8 { 1 } else if c <= w * h / 4 { 2 } else { 3 }
+        while v > 0 && v + 1 >= q {
+            let d = v.to_f32() * step
+            let bits = sign_bits + (if v < 3 { 0.0 } else { m.more[on_top + lo(v - 3, 12).to_u64()] + (if v > 14 { long_bits(v - 14) } else { 0.0 }) })
+            let worth = (if m.exact { 0.0 } else { d * (d - 2.0 * a) }) + lam * bits
+            let one = run + worth + lam * m.base[costs + lo(v, 3).to_u64()]
+            if one < good { good = one; level = v }
+            // or as the last one, and all behind it are nothing
+            let two = worth + lam * m.cost(AT_BASE_END + ((size * 2 + colour) * 4 + low_place) * 4, 3, (lo(v, 3) - 1).to_u32())
+            if two < good_last { good_last = two; level_last = v }
+            if m.exact { break }
+            v -= 1
+        }
+        if m.exact && c + 1 < last { good_last = 1.0e30 }
+        if good_last < 1.0e29 {
+            let count = (c + 1).to_u32()
+            let end = if count < 3 { count - 1 } else { 32 - (count - 1).leading_zeros() }
+            let bits = m.cost(ends, log + 5, end)
+            if end > 1 { bits += m.cost(AT_END_EXTRA + ((size * 2 + colour) * 9 + (end - 2).to_u64()) * 2, 2, ((count - 1) >> (end - 2)) & 1) + (end - 2).to_f32() }
+            good_last += lam * bits
+        }
+        if good_last < good {
+            for k in c + 1..last { let o = scan[k].to_u64() & 2047; m.t.low[o] = 0; m.t.lev[o] = 0 }
+            last = c + 1
+            run = good_last
+            level = level_last
+        } else { run = good }
+        m.t.low[i & 2047] = lo(level, 3).to_u8()
+        m.t.lev[i & 2047] = lo(level, 15).to_u8()
+        m.now[c & 1023] = if below { 0 - level } else { level }
+    }
+    for k in 0..last { let o = scan[k].to_u64() & 2047; m.t.low[o] = 0; m.t.lev[o] = 0 }
+    run += lam * (m.cost(zero_at, 2, 0) + extra)
+    if run >= none && !m.exact { return (none / 64.0, 0) }
+    (run / 64.0, last)
+}
+/// Turns the first `count` levels in `now` into what the decoder makes of them, and adds that to the prediction. Answers what the transforms around it look at
+@overflow(wrap)
+fn Maker.rebuild(mut m: Maker, g: Shared, b: Block, p: u64, tx: u64, kind: u64, count: u64, at: u64) -> u8 {
+    if count == 0 { return 0 }
+    let (w, h) = coded_size(tx)
+    let class = class_of(kind)
+    let from = g.scan_at[class * 19 + tx]
+    let depth = g.s.depth
+    let limit = (1u64 << (7 + depth)) - 1
+    let area = (1u64 << TX_W_LOG2[tx].to_u32()) * (1u64 << TX_H_LOG2[tx].to_u32())
+    let less: u32 = if area > 1024 { 2 } else if area > 256 { 1 } else { 0 }
+    let weighted = g.weights.len() > 0 && kind < 9 && !b.exact && g.f.matrices[p] < 15
+    let weigh = (p * 19 + tx) * COEFS
+    let sum = 0u32
+    let (x, y): (u64, u64) = (0, 0)
+    for c in 0..count {
+        let v = m.now[c & 1023]
+        if v == 0 { continue }
+        let i = g.scans[from + c].to_u64()
+        let step = m.t.steps[p][if c == 0 { 0 } else { 1 }].to_u64()
+        let q = if weighted { (step * g.weights[weigh + i].to_u64() + 16) >> 5 } else { step }
+        let a = std.i32.abs(v).to_u32()
+        sum += a
+        let d = ((a.to_u64() * q) & 0xffffff) >> less
+        m.t.coefs[i] = if v < 0 { 0 - (if d > limit + 1 { limit + 1 } else { d }).to_i32() } else { (if d > limit { limit } else { d }).to_i32() }
+        x = most(x, i / COLUMN)
+        y = most(y, i % COLUMN)
+    }
+    if b.exact { inverse_exact(mut m.t.px[p][..], at, m.t.stride[p], mut m.t.coefs, depth) } else { inverse(mut m.t.px[p][..], at, m.t.stride[p], mut m.t.coefs, mut m.t.tmp, tx, kind, depth, x + 1, y + 1) }
+    (if m.now[0] < 0 { 64u8 } else if m.now[0] > 0 { 128 } else { 0 }) | (if sum > 63 { 63 } else { sum }).to_u8()
+}
+/// Writes the coefficients of a transform, just as `read_all` reads them
+@overflow(wrap)
+fn Maker.put_part(mut m: Maker, g: Shared, b: Block, a: Bunch) {
+    let tx = a.tx
+    let size = ((TX_SQR[tx].to_u64() + TX_SQR_UP[tx].to_u64()) + 1) >> 1
+    let colour: u64 = if a.p > 0 { 1 } else { 0 }
+    m.pen.flag(mut m.t.c.p, AT_ALL_ZERO + (size * 13 + a.around) * 2, a.count == 0)
+    if a.count == 0 { return }
+    let set = type_set(tx, false, false)
+    if a.p == 0 && !b.exact && set > 0 { m.pen.put(mut m.t.c.p, (if set == 1 { AT_TYPE_7 } else { AT_TYPE_5 }) + (TX_SQR[tx].to_u64() * 13 + a.b_mode) * 8, if set == 1 { 7 } else { 5 }, place_of(set, a.kind)) }
+    let (w, h) = coded_size(tx)
+    let class = class_of(a.kind)
+    let flat: u64 = if class == 0 { 0 } else { 1 }
+    let log = (w * h).trailing_zeros().to_u32() - 4
+    let ends = [AT_END_16 + (colour * 2 + flat) * 8, AT_END_32 + (colour * 2 + flat) * 8, AT_END_64 + (colour * 2 + flat) * 8, AT_END_128 + (colour * 2 + flat) * 8, AT_END_256 + (colour * 2 + flat) * 16, AT_END_512 + colour * 16, AT_END_1024 + colour * 16][log.to_u64()]
+    let count = a.count.to_u32()
+    let end = if count < 3 { count - 1 } else { 32 - (count - 1).leading_zeros() }
+    m.pen.put(mut m.t.c.p, ends, log + 5, end)
+    if end > 1 {
+        m.pen.flag(mut m.t.c.p, AT_END_EXTRA + ((size * 2 + colour) * 9 + (end - 2).to_u64()) * 2, ((count - 1) >> (end - 2)) & 1 == 1)
+        m.pen.bits((count - 1) & ((1u32 << (end - 2)) - 1), end - 2)
+    }
+    let from = g.scan_at[class * 19 + tx]
+    let scan = g.scans[from..from + w * h]
+    let shape = if class > 0 { 2 + class } else if TX_W_LOG2[tx] == TX_H_LOG2[tx] { 0 } else if TX_W_LOG2[tx] < TX_H_LOG2[tx] { 1 } else { 2 }
+    let base = g.base[shape * COEFS..(shape + 1) * COEFS]
+    let more = g.more[class * COEFS..(class + 1) * COEFS]
+    let at_base = AT_BASE + (size * 2 + colour) * 42 * 4
+    let at_more = AT_MORE + ((if size > 3 { 3 } else { size }) * 2 + colour) * 21 * 4
+    let c = a.count
+    while c > 0 {
+        c -= 1
+        let i = scan[c].to_u64()
+        let v = std.i32.abs(m.levels[a.from + c])
+        if c == a.count - 1 {
+            let x: u64 = if c == 0 { 0 } else if c <= w * h / 8 { 1 } else if c <= w * h / 4 { 2 } else { 3 }
+            m.pen.put(mut m.t.c.p, AT_BASE_END + ((size * 2 + colour) * 4 + x) * 4, 3, (lo(v, 3) - 1).to_u32())
+        } else {
+            let mag = m.t.low[(i + 1) & 2047].to_u32() + m.t.low[(i + 36) & 2047].to_u32()
+            for k in [[37u64, 2, 72], [72, 108, 144], [2, 3, 4]][class] { mag += m.t.low[(i + k) & 2047].to_u32() }
+            let x = (mag + 1) >> 1
+            x = (if x > 4 { 4 } else { x }) + base[i].to_u32()
+            if class == 0 && i == 0 { x = 0 }
+            m.pen.put(mut m.t.c.p, at_base + x.to_u64() * 4, 4, lo(v, 3).to_u32())
+        }
+        if v > 2 {
+            let mag = m.t.lev[(i + 1) & 2047].to_u32() + m.t.lev[(i + 36) & 2047].to_u32() + m.t.lev[(i + [37u64, 72, 2][class]) & 2047].to_u32()
+            let x = (mag + 1) >> 1
+            let at = at_more + ((if x > 6 { 6 } else { x }) + (if i == 0 { 0 } else { more[i].to_u32() })).to_u64() * 4
+            let rest = v - 3
+            for _ in 0..4 { let k = lo(rest, 3); m.pen.put(mut m.t.c.p, at, 4, k.to_u32()); rest -= k; if k < 3 { break } }
+        }
+        m.t.low[i & 2047] = lo(v, 3).to_u8()
+        m.t.lev[i & 2047] = lo(v, 15).to_u8()
+    }
+    for c in 0..a.count {
+        let i = scan[c].to_u64()
+        m.t.low[i & 2047] = 0
+        m.t.lev[i & 2047] = 0
+        let v = m.levels[a.from + c]
+        if v == 0 { continue }
+        if c == 0 { m.pen.flag(mut m.t.c.p, AT_DC_SIGN + (colour * 3 + a.sign) * 2, v < 0) } else { m.pen.bit(if v < 0 { 1 } else { 0 }) }
+        if std.i32.abs(v) > 14 { m.pen.long((std.i32.abs(v) - 14).to_u32()) }
+    }
+}

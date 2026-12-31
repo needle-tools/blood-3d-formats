@@ -1,0 +1,306 @@
+namespace blood_avif
+
+// From planes to a coded picture: tiles, the strengths of the filters, and headers.
+
+/// Bits of a header
+struct Out { b: Vec<u8>, free: u32 }
+fn Out.new() -> Out { Out { b: [], free: 0 } }
+fn Out.put(mut o: Out, v: u32, n: u32) {
+    for i in 0..n {
+        if o.free == 0 { o.b.push(0); o.free = 8 }
+        o.free -= 1
+        let last = o.b.len() - 1
+        o.b[last] = (o.b[last].to_u32() | (((v >> (n - 1 - i)) & 1) << o.free)).to_u8()
+    }
+}
+fn Out.flag(mut o: Out, v: bool) { o.put(if v { 1 } else { 0 }, 1) }
+fn Out.word(mut o: Out, v: u32) { o.put(v, 32) }
+/// A one, and zeros up to the end of the byte
+fn Out.close(mut o: Out) { o.flag(true); o.free = 0 }
+
+/// The header for pictures: one picture, and nothing that it needs isn't there
+fn Sequence.write(s: Sequence) -> Vec<u8> {
+    let o = Out.new()
+    o.put(s.profile, 3)
+    // one still picture, with short headers
+    o.put(3, 2)
+    o.put(level_for(s.width, s.height), 5)
+    o.put(15, 4)
+    o.put(15, 4)
+    o.put(s.width - 1, 16)
+    o.put(s.height - 1, 16)
+    o.flag(s.big_blocks)
+    o.flag(s.filter_intra)
+    o.flag(s.edge_filter)
+    o.flag(s.superres)
+    o.flag(s.cdef)
+    o.flag(s.restoration)
+    o.flag(s.depth > 8)
+    if s.profile == 2 && s.depth > 8 { o.flag(s.depth == 12) }
+    if s.profile != 1 { o.flag(s.mono) }
+    o.flag(true)
+    o.put(s.primaries, 8)
+    o.put(s.transfer, 8)
+    o.put(s.matrix, 8)
+    if s.mono { o.flag(s.full) }
+    else if !(s.primaries == 1 && s.transfer == 13 && s.matrix == 0) {
+        o.flag(s.full)
+        if s.profile == 2 && s.depth == 12 { o.flag(s.half_x); if s.half_x { o.flag(s.half_y) } }
+        if s.half_x && s.half_y { o.put(0, 2) }
+        o.flag(s.separate)
+    } else { o.flag(s.separate) }
+    o.flag(s.grain)
+    o.close()
+    o.b
+}
+/// The smallest level that allows such a picture, from annex A of the AV1 specification
+fn level_for(width: u32, height: u32) -> u32 {
+    let area = width.to_u64() * height.to_u64()
+    for l in [(0u32, 147456u64, 2048u32, 1152u32), (1, 278784, 2816, 1584), (4, 665856, 4352, 2448), (5, 1065024, 5504, 3096), (8, 2359296, 6144, 3456), (12, 8912896, 8192, 4352), (16, 35651584, 16384, 8704)] {
+        if area <= l.1 && width <= l.2 && height <= l.3 { return l.0 }
+    }
+    31
+}
+fn Out.delta(mut o: Out, v: i32) { o.flag(v != 0); if v != 0 { o.put(v.cast_unsigned() & 127, 7) } }
+/// The header of a picture, in the order of `Frame.read` for a sequence with short headers
+fn Frame.write(f: Frame, s: Sequence, mut o: Out) {
+    o.flag(f.fixed)
+    o.flag(false)
+    if s.superres { o.flag(false) }
+    o.flag(false)
+    // tiles of the same size
+    let (least_across, most_across, most_down, least_all) = f.tile_limits(4)
+    let across = log2_to(1, f.tile_cols.len() - 1)
+    let down = f.tile_bits - across
+    o.flag(true)
+    for _ in least_across..across { o.flag(true) }
+    if across < most_across { o.flag(false) }
+    let least_down = if least_all > across { least_all - across } else { 0 }
+    for _ in least_down..down { o.flag(true) }
+    if down < most_down { o.flag(false) }
+    if f.tile_bits > 0 { o.put(0, f.tile_bits); o.put(f.size_bytes - 1, 2) }
+    // quantizers
+    o.put(f.q.to_u32(), 8)
+    o.delta(f.q_dc[0])
+    if !s.mono {
+        if s.separate { o.flag(true) }
+        o.delta(f.q_dc[1])
+        o.delta(f.q_ac[1])
+        if s.separate { o.delta(f.q_dc[2]); o.delta(f.q_ac[2]) }
+    }
+    let shaped = f.matrices[0] < 15 || f.matrices[1] < 15 || f.matrices[2] < 15
+    o.flag(shaped)
+    if shaped { o.put(f.matrices[0], 4); o.put(f.matrices[1], 4); if s.separate { o.put(f.matrices[2], 4) } }
+    o.flag(false)
+    if f.q > 0 { o.flag(false) }
+    if !f.all_lossless {
+        o.put(f.lf[0].to_u32(), 6)
+        o.put(f.lf[1].to_u32(), 6)
+        if !s.mono && (f.lf[0] > 0 || f.lf[1] > 0) { o.put(f.lf[2].to_u32(), 6); o.put(f.lf[3].to_u32(), 6) }
+        o.put(f.sharp.to_u32(), 3)
+        o.flag(false)
+        if s.cdef {
+            o.put((f.damping - 3).to_u32(), 2)
+            o.put(f.cdef_bits, 2)
+            for i in 0..1u64 << f.cdef_bits {
+                o.put(f.cdef_y[i][0].to_u32(), 4)
+                o.put(lo(f.cdef_y[i][1], 3).to_u32(), 2)
+                if !s.mono { o.put(f.cdef_uv[i][0].to_u32(), 4); o.put(lo(f.cdef_uv[i][1], 3).to_u32(), 2) }
+            }
+        }
+        if s.restoration { for _ in 0..if s.mono { 1u64 } else { 3u64 } { o.put(0, 2) } }
+        o.flag(f.select_tx)
+    }
+    o.flag(f.few_types)
+}
+/// A part of the data: its kind and its size in front
+fn push_part(mut to: Vec<u8>, kind: u32, x: [u8]) {
+    to.push(((kind << 3) | 2).to_u8())
+    let n = x.len()
+    while n > 127 { to.push(((n & 127) | 128).to_u8()); n >>= 7 }
+    to.push(n.to_u8())
+    to.push_bytes(x)
+}
+
+/// Squared differences of two planes
+fn distance(a: Plane, b: Plane, w: u64, h: u64) -> u64 needs { std.tasks.Tasks } {
+    let sums: Vec<u64> = Vec.filled((h + 63) / 64, 0u64)
+    std.tasks.par_for_chunks_mut(mut sums[..], 1) { k, mut part => for y in k * 64..least(h, k * 64 + 64) { part[0] += row_distance(a.px[a.at + y * a.stride..a.at + y * a.stride + w], b.px[b.at + y * b.stride..b.at + y * b.stride + w]) } }
+    let all = 0u64
+    for v in sums { all += v }
+    all
+}
+@overflow(wrap)
+fn row_distance(a: [i16], b: [i16]) -> u64 {
+    let (w, x, all) = (a.len(), 0u64, 0u64)
+    while x + 8 <= w {
+        let sum = all32(0)
+        let end = least(x + 512, w)
+        while x + 8 <= end { let d = wide(at8(a, x) - at8(b, x)); sum = sum + d * d; x += 8 }
+        all += std.simd.i32x8.reduce_add(sum).cast_unsigned().to_u64()
+    }
+    while x < w { let d = (a[x] - b[x]).to_i32(); all += (d * d).to_u64(); x += 1 }
+    all
+}
+fn seen(g: Shared, p: u64) -> (u64, u64) { if p == 0 { (g.f.width.to_u64(), g.f.height.to_u64()) } else { ((g.f.width.to_u64() + g.sx.to_u64()) >> g.sx, (g.f.height.to_u64() + g.sy.to_u64()) >> g.sy) } }
+
+/// Finds the strengths of the filter against edges, and filters
+fn choose_edges(mut p: Picture, mut g: Shared, from: [Plane; 3], care: u32) needs { std.tasks.Tasks } {
+    let raw = p.p.clone()
+    let guess = within(g.f.q * g.f.q / 1200 + 1, 0, 63)
+    let best = [0i32; 4]
+    for part in 0..3u64 {
+        if part > 0 && (g.s.mono || best[0] == 0) { break }
+        let (w, h) = seen(g, part)
+        let good = distance(raw[part], from[part], w, h)
+        let at = 0i32
+        let step = hi(guess / 2, 1)
+        let next = guess
+        let tried = [false; 64]
+        tried[0] = true
+        while true {
+            // around the best one, closer and closer
+            for v in [next - step, next, next + step] {
+                if v < 1 || v > 63 || tried[v.to_u64()] { continue }
+                tried[v.to_u64()] = true
+                let now = best
+                if part == 0 { now[0] = v; now[1] = v } else { now[1 + part] = v; now[4 - part] = 0 }
+                p.p[part] = raw[part].clone()
+                g.f.lf = now
+                if part > 0 { g.f.lf[0] = 1; g.f.lf[1] = 1 }
+                p.set_edges(g, part)
+                let d = distance(p.p[part], from[part], w, h)
+                if d < good { good = d; at = v }
+            }
+            if step == 1 || care == 0 { break }
+            next = at
+            step = step / 2
+        }
+        if part == 0 { best[0] = at; best[1] = at } else { best[1 + part] = at }
+    }
+    g.f.lf = best
+    p.p = raw
+    p.set_edges(g, 3)
+}
+fn Picture.set_edges(mut p: Picture, g: Shared, only: u64) needs { std.tasks.Tasks } {
+    let all = 0u32
+    for i in 0..4u64 { all |= g.f.lf[i].to_u32() << (i * 8).to_u32() }
+    for v in mut p.levels { v = all }
+    p.smooth_edges(g, only)
+}
+
+/// Finds up to 8 strengths of the filter against ringing, and which 64x64 pixels get which. `p` is what comes out of the filter against edges
+fn choose_dering(mut p: Picture, mut g: Shared, from: [Plane; 3], care: u32) needs { std.tasks.Tasks } {
+    let (wide_, high) = ((p.cols + 15) >> 4, (p.rows + 15) >> 4)
+    let n = wide_ * high
+    // strong and weak ones to try, for all planes the same
+    let list = if care == 0 { [(0i32, 0i32), (1, 1), (3, 1), (6, 2)] .to_vec() } else if care == 1 { [(0i32, 0i32), (0, 1), (1, 0), (1, 1), (2, 1), (4, 1), (6, 2), (10, 2)].to_vec() } else { [(0i32, 0i32), (0, 1), (0, 2), (0, 4), (1, 0), (1, 1), (2, 0), (2, 1), (3, 1), (4, 1), (4, 2), (6, 1), (6, 2), (8, 2), (10, 2), (13, 4)].to_vec() }
+    let kept = p.cdef.clone()
+    for v in mut p.cdef { v = 0 }
+    // what is left of the difference: for each strength, for brightness and colour, for each 64x64 pixels
+    let left: Vec<Vec<u64>> = []
+    g.f.cdef_bits = 0
+    for s in list {
+        g.f.cdef_y[0] = [s.0, s.1]
+        g.f.cdef_uv[0] = [s.0, s.1]
+        let now = p.dering(g)
+        for part in 0..2u64 {
+            let sums: Vec<u64> = Vec.filled(n, 0u64)
+            std.tasks.par_for_chunks_mut(mut sums[..], wide_) { r, mut line =>
+                for i in if part == 0 { 0..1u64 } else { 1..g.planes } {
+                    let (sx, sy) = if i > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
+                    let (w, h) = seen(g, i)
+                    for y in r * 64 >> sy..least(h, (r + 1) * 64 >> sy) {
+                        for c in 0..wide_ {
+                            let (x0, x1) = (c * 64 >> sx, least(w, (c + 1) * 64 >> sx))
+                            let (a, b) = (now[i].at + y * now[i].stride, from[i].at + y * from[i].stride)
+                            if x1 > x0 { line[c] += row_distance(now[i].px[a + x0..a + x1], from[i].px[b + x0..b + x1]) }
+                        }
+                    }
+                }
+            }
+            left.push(sums)
+        }
+    }
+    // one after the other, whichever helps the most
+    let picks: Vec<(u64, u64)> = []
+    let best: Vec<u64> = Vec.filled(n, 1u64 << 60)
+    let total = 1u64 << 62
+    while picks.len() < 8 {
+        let (good, pick) = (total, (0u64, 0u64))
+        for y in 0..list.len() { for u in 0..if g.planes > 1 { list.len() } else { 1u64 } {
+            let sum = 0u64
+            for i in 0..n { sum += least(best[i], left[y * 2][i] + left[u * 2 + 1][i]) }
+            if sum < good { good = sum; pick = (y, u) }
+        } }
+        if good >= total || (total < 1u64 << 60 && good + good / 2000 > total) { break }
+        total = good
+        for i in 0..n { best[i] = least(best[i], left[pick.0 * 2][i] + left[pick.1 * 2 + 1][i]) }
+        picks.push(pick)
+    }
+    g.f.cdef_bits = log2_to(1, picks.len())
+    let count = 1u64 << g.f.cdef_bits
+    for k in 0..count { let s = picks[least(k, picks.len() - 1)]; g.f.cdef_y[k] = [list[s.0].0, list[s.0].1]; g.f.cdef_uv[k] = [list[s.1].0, list[s.1].1] }
+    for i in 0..n {
+        let (good, at) = (1u64 << 62, 0u64)
+        for k in 0..picks.len() { let v = left[picks[k].0 * 2][i] + left[picks[k].1 * 2 + 1][i]; if v < good { good = v; at = k } }
+        p.cdef[i] = if kept[i] == 255u8 { 255 } else { at.to_u8() }
+    }
+}
+
+/// How a picture is coded
+struct Plan { q: i32, care: Care, filters: u32, tile_pixels: u64 }
+/// Codes a picture. `from` has its planes, with some pixels more on the right and below, up to whole blocks of 8
+fn code(from: [Plane; 3], s: Sequence, plan: Plan) -> Vec<u8> needs { std.tasks.Tasks } {
+    let f = Frame.plain(s.width, s.height)
+    f.q = plan.q
+    f.find_lossless()
+    f.select_tx = !f.all_lossless
+    f.cdef_on = s.cdef && !f.all_lossless
+    f.damping = 3 + within(f.q >> 6, 0, 3)
+    let (least_across, most_across, most_down, least_all) = f.tile_limits(4)
+    let (across, down) = (least_across, 0u32)
+    if across < least_all { down = least((least_all - across).to_u64(), most_down.to_u64()).to_u32() }
+    while f.cols * f.rows * 16 >> (across + down) > plan.tile_pixels && (across < most_across || down < most_down) && across + down < 6 {
+        if down >= most_down || (across < most_across && f.cols >> across >= f.rows >> down) { across += 1 } else { down += 1 }
+    }
+    f.even_tiles(4, across, down)
+    f.tile_bits = log2_to(1, f.tile_cols.len() - 1) + log2_to(1, f.tile_rows.len() - 1)
+    f.size_bytes = 4
+    let g = Shared.new(s, f)
+    let cols = g.f.tile_cols.len() - 1
+    let which = Vec.with_capacity(cols * (g.f.tile_rows.len() - 1))
+    for i in 0..cols * (g.f.tile_rows.len() - 1) { which.push(i) }
+    let tiles = std.tasks.par_map_dynamic(which, 1) { i => write_tile(g, from, plan.care, i / cols, i % cols) }
+    if !g.f.all_lossless {
+        let p = Picture.new(g)
+        for t in tiles { p.add(g, t.done) }
+        choose_edges(mut p, mut g, from, plan.filters)
+        if g.f.cdef_on { choose_dering(mut p, mut g, from, plan.filters) }
+        for t in mut tiles { let wide_ = (t.done.cols + 31) >> 5 << 1; for y in 0..(t.done.rows + 15) >> 4 { for x in 0..(t.done.cols + 15) >> 4 { t.done.cdef[y * wide_ + x] = p.cdef[((t.done.row0 >> 4) + y) * ((p.cols + 15) >> 4) + (t.done.col0 >> 4) + x] } } }
+    }
+    let bits = g.f.cdef_bits
+    let coded = std.tasks.par_map_dynamic(tiles, 1) { t =>
+        let c = Coder.new()
+        for o in t.ops {
+            if o >> 31 == 0 { c.add(o); continue }
+            let v = t.done.cdef[(o & 0x7fffffff).to_u64()].to_u32()
+            for i in 0..bits { c.add(if (v >> (bits - 1 - i)) & 1 == 0 { (512u32 << 14) | (256 << 4) | 1 } else { 256u32 << 14 }) }
+        }
+        c.end()
+    }
+    let out: Vec<u8> = []
+    push_part(mut out, 1, s.write()[..])
+    let o = Out.new()
+    g.f.write(s, mut o)
+    o.free = 0
+    // the tiles follow in the same part, with their sizes in front except for the last
+    let all = o.b
+    if coded.len() > 1 { all.push(0) }
+    for i in 0..coded.len() {
+        if i + 1 < coded.len() { let n = coded[i].len() - 1; for k in 0..4u32 { all.push(((n >> (k * 8)) & 255).to_u8()) } }
+        all.push_bytes(coded[i][..])
+    }
+    push_part(mut out, 6, all[..])
+    out
+}

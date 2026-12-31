@@ -22,7 +22,7 @@ fn Coded.decode(x: Coded, data: [u8], grain: bool) -> [Plane; 3] needs { std.tas
         for d in done { if !d.good { fail broken("a tile") }; p.add(g, d) }
         row += more
     }
-    p.smooth_edges(g)
+    p.smooth_edges(g, 3)
     let f = g.f
     let restored = f.restore[0] | f.restore[1] | f.restore[2] != 0
     let rough = p.p.clone()
