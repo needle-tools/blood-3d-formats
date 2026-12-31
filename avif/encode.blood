@@ -380,7 +380,7 @@ fn Maker.leaf(mut m: Maker, g: Shared, r: u64, c: u64, size: u64, limit: f32) ->
     m.zero_bits = 0.0
     let types = o.types
     m.bright(g, b, mut types, true, false, 1.0e30)
-    if best > limit { return (best, o) }
+    if best > limit { return (1.0e30, o) }
     if b.colour {
         let (cost_uv, way) = m.leaf_colour(g, b)
         best += cost_uv
@@ -529,7 +529,9 @@ fn Maker.tree(mut m: Maker, g: Shared, r: u64, c: u64, size: u64, limit: f32) ->
             last = true
         }
     }
-    if !last && best < limit { m.pixels(g, r, c, n, true) }
+    // nothing was better than the limit
+    if m.nodes.len() == 0 || best >= limit { return (1.0e30, 0) }
+    if !last { m.pixels(g, r, c, n, true) }
     m.t.back(after, r, c)
     (best, node)
 }

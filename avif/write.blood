@@ -169,6 +169,12 @@ fn Input.planes(n: Input, how: How, alpha: bool, mono: bool, sx: u32, sy: u32) -
 fn flat(p: Plane, w: u64, h: u64, v: i16) -> bool { for y in 0..h { for x in p.px[p.at + y * p.stride..p.at + y * p.stride + w] { if x != v { return false } } }; true }
 /// How long to look, for each effort
 fn care_for(effort: u32) -> (Care, u32) {
+    if effort > 999 {
+        let d = [0u32; 9]
+        let v = effort
+        for i in 0..9u64 { d[8 - i] = v % 10; v = v / 10 }
+        return (Care { tries: d[1].to_u64(), fine: d[2] > 0, filters: d[3] > 0, deeper: d[4].to_u64(), types: d[5].to_u64(), halves: d[6] > 0, thirds: d[6] > 1, tries_uv: d[7].to_u64() }, d[8])
+    }
     if effort == 0 { (Care { tries: 1, fine: false, filters: false, deeper: 0, types: 1, halves: false, thirds: false, tries_uv: 1 }, 0) }
     else if effort == 1 { (Care { tries: 1, fine: true, filters: false, deeper: 0, types: 2, halves: false, thirds: false, tries_uv: 1 }, 0) }
     else if effort == 2 { (Care { tries: 2, fine: true, filters: true, deeper: 1, types: 2, halves: false, thirds: false, tries_uv: 1 }, 1) }
