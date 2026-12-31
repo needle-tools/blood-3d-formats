@@ -1,0 +1,476 @@
+namespace gltf_validate
+
+// What belongs together, by the numbers that things refer to each other with
+
+priv fn links(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
+    general(mut c, d, mut m)
+    views(mut c, d, m)
+    accessors(mut c, d, mut m)
+    images(mut c, d, mut m)
+    materials(mut c, d, mut m)
+    meshes(mut c, d, mut m)
+    trees(mut c, d, mut m)
+    nodes(mut c, d, mut m)
+    skins(mut c, d, mut m)
+    scenes(mut c, d, m)
+    animations(mut c, d, mut m)
+    cameras(mut c, d)
+    lights(mut c, d)
+    for k in gltf.KINDS {
+        if k is .Scene | .Animation | .Packet { continue }
+        // The others would have wrong numbers without one of them
+        if !at_top(k) && !is_list(get(extension(d, extension_of(k)), list_of(k))) { continue }
+        for i in 0..c.used[k.at()].len() { if !c.used[k.at()][i] && c.there[k.at()][i] { let p = k.path(); c.note_at("UNUSED_OBJECT", "$p$i", "Nothing refers to this") } }
+    }
+}
+
+// ---- the file as a whole
+
+/// Capital letters or digits, an underscore, and a name
+priv fn well_named(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    let i = 0u64
+    while i < b.len() && (b[i] >= 65u8 && b[i] <= 90u8 || b[i] >= 48u8 && b[i] <= 57u8) { i += 1 }
+    if i == 0 || i + 1 >= b.len() || b[i] != 95u8 { return false }
+    for x in b[i..] { if !(x >= 65u8 && x <= 90u8 || x >= 97u8 && x <= 122u8 || x >= 48u8 && x <= 57u8 || x == 95u8) { return false } }
+    true
+}
+priv fn general(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
+    let a = get(d, "asset")
+    let version = version_of(text(a, "version"))
+    if version is .Some(v) {
+        if v.0 != 2 { c.note_at("UNKNOWN_ASSET_MAJOR_VERSION", "/asset/version", "Version ${v.0} of glTF isn't known") }
+        else if v.1 > 0 { c.note_at("UNKNOWN_ASSET_MINOR_VERSION", "/asset/version", "Version ${v.0}.${v.1} of glTF isn't known") }
+        if version_of(text(a, "minVersion")) is .Some(l) { if l.0 > v.0 || l.0 == v.0 && l.1 > v.1 { c.note_at("ASSET_MIN_VERSION_GREATER_THAN_VERSION", "/asset/minVersion", "minVersion is higher than version") } }
+    }
+    let (used, need) = (get(d, "extensionsUsed"), get(d, "extensionsRequired"))
+    let all: Vec<str> = [text_at(need, i) for i in 0..count(need)]
+    all.sort()
+    for i in 0..count(used) {
+        let name = text_at(used, i)
+        let at = "/extensionsUsed/$i"
+        if !well_named(name) { c.note_at("INVALID_EXTENSION_NAME_FORMAT", at, "Names of extensions look like ABC_name") }
+        if !among(gltf.EXTENSIONS, name) && !among(BARE, name) { c.note_at("UNSUPPORTED_EXTENSION", at, "Nothing here knows the extension $name") }
+        if name == "KHR_mesh_quantization" { m.quantized = true; if !((try { let _ = all.binary_search(name)?; true } catch { std.NotFound => false })) { c.note_at("NON_REQUIRED_EXTENSION", at, "$name has to be in extensionsRequired too") } }
+    }
+    for i in 0..count(need) { let name = text_at(need, i); if !declared(c, name) { c.note_at("UNUSED_EXTENSION_REQUIRED", "/extensionsRequired/$i", "$name isn't in extensionsUsed") } }
+    if is_object(extension(d, "KHR_interactivity")) { c.note_at("INCOMPLETE_EXTENSION_SUPPORT", "/extensions/KHR_interactivity", "Only the form of the graphs is checked, not what they do") }
+}
+
+// ---- buffer views and accessors
+
+/// Uses a buffer view, at the current place
+priv fn use_view(mut c: Check, mut m: Model, v: u64, use: Use) {
+    if v >= m.views.len() { return }
+    let was = m.views[v].use
+    if was == .Free {
+        m.views[v].use = use
+        if !m.views[v].targeted && (use == .Vertices || use == .Indices) { c.note("BUFFER_VIEW_TARGET_MISSING", "Its buffer view should have a target") }
+    } else if was != use { c.note("BUFFER_VIEW_TARGET_OVERRIDE", "The buffer view already has ${was.name()} and can't have ${use.name()} too") }
+}
+/// Uses an accessor and its buffer view, at the current place
+priv fn use_accessor(mut c: Check, mut m: Model, a: u64, role: Role, use: Use) {
+    let was = m.accessors[a].role
+    if was == .Free { m.accessors[a].role = role } else if was != role { c.note("ACCESSOR_USAGE_OVERRIDE", "The accessor already has ${was.name()} and can't have ${role.name()} too") }
+    use_view(mut c, mut m, m.accessors[a].view, use)
+}
+priv fn strided(m: Model, a: u64) -> bool { let v = m.accessors[a].view; v < m.views.len() && m.views[v].stride != NONE }
+
+/// Whether from..from + length fits into `room` bytes
+priv fn inside(mut c: Check, from: u64, length: u64, room: u64, code: str, what: str, short: str) -> bool {
+    if from == NONE { return false }
+    if room == NONE || from > room { let was = c.enter("byteOffset"); c.note(code, what); c.leave(was); return false }
+    if length > room - from { let was = c.path.len(); if short.len() > 0 { let _ = c.enter(short) }; c.note(code, what); c.leave(was); return false }
+    true
+}
+priv fn views(mut c: Check, d: Option<view std.json.Value>, m: Model) {
+    let (all, buffers) = (get(d, "bufferViews"), get(d, "buffers"))
+    let top = c.enter("bufferViews")
+    for i in 0..m.views.len() {
+        let v = m.views[i]
+        let was = c.enter_at(i)
+        if v.stride != NONE {
+            let at = c.enter("byteStride")
+            if v.use == .Indices { c.note("BUFFER_VIEW_INVALID_BYTE_STRIDE", "Only vertices can have a stride") }
+            if v.length != NONE && v.stride > v.length { c.note("BUFFER_VIEW_TOO_BIG_BYTE_STRIDE", "The stride ${v.stride} is larger than the buffer view with ${v.length} bytes") }
+            c.leave(at)
+        }
+        let size = whole(item(buffers, v.buffer), "byteLength")
+        if v.buffer != NONE && size != NONE { let _ = inside(mut c, v.from, if v.length == NONE { 0 } else { v.length }, size, "BUFFER_VIEW_TOO_LONG", "The buffer has only $size bytes", "byteLength") }
+        for name in ["KHR_meshopt_compression", "EXT_meshopt_compression"] {
+            let x = extension(item(all, i), name)
+            if !is_object(x) { continue }
+            let at = c.enter("extensions")
+            let _ = c.enter(name)
+            let (most, long) = (whole(item(buffers, whole(x, "buffer")), "byteLength"), whole(x, "byteLength"))
+            if most != NONE && long != NONE { let _ = inside(mut c, begins(x), long, most, "BUFFER_VIEW_TOO_LONG", "The buffer has only $most bytes", "byteLength") }
+            let (mode, stride) = (text(x, "mode"), whole(x, "byteStride"))
+            if stride != NONE && (mode == "ATTRIBUTES" && stride % 4 != 0 || mode != "ATTRIBUTES" && stride != 2 && stride != 4) { let _ = c.enter("byteStride"); c.note("VALUE_NOT_IN_RANGE", "A stride of $stride isn't possible with $mode") }
+            c.leave(at)
+        }
+        c.leave(was)
+    }
+    c.leave(top)
+}
+
+/// One of min and max. Answers if it can be used
+priv fn bound(mut c: Check, a: Acc, list: Option<view std.json.Value>, key: str) -> bool {
+    if !is_list(list) || a.parts == 0 || a.component is .Other { .. } { return false }
+    let was = c.enter(key)
+    let ok = true
+    if count(list) != a.parts { c.note("ARRAY_LENGTH_NOT_IN_LIST", "This has ${count(list)} values, not ${a.parts}"); ok = false }
+    else if !(a.component is .F32) {
+        let (low, high) = range_of(a.component)
+        for i in 0..count(list) {
+            let f = real_at(list, i)
+            if f != f.floor() { c.note("ARRAY_TYPE_MISMATCH", "${seen_at(list, i)} is not a whole number"); ok = false }
+            else if f < low || f > high { c.note("INVALID_GL_VALUE", "${seen_at(list, i)} doesn't fit into the numbers of this accessor"); ok = false }
+        }
+    }
+    c.leave(was)
+    ok
+}
+priv fn range_of(t: gltf.ComponentType) -> (f64, f64) { match t { .I8 => (-128.0, 127.0), .U8 => (0.0, 255.0), .I16 => (-32768.0, 32767.0), .U16 => (0.0, 65535.0), _ => (0.0, 4294967295.0) } }
+
+/// Whether numbers of `size` bytes begin where they can, inside of their buffer view, at the current place. each, last: bytes from one element to the next, and in the last one
+priv fn placed(mut c: Check, m: Model, p: Part, size: u64, each: u64, last: u64, count: u64) -> bool {
+    if p.view >= m.views.len() || size == 0 { return false }
+    let v = m.views[p.view]
+    if v.from == NONE || p.from == NONE { return false }
+    let ok = true
+    if (v.from + p.from) % size != 0 { c.note("ACCESSOR_TOTAL_OFFSET_ALIGNMENT", "The data begins at ${v.from + p.from}, which is not a multiple of $size"); ok = false }
+    if count == NONE { return false }
+    let length = each * (count - 1) + last
+    inside(mut c, p.from, length, v.length, "ACCESSOR_TOO_LONG", "$length bytes at ${p.from} don't fit into buffer view ${p.view}", "") && ok
+}
+priv fn aligned(mut c: Check, from: u64, size: u64) { if from != NONE && size > 0 && from % size != 0 { let was = c.enter("byteOffset"); c.note("ACCESSOR_OFFSET_ALIGNMENT", "$from is not a multiple of $size"); c.leave(was) } }
+
+priv fn accessors(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
+    let all = get(d, "accessors")
+    let top = c.enter("accessors")
+    for i in 0..m.accessors.len() {
+        let (v, a) = (item(all, i), m.accessors[i])
+        let was = c.enter_at(i)
+        let size = a.component.size()
+        if a.normalized && !(a.component is .I8 | .U8 | .I16 | .U16 | .Other { .. }) { let at = c.enter("normalized"); c.note("ACCESSOR_NORMALIZED_INVALID", "Only numbers with 1 or 2 bytes can be normalized"); c.leave(at) }
+        aligned(mut c, a.from, size)
+        if a.columns > 1 && a.from != NONE && a.from % 4 != 0 { let at = c.enter("byteOffset"); c.note("ACCESSOR_MATRIX_ALIGNMENT", "Matrices have to begin at a multiple of 4"); c.leave(at) }
+        a.low = bound(mut c, a, get(v, "min"), "min")
+        a.high = bound(mut c, a, get(v, "max"), "max")
+        let (last, each) = a.size()
+        if a.parts == 0 || size == 0 || a.count == NONE { a.good = false }
+        else if a.view != NONE {
+            let stride = m.views[a.view].stride
+            if stride != NONE && stride < last { c.note("ACCESSOR_SMALL_BYTESTRIDE", "Its buffer view has a stride of $stride, but an element has $last bytes"); a.good = false }
+            else { a.good = placed(mut c, m, Part { view: a.view, from: a.from }, size, if stride == NONE { each } else { stride }, last, a.count) }
+        }
+        if a.sparse is .Some(s) {
+            let at = c.enter("sparse")
+            if a.count != NONE && s.count > a.count { let _ = c.enter("count"); c.note("ACCESSOR_SPARSE_COUNT_OUT_OF_RANGE", "There are ${s.count} new elements, but only ${a.count} in the accessor"); c.leave(at); let _ = c.enter("sparse"); a.good = false }
+            for k in 0..2u64 {
+                let (p, one) = if k == 0 { (s.indices, s.component.size()) } else { (s.values, size) }
+                let (long, wide) = if k == 0 { (one, one) } else { (last, each) }
+                let here = c.enter(if k == 0 { "indices" } else { "values" })
+                aligned(mut c, p.from, one)
+                if !placed(mut c, m, p, one, wide, long, s.count) { a.good = false }
+                let _ = c.enter("bufferView")
+                if p.view != NONE { if m.views[p.view].stride != NONE { c.note("BUFFER_VIEW_INVALID_BYTE_STRIDE", "Only vertices can have a stride") } }
+                use_view(mut c, mut m, p.view, .Other)
+                c.leave(here)
+            }
+            c.leave(at)
+        }
+        m.accessors[i] = a
+        c.leave(was)
+    }
+    c.leave(top)
+}
+/// How an accessor is written in messages
+priv fn format(a: Acc) -> str { let kind = if a.columns > 1 { "matrices of ${a.columns} columns" } else { "${a.parts} numbers" }; let t = match a.component { .I8 => "i8", .U8 => "u8", .I16 => "i16", .U16 => "u16", .U32 => "u32", .F32 => "f32", .Other { .. } => "an unknown type" }; "$kind in $t${if a.normalized { ", normalized" } else { "" }}" }
+
+// ---- textures and materials
+
+priv fn images(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
+    let all = get(d, "images")
+    for i in 0..count(all) {
+        let v = whole(item(all, i), "bufferView")
+        if v == NONE { continue }
+        let was = c.enter("images"); let _ = c.enter_at(i); let _ = c.enter("bufferView")
+        use_view(mut c, mut m, v, .Image)
+        if m.views[v].stride != NONE { c.note("IMAGE_BUFFER_VIEW_WITH_BYTESTRIDE", "The buffer view of an image can't have a stride") }
+        c.leave(was)
+    }
+}
+/// Which texture coordinates a texture uses. KHR_texture_transform can name others
+/// The answer is what counts, then what the texture itself says
+priv fn coordinates(info: Option<view std.json.Value>) -> (u64, u64) { let (own, other) = (whole(info, "texCoord"), whole(extension(info, "KHR_texture_transform"), "texCoord")); let base = if own != NONE { own } else { 0 }; (if other != NONE { other } else { base }, base) }
+/// All textures of a material and of its extensions
+priv fn textures(mut c: Check, v: Option<view std.json.Value>, kind: u64, mut p: Paint) {
+    for i in KINDS[kind].from..KINDS[kind].to {
+        let s = SHAPES[FIELDS[i].shape]
+        if s.is != .Object { continue }
+        let x = get(v, FIELDS[i].key)
+        if !is_object(x) { continue }
+        let was = c.enter(FIELDS[i].key)
+        if s.of == TEXTURE_INFO || s.of == NORMAL_TEXTURE_INFO || s.of == OCCLUSION_TEXTURE_INFO { let (n, base) = coordinates(x); p.textures.push((c.here(), n, base)) } else { textures(mut c, x, s.of, mut p) }
+        c.leave(was)
+    }
+    for i in KINDS[kind].place..KINDS[kind].places {
+        let x = extension(v, PLACES[i].name)
+        if !is_object(x) { continue }
+        let was = c.enter("extensions"); let _ = c.enter(PLACES[i].name)
+        textures(mut c, x, PLACES[i].kind, mut p)
+        c.leave(was)
+    }
+}
+priv fn materials(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
+    let all = get(d, "materials")
+    let top = c.enter("materials")
+    for i in 0..count(all) {
+        let v = item(all, i)
+        let was = c.enter_at(i)
+        let p = Paint { normal: has(v, "normalTexture") }
+        textures(mut c, v, MATERIAL, mut p)
+        if has(v, "alphaCutoff") && text(v, "alphaMode") != "MASK" { let at = c.enter("alphaCutoff"); c.note("MATERIAL_ALPHA_CUTOFF_INVALID_MODE", "This is only used with the mode MASK"); c.leave(at) }
+        let here = c.enter("extensions")
+        let (coat, grain) = (extension(v, "KHR_materials_clearcoat"), extension(v, "KHR_materials_anisotropy"))
+        p.others = has(coat, "clearcoatNormalTexture") || has(grain, "anisotropyTexture")
+        if p.normal {
+            let own = coordinates(get(v, "normalTexture")).0
+            if has(coat, "clearcoatNormalTexture") && coordinates(get(coat, "clearcoatNormalTexture")).0 != own { let at = c.enter("KHR_materials_clearcoat"); let _ = c.enter("clearcoatNormalTexture"); c.note("KHR_MATERIALS_CLEARCOAT_CLEARCOAT_NORMAL_TEXTURE_TEXCOORD", "Its texture coordinates should be those of the normal texture"); c.leave(at) }
+            if has(grain, "anisotropyTexture") && coordinates(get(grain, "anisotropyTexture")).0 != own { let at = c.enter("KHR_materials_anisotropy"); let _ = c.enter("anisotropyTexture"); c.note("KHR_MATERIALS_ANISOTROPY_ANISOTROPY_TEXTURE_TEXCOORD", "Its texture coordinates should be those of the normal texture"); c.leave(at) }
+        }
+        let volume = extension(v, "KHR_materials_volume")
+        if has(extension(v, "KHR_materials_dispersion"), "dispersion") && !is_object(volume) { let at = c.enter("KHR_materials_dispersion"); c.note("KHR_MATERIALS_DISPERSION_NO_VOLUME", "Dispersion needs a volume"); c.leave(at) }
+        if (real(extension(v, "KHR_materials_emissive_strength"), "emissiveStrength") ?? 1.0) != 1.0 {
+            let (light, dark) = (get(v, "emissiveFactor"), true)
+            for k in 0..count(light) { if (real_at(light, k)) != 0.0 { dark = false } }
+            if dark { let at = c.enter("KHR_materials_emissive_strength"); c.note("KHR_MATERIALS_EMISSIVE_STRENGTH_ZERO_FACTOR", "Without an emissive factor, there's nothing that gets stronger"); c.leave(at) }
+        }
+        if is_object(extension(v, "KHR_materials_ior")) { if real(extension(v, "KHR_materials_ior"), "ior") is .Some(x) { if x != 0.0 && x < 1.0 { let at = c.enter("KHR_materials_ior"); let _ = c.enter("ior"); c.note("VALUE_NOT_IN_RANGE", "$x is out of range"); c.leave(at) } } }
+        let film = extension(v, "KHR_materials_iridescence")
+        if real(film, "iridescenceThicknessMinimum") is .Some(least) {
+            let at = c.enter("KHR_materials_iridescence")
+            if !has(film, "iridescenceThicknessTexture") { let _ = c.enter("iridescenceThicknessMinimum"); c.note("KHR_MATERIALS_IRIDESCENCE_THICKNESS_RANGE_WITHOUT_TEXTURE", "This is only used with a thickness texture") }
+            else if least == (real(film, "iridescenceThicknessMaximum") ?? 400.0) { let _ = c.enter("iridescenceThicknessTexture"); c.note("KHR_MATERIALS_IRIDESCENCE_THICKNESS_TEXTURE_UNUSED", "The thickness is the same everywhere, whatever this texture has") }
+            c.leave(at)
+        }
+        if is_object(volume) {
+            let at = c.enter("KHR_materials_volume")
+            if !is_object(extension(v, "KHR_materials_transmission")) && !is_object(extension(v, "KHR_materials_diffuse_transmission")) { c.note("KHR_MATERIALS_VOLUME_NO_TRANSMISSION", "No light gets into this volume without transmission") }
+            if truth(v, "doubleSided") && (real(volume, "thicknessFactor") ?? 0.0) > 0.0 { c.note("KHR_MATERIALS_VOLUME_DOUBLE_SIDED", "A material with a volume shouldn't be double-sided") }
+            c.leave(at)
+        }
+        c.leave(here)
+        c.leave(was)
+        m.paints.push(move p)
+    }
+    c.leave(top)
+}
+
+// ---- meshes
+
+@derive(Copy, Eq) priv enum Semantic { Position, Normal, Tangent, Coordinates, Color, Joints, Weights, Own, Unknown }
+/// What an attribute is by its name, its number, and if the name is a good one
+priv fn semantic(name: str, morph: bool) -> (Semantic, u64, bool) {
+    if name.starts_with("_") { return (.Own, 0, true) }
+    if name == "POSITION" { return (.Position, 0, true) }
+    if name == "NORMAL" { return (.Normal, 0, true) }
+    if name == "TANGENT" { return (.Tangent, 0, true) }
+    let b = std.bytes.of_str(name)
+    let line = 0u64
+    while line < b.len() && b[line] != 95u8 { line += 1 }
+    let word = b[..line]
+    let s: Semantic = if word == std.bytes.of_str("TEXCOORD") { .Coordinates } else if word == std.bytes.of_str("COLOR") { .Color } else if word == std.bytes.of_str("JOINTS") { .Joints } else if word == std.bytes.of_str("WEIGHTS") { .Weights } else { .Unknown }
+    let (n, digits) = (0u64, b.len() - line)
+    if digits < 2 || digits > 10 || digits > 2 && b[line + 1] == 48u8 { return (s, 0, false) }
+    for x in b[line + 1..] { if x < 48u8 || x > 57u8 { return (s, 0, false) }; n = n * 10 + (x - 48u8).to_u64() }
+    (s, n, s != .Unknown && !(morph && (s == .Joints || s == .Weights)))
+}
+/// Whether an attribute can have numbers like these
+priv fn suits(s: Semantic, a: Acc, morph: bool, quantized: bool) -> bool {
+    let short = a.component is .I8 | .I16
+    let small = a.component is .U8 | .U16
+    let (f, signed, unsigned) = (a.component is .F32 && !a.normalized, short && a.normalized, small && a.normalized)
+    if a.columns > 1 { return s == .Own || s == .Unknown }
+    match s {
+        .Position => a.parts == 3 && (f || quantized && (short || small && !morph))
+        .Normal => a.parts == 3 && (f || quantized && signed)
+        .Tangent => a.parts == (if morph { 3u64 } else { 4 }) && (f || quantized && signed)
+        .Coordinates => a.parts == 2 && (f || unsigned || morph && signed || quantized && (short || small && !morph))
+        .Color => (a.parts == 3 || a.parts == 4) && (f || unsigned || morph && signed)
+        .Joints => a.parts == 4 && small && !a.normalized
+        .Weights => a.parts == 4 && (f || unsigned)
+        .Own | .Unknown => true
+    }
+}
+/// An attribute of a primitive or of a morph target, at the current place
+priv fn attribute(mut c: Check, mut m: Model, i: u64, s: Semantic, morph: bool) {
+    use_accessor(mut c, mut m, i, .Attribute, .Vertices)
+    let a = m.accessors[i]
+    if s == .Position && !(a.low && a.high) { c.note("MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS", "Positions need min and max") }
+    if !suits(s, a, morph, m.quantized) { c.note("MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT", "The attribute can't have ${format(a)}") }
+    else if s == .Own && a.component is .U32 { c.note("MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_UNSIGNED_INT", "Attributes can't have u32") }
+    if a.view != NONE {
+        let v = m.views[a.view]
+        let (_, each) = a.size()
+        if a.from != NONE && a.from % 4 != 0 || v.stride == NONE && each % 4 != 0 { c.note("MESH_PRIMITIVE_ACCESSOR_UNALIGNED", "Every element has to begin at a multiple of 4") }
+        if v.first == NONE { m.views[a.view].first = i } else if !a.vertices && v.stride == NONE { c.note("MESH_PRIMITIVE_ACCESSOR_WITHOUT_BYTESTRIDE", "Several accessors use this buffer view, so it needs a stride") }
+        m.accessors[i].vertices = true
+    }
+}
+priv fn formula(kind: Semantic) -> str { match kind { .Coordinates => "TEXCOORD", .Color => "COLOR", .Joints => "JOINTS", _ => "WEIGHTS" } }
+
+priv fn meshes(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
+    let all = get(d, "meshes")
+    let top = c.enter("meshes")
+    for i in 0..count(all) {
+        let v = item(all, i)
+        let was = c.enter_at(i)
+        let list = get(v, "primitives")
+        let restart = is_object(extension(v, "EXT_mesh_primitive_restart"))
+        let mesh = Mesh { weights: has(v, "weights") }
+        for k in 0..count(list) {
+            let at = c.enter("primitives"); let _ = c.enter_at(k)
+            let p = item(list, k)
+            let n = count(get(p, "targets"))
+            if k == 0 { mesh.targets = n } else if n != mesh.targets { let here = c.path.len(); if n > 0 { let _ = c.enter("targets") }; c.note("MESH_PRIMITIVES_UNEQUAL_TARGETS_COUNT", "This has $n morph targets, the first primitive ${mesh.targets}"); c.leave(here) }
+            if primitive(mut c, p, mut m, i, restart) { mesh.skinned = true }
+            c.leave(at)
+        }
+        if mesh.weights && mesh.targets != NONE && count(get(v, "weights")) != mesh.targets { let at = c.enter("weights"); c.note("MESH_INVALID_WEIGHTS_COUNT", "There are ${count(get(v, "weights"))} weights for ${mesh.targets} morph targets"); c.leave(at) }
+        m.meshes[i] = move mesh
+        c.leave(was)
+    }
+    c.leave(top)
+}
+/// Answers if the primitive has joints and weights
+priv fn primitive(mut c: Check, p: Option<view std.json.Value>, mut m: Model, mesh: u64, restart: bool) -> bool {
+    let attributes = get(p, "attributes")
+    let splats = is_object(extension(p, "KHR_gaussian_splatting"))
+    let vertices = NONE
+    let (seen, most) = ([0u64; 4], [0u64; 4])
+    let bones = Bones { mesh, pointer: "", joints: [], weights: [] }
+    // Texture coordinates by their number, and those whose accessor is there
+    let (coordinates, usable): (Vec<u64>, Vec<u64>) = ([], [])
+    let here = c.enter("attributes")
+    if attributes is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let name: view str = keys[i]
+            let (s, n, ok) = semantic(name, false)
+            let was = c.enter(name)
+            if !ok && !(splats && name.starts_with("KHR_gaussian_splatting:")) { c.note("MESH_PRIMITIVE_INVALID_ATTRIBUTE", "No attribute has this name") }
+            if ok { let k: u64 = match s { .Coordinates => 0, .Color => 1, .Joints => 2, .Weights => 3, _ => 4 }; if k < 4 { seen[k] += 1; most[k] = std.num.max(most[k], n + 1) } }
+            if ok && s == .Coordinates { coordinates.push(n) }
+            let a = whole_of(.Some(values[i]))
+            if a != NONE {
+                if ok && s == .Coordinates { usable.push(n) }
+                attribute(mut c, mut m, a, s, false)
+                let x = m.accessors[a]
+                if vertices == NONE { vertices = x.count } else if x.count != vertices { c.note("MESH_PRIMITIVE_UNEQUAL_ACCESSOR_COUNT", "This has another number of elements than the attributes before") }
+                if x.good {
+                    let fine = suits(s, x, false, m.quantized)
+                    if s == .Normal && fine { m.todo.push(Todo { accessor: a, job: .Unit, pointer: c.here() }) }
+                    if s == .Tangent && fine { m.todo.push(Todo { accessor: a, job: .Tangent, pointer: c.here() }) }
+                    if s == .Color && n == 0 && x.component is .F32 { m.todo.push(Todo { accessor: a, job: .Color, pointer: c.here() }) }
+                    if ok && (s == .Joints || s == .Weights) && n < 16 && x.parts == 4 { pair(mut bones, s == .Joints, n, a) }
+                }
+            }
+            c.leave(was)
+        }
+        for k in 0..4u64 { if seen[k] != most[k] { let s: Semantic = if k == 0 { .Coordinates } else if k == 1 { .Color } else if k == 2 { .Joints } else { .Weights }; c.note("MESH_PRIMITIVE_INDEXED_SEMANTIC_CONTINUITY", "The numbers of ${formula(s)} go up to ${most[k] - 1}, but there are only ${seen[k]}") } }
+        if keys.len() > 0 && !has(attributes, "POSITION") { c.note("MESH_PRIMITIVE_NO_POSITION", "There's no POSITION") }
+        if has(attributes, "TANGENT") && !has(attributes, "NORMAL") { let was = c.enter("TANGENT"); c.note("MESH_PRIMITIVE_TANGENT_WITHOUT_NORMAL", "Tangents need a NORMAL"); c.leave(was) }
+        if seen[2] != seen[3] { c.note("MESH_PRIMITIVE_JOINTS_WEIGHTS_MISMATCH", "There are ${seen[2]} JOINTS, but ${seen[3]} WEIGHTS") }
+    }
+    c.leave(here)
+    bones.pointer = c.here()
+    let skinned = seen[2] > 0 && seen[2] == seen[3]
+    if skinned { m.bones.push(move bones) }
+
+    // indices
+    let (mode, i) = (if has(p, "mode") { whole(p, "mode") } else if is_object(p) { 4 } else { NONE }, whole(p, "indices"))
+    let many = vertices
+    if i != NONE {
+        let was = c.enter("indices")
+        use_accessor(mut c, mut m, i, .Indices, .Indices)
+        let a = m.accessors[i]
+        if strided(m, i) { c.note("MESH_PRIMITIVE_INDICES_ACCESSOR_WITH_BYTESTRIDE", "The buffer view of indices can't have a stride") }
+        if a.parts != 1 || a.normalized || !(a.component is .U8 | .U16 | .U32) { c.note("MESH_PRIMITIVE_INDICES_ACCESSOR_INVALID_FORMAT", "Indices can't have ${format(a)}") }
+        else if a.good { m.todo.push(Todo { accessor: i, job: .Indices { vertices: if vertices == NONE { 0 } else { vertices }, triangles: mode == 4, restart }, pointer: c.here() }) }
+        many = a.count
+        c.leave(was)
+    }
+    if many != NONE && mode != NONE && (mode == 1 && many % 2 != 0 || (mode == 2 || mode == 3) && many < 2 || mode == 4 && many % 3 != 0 || mode > 4 && many < 3) { c.note("MESH_PRIMITIVE_INCOMPATIBLE_MODE", "$many vertices don't fit to the mode $mode") }
+
+    // materials, also those of variants
+    let (needed, tangents, asked, seen_paints): (Vec<u64>, bool, bool, Vec<u64>) = ([], has(attributes, "TANGENT") && has(attributes, "NORMAL"), false, [])
+    let variants = get(extension(p, "KHR_materials_variants"), "mappings")
+    for k in 0..count(variants) + 1 {
+        let own = k == 0
+        let x = whole(if own { p } else { item(variants, k - 1) }, "material")
+        if x == NONE || seen_paints.contains(x) { continue }
+        seen_paints.push(x)
+        let was = c.path.len()
+        if !own { let _ = c.enter("extensions"); let _ = c.enter("KHR_materials_variants"); let _ = c.enter("mappings"); let _ = c.enter_at(k - 1) }
+        let _ = c.enter("material")
+        for t in m.paints[x].textures { if !coordinates.contains(t.1) { c.note("MESH_PRIMITIVE_TOO_FEW_TEXCOORDS", "${t.0} needs TEXCOORD_${t.1}") }; for n in [t.1, t.2] { if !needed.contains(n) { needed.push(n) } } }
+        if m.paints[x].normal || m.paints[x].others { if !tangents && !asked { if m.paints[x].normal { c.note("MESH_PRIMITIVE_GENERATED_TANGENT_SPACE", "The material needs tangents. Those that programs make can differ") } else { c.note("MESH_PRIMITIVE_NO_TANGENT_SPACE", "The material needs tangents, and has no normal texture to make them from") } }; asked = true }
+        c.leave(was)
+    }
+    if tangents && !asked { let was = c.enter("attributes"); let _ = c.enter("TANGENT"); c.note("UNUSED_MESH_TANGENT", "Without a normal texture, nothing uses the tangents"); c.leave(was) }
+    // Impostors have textures of their own, with any coordinates
+    let odd = is_object(extension(p, "NEEDLE_mesh_impostor")) || is_object(extension(p, "NEEDLE_box_impostor")) || is_object(extension(p, "NEEDLE_pixel_impostor"))
+    if !odd { for n in usable { if !needed.contains(n) { let was = c.enter("attributes"); let _ = c.enter("TEXCOORD_$n"); c.note("UNUSED_OBJECT", "Nothing refers to this"); c.leave(was) } } }
+    unique_variants(mut c, variants)
+
+    // morph targets
+    let targets = get(p, "targets")
+    let size = if attributes is .Some(x) { x.len() } else { 0 }
+    for k in 0..count(targets) {
+        let was = c.enter("targets"); let _ = c.enter_at(k)
+        if item(targets, k) is .Some(.Object { keys, values }) {
+            for j in 0..keys.len() {
+                let name: view str = keys[j]
+                let (s, _, ok) = semantic(name, true)
+                let at = c.enter(name)
+                if !ok { c.note("MESH_PRIMITIVE_INVALID_ATTRIBUTE", "No attribute of a morph target has this name") }
+                let a = whole_of(.Some(values[j]))
+                if a != NONE {
+                    if !c.may(size) { break }
+                    let base = whole(attributes, name)
+                    attribute(mut c, mut m, a, s, true)
+                    if base == NONE { c.note("MESH_PRIMITIVE_MORPH_TARGET_NO_BASE_ACCESSOR", "The primitive itself has no $name") }
+                    else if m.accessors[base].count != m.accessors[a].count { c.note("MESH_PRIMITIVE_MORPH_TARGET_INVALID_ATTRIBUTE_COUNT", "The primitive itself has another number of elements") }
+                }
+                c.leave(at)
+            }
+        }
+        c.leave(was)
+    }
+
+    // What is compressed by Draco has to be in the primitive too
+    let draco = get(extension(p, "KHR_draco_mesh_compression"), "attributes")
+    if draco is .Some(.Object { keys, .. }) { for i in 0..keys.len() { let k = keys[i].clone(); if !has(attributes, k) { let was = c.enter("extensions"); let _ = c.enter("KHR_draco_mesh_compression"); let _ = c.enter("attributes"); let _ = c.enter(k); c.note("MESH_PRIMITIVE_INVALID_ATTRIBUTE", "The primitive itself has no $k"); c.leave(was) } } }
+    let v = whole(extension(p, "KHR_draco_mesh_compression"), "bufferView")
+    if v != NONE { let was = c.enter("extensions"); let _ = c.enter("KHR_draco_mesh_compression"); let _ = c.enter("bufferView"); use_view(mut c, mut m, v, .Other); c.leave(was) }
+    skinned
+}
+/// Joints and weights with the same number belong together
+priv fn pair(mut b: Bones, joints: bool, n: u64, a: u64) {
+    while b.joints.len() <= n { b.joints.push(NONE); b.weights.push(NONE) }
+    if joints { b.joints[n] = a } else { b.weights[n] = a }
+}
+priv fn unique_variants(mut c: Check, mappings: Option<view std.json.Value>) {
+    let seen: Vec<u64> = []
+    for k in 0..count(mappings) {
+        let list = get(item(mappings, k), "variants")
+        for j in 0..count(list) {
+            let n = whole_of(item(list, j))
+            if n == NONE { continue }
+            while seen.len() <= n { seen.push(0) }
+            if seen[n] > 0 { let was = c.enter("extensions"); let _ = c.enter("KHR_materials_variants"); let _ = c.enter("mappings"); let _ = c.enter_at(k); let _ = c.enter("variants"); let _ = c.enter_at(j); c.note("KHR_MATERIALS_VARIANTS_NON_UNIQUE_VARIANT", "The primitive has a material for this variant already"); c.leave(was) }
+            seen[n] += 1
+        }
+    }
+}

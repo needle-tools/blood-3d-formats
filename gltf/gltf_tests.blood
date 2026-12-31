@@ -123,3 +123,10 @@ test "an extension goes with the last thing in its list" {
     try { g.prune(gltf.KINDS, [])? } catch { gltf.Unknown { .. } => { assert false } }
     assert g.khr_lights_punctual is .None && !g.json().contains("lights\":")
 }
+
+test "addresses with data in capitals and without padding, and a matrix that ends with its last number" {
+    for uri in ["DATA:application/octet-stream;BASE64,AQIDAAQFBgAHCAk=", "data:application/octet-stream;base64,AQIDAAQFBgAHCAk"] {
+        let g = gltf.open(std.bytes.of_str("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"uri\":\"$uri\",\"byteLength\":11}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":11}],\"accessors\":[{\"bufferView\":0,\"componentType\":5121,\"type\":\"MAT3\",\"count\":1}]}"), [])?
+        assert g.reals(gltf.AccessorId { at: 0 }) == .Some([1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])
+    }
+}

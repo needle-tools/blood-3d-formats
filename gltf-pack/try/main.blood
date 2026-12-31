@@ -11,7 +11,7 @@ priv fn run(how: str, from: str, to: str) -> str needs { std.sys.Host, std.tasks
     let names: Vec<str> = [b.uri.clone() for b in d.buffers if b.uri.len() > 0]
     for x in d.images { if x.uri.len() > 0 { names.push(x.uri.clone()) } }
     for uri in names {
-        if uri.starts_with("data:") { continue }
+        if gltf.is_inline(uri) { continue }
         let path = try { str.from_utf8_lossy(std.enc.percent_decode_bytes(std.bytes.of_str(uri))?) } catch { _ => uri.clone() }
         sides.push(gltf.Side { uri: uri.clone(), data: std.sys.Fs.read("$folder$path")? })
     }

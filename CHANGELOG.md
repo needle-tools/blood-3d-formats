@@ -6,6 +6,7 @@
 
 - `gltf` opens any glTF file as typed data and writes it again. It has a type for everything in glTF 2.0 and 51 extensions, and keeps extensions and `extras` that it doesn't know.
 - `prune()`, `join()`, `remove()` and `resample()` make files smaller or take things out. All references get their new numbers, also those in extensions and animation pointers.
+- `gltf_validate` finds mistakes in glTF files, with the codes, severities and JSON pointers of the Khronos validator. It also checks extensions that the original doesn't know.
 - `gltf_pack` packs the geometry with Draco or meshopt. Morph targets, animations and skins become smaller too.
 - `unpack()` turns packed geometry back into plain data, for programs that can't read Draco or meshopt.
 - Encoders for Draco, meshopt and Zstandard, in the packages `blood_draco`, `blood_meshopt` and `blood_zstd`.

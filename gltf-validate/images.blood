@@ -1,0 +1,97 @@
+namespace gltf_validate
+
+// The first bytes of pictures
+
+/// Like `gltf.mime_of`, but for the whole signature of PNG, and for DDS. The original needs 14 bytes too
+priv fn kind_of(b: [u8]) -> str {
+    if b.len() < 14 { return "" }
+    let s = gltf.mime_of(b)
+    if s == "image/png" && std.bytes.load_u32_be(b, 4) != 0x0d0a1a0a { "" } else if s.is_empty() && std.bytes.load_u32_be(b, 0) == 0x44445320 { "image/vnd-ms.dds" } else { s }
+}
+@derive(Copy, Eq) priv enum State { Fine, Short, Broken }
+/// odd: a PNG says something about its colors or pixels that programs with glTF ignore
+priv struct Picture { state: State = State.Fine, width: u64 = 1, height: u64 = 1, odd: bool = false }
+
+/// Whether a cHRM chunk has the colors of sRGB
+priv fn usual_colors(b: [u8], p: u64) -> bool { let all = [31270u32, 32900, 64000, 33000, 30000, 60000, 15000, 6000]; for i in 0..8u64 { if std.bytes.load_u32_be(b, p + i * 4) != all[i] { return false } }; true }
+priv fn png(b: [u8]) -> Picture {
+    let r = Picture {}
+    let at = 8u64
+    while true {
+        if b.len() - at < 8 { r.state = .Short; return r }
+        let (long, kind) = (std.bytes.load_u32_be(b, at).to_u64(), std.bytes.load_u32_be(b, at + 4))
+        if at == 8 && (kind != 0x49484452 || long != 13) { r.state = .Broken; return r }
+        if kind == 0x49444154 { return r }
+        if long + 12 > b.len() - at { r.state = .Short; return r }
+        let p = at + 8
+        if at == 8 { r.width = std.bytes.load_u32_be(b, p).to_u64(); r.height = std.bytes.load_u32_be(b, p + 4).to_u64() }
+        // gAMA, iCCP, cHRM, pHYs
+        if kind == 0x67414d41 && long == 4 && std.bytes.load_u32_be(b, p) != 45455 && std.bytes.load_u32_be(b, p) != 100000 || kind == 0x69434350 || kind == 0x6348524d && !(long == 32 && usual_colors(b, p)) || kind == 0x70485973 && long == 9 && std.bytes.load_u32_be(b, p) != std.bytes.load_u32_be(b, p + 4) { r.odd = true }
+        at = p + long + 4
+    }
+    r
+}
+priv fn jpeg(b: [u8]) -> Picture {
+    let r = Picture {}
+    let at = 2u64
+    while true {
+        if at + 4 > b.len() { r.state = .Short; return r }
+        if b[at] != 0xffu8 { r.state = .Broken; return r }
+        let kind = b[at + 1]
+        if kind == 0xffu8 { at += 1; continue }
+        let long = std.bytes.load_u16_be(b, at + 2).to_u64()
+        if long < 2 { r.state = .Broken; return r }
+        if kind >= 0xc0u8 && kind <= 0xcfu8 && kind != 0xc4u8 && kind != 0xc8u8 && kind != 0xccu8 {
+            if at + 9 > b.len() { r.state = .Short; return r }
+            r.height = std.bytes.load_u16_be(b, at + 5).to_u64()
+            r.width = std.bytes.load_u16_be(b, at + 7).to_u64()
+            return r
+        }
+        if kind == 0xdau8 || kind == 0xd9u8 { r.state = .Broken; return r }
+        at += 2 + long
+    }
+    r
+}
+priv fn webp(b: [u8]) -> Picture {
+    let r = Picture {}
+    if b.len() < 30 { r.state = .Short; return r }
+    let kind = std.bytes.load_u32_be(b, 12)
+    if kind == 0x56503820 { r.width = (std.bytes.load_u16_le(b, 26) & 0x3fffu16).to_u64(); r.height = (std.bytes.load_u16_le(b, 28) & 0x3fffu16).to_u64() }
+    else if kind == 0x5650384c { let x = std.bytes.load_u32_le(b, 21); r.width = (x & 0x3fff).to_u64() + 1; r.height = (x >> 14 & 0x3fff).to_u64() + 1 }
+    else if kind == 0x56503858 { r.width = (std.bytes.load_u32_le(b, 24) & 0xffffff).to_u64() + 1; r.height = (std.bytes.load_u32_le(b, 26) >> 8).to_u64() + 1 }
+    else { r.state = .Broken }
+    r
+}
+priv fn even(n: u64) -> bool { n > 0 && n & (n - 1) == 0 }
+
+/// Looks at a picture. Answers what it is, by the file or by itself
+priv fn image(mut c: Check, b: [u8], at: str, key: str, said: str) -> str {
+    let is = kind_of(b)
+    if is.is_empty() { c.note_at("IMAGE_UNRECOGNIZED_FORMAT", at, "This is not a picture that is known here"); return said.clone() }
+    for p in PICTURES { if p.1 == is && !declared(c, p.0) { c.note_at("IMAGE_NON_ENABLED_MIME_TYPE", at, "$is needs the extension ${p.0}") } }
+    if !said.is_empty() && said != is { c.note_at("IMAGE_MIME_TYPE_INVALID", "$at/$key", "The file says $said, but this is $is") }
+    let r = match is { "image/png" => png(b), "image/jpeg" => jpeg(b), "image/webp" => webp(b), "image/ktx2" => if b.len() < 28 { Picture { state: .Short } } else { Picture { width: std.bytes.load_u32_le(b, 20).to_u64(), height: std.bytes.load_u32_le(b, 24).to_u64() } }, _ => Picture {} }
+    match r.state {
+        .Short => c.note_at("IMAGE_UNEXPECTED_EOS", at, "The picture ends too early")
+        .Broken => c.note_at("IMAGE_DATA_INVALID", at, "The picture can't be read")
+        .Fine => {
+            if !even(r.width) || !even(r.height) { c.note_at("IMAGE_NPOT_DIMENSIONS", at, "${r.width} x ${r.height} are not powers of two") }
+            if r.odd { c.note_at("IMAGE_FEATURES_UNSUPPORTED", at, "The picture has settings for color or pixel shape that glTF ignores") }
+        }
+    }
+    if said.is_empty() { is } else { said.clone() }
+}
+
+/// Whether textures use images of the right kind
+priv fn pictures(mut c: Check, d: Option<view std.json.Value>, kinds: Vec<str>) {
+    let all = get(d, "textures")
+    for i in 0..count(all) {
+        let v = item(all, i)
+        let x = whole(v, "source")
+        if x != NONE { if !kinds[x].is_empty() && kinds[x] != "image/png" && kinds[x] != "image/jpeg" { c.note_at("TEXTURE_INVALID_IMAGE_MIME_TYPE", "/textures/$i/source", "Without an extension, textures are PNG or JPEG, not ${kinds[x]}") } }
+        for p in PICTURES {
+            let y = whole(extension(v, p.0), "source")
+            if y != NONE { if !kinds[y].is_empty() && kinds[y] != p.1 { c.note_at("TEXTURE_INVALID_IMAGE_MIME_TYPE", "/textures/$i/extensions/${p.0}/source", "This has to be ${p.1}, not ${kinds[y]}") } }
+        }
+    }
+}

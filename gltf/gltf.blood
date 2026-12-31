@@ -113,14 +113,17 @@ pub fn chunks(file: [u8]) -> ([u8], [u8]) fails { Bad } {
     (file[20..20 + size], file[next + 8..next + 8 + more])
 }
 
+priv fn small(b: [u8]) -> str { let o: Vec<u8> = [if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x } for x in b]; str.from_utf8_lossy(o) }
+/// Does the address itself hold the data?
+pub fn is_inline(uri: str) -> bool { let b = std.bytes.of_str(uri); b.len() > 4 && small(b[..5]) == "data:" }
 /// What a data: address holds
 pub fn inline_data(uri: str) -> Option<Vec<u8>> {
     let b = std.bytes.of_str(uri)
     let comma: u64 = 0
     while comma < b.len() && b[comma] != 44u8 { comma += 1 }
-    if !uri.starts_with("data:") || comma == b.len() { return .None }
-    let coded = str.from_utf8_lossy(b[..comma]).ends_with(";base64")
-    try { .Some(if coded { std.enc.base64_decode_vec(b[comma + 1..], .Standard)? } else { std.enc.percent_decode_bytes(b[comma + 1..])? }) } catch { _ => .None }
+    if !is_inline(uri) || comma == b.len() { return .None }
+    let coded = small(b[..comma]).ends_with(";base64")
+    try { .Some(if coded { std.enc.base64_decode_vec_with(b[comma + 1..], .Standard, .Lenient)? } else { std.enc.percent_decode_bytes(b[comma + 1..])? }) } catch { _ => .None }
 }
 priv fn put_side(mut to: std.bytes.Bytes, uri: str, sides: [Side]) -> Option<u64> {
     if inline_data(uri) is .Some(d) { let n = d.len(); to.push_bytes(d); return .Some(n) }

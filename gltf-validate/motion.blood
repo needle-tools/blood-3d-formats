@@ -1,0 +1,151 @@
+namespace gltf_validate
+
+// Animations
+
+/// What a JSON pointer leads to. parts: how many numbers it has. exact: whether it's true or false, or a rotation, which have formats of their own
+@derive(Copy, Eq) priv enum Aim { Lost, Unknown, Flag, Turn, Numbers { parts: u64 } }
+
+/// Follows a pointer by the schemas, as a property that isn't in the file can move too
+priv fn aim(d: Option<view std.json.Value>, m: Model, pointer: str) -> Aim {
+    let parts = pointer.split("/")
+    if parts.len() < 2 { return .Lost }
+    step(d, m, parts, 1, GLTF)
+}
+/// Goes on from part `from` in an object of a type
+priv fn step(v: Option<view std.json.Value>, m: Model, parts: Vec<str>, from: u64, kind: u64) -> Aim {
+    let at = from
+    if at < parts.len() {
+        let key = parts[at].replace("~1", "/").replace("~0", "~")
+        at += 1
+        if key == "extensions" && at < parts.len() {
+            let name = parts[at].clone()
+            at += 1
+            let to = NONE
+            for p in KINDS[kind].place..KINDS[kind].places { if PLACES[p].name == name { to = PLACES[p].kind } }
+            if to == NONE { return .Unknown }
+            return if is_object(extension(v, name)) { step(extension(v, name), m, parts, at, to) } else { .Lost }
+        }
+        let f = KINDS[kind].from
+        while f < KINDS[kind].to && FIELDS[f].key != key { f += 1 }
+        if f == KINDS[kind].to { return .Lost }
+        let s = SHAPES[FIELDS[f].shape]
+        // Morph weights come from the mesh if the node has none
+        let weights = key == "weights" && at <= 4
+        if weights { let n = count(get(v, key)); if n == 0 && parts[1] == "nodes" { let i = number(parts[2]); if i < m.nodes.len() { let x = m.nodes[i].mesh; if x != NONE { n = m.meshes[x].targets } } } else if n == 0 { let i = number(parts[2]); if i < m.meshes.len() { n = m.meshes[i].targets } }; if at == parts.len() { return .Numbers { parts: if n == NONE { 0 } else { n } } }; return if at + 1 == parts.len() && number(parts[at]) < n { .Numbers { parts: 1 } } else { .Lost } }
+        if s.is == .Object { return step(get(v, key), m, parts, at, s.of) }
+        if s.is == .List && SHAPES[s.of].is == .Object {
+            if at + 1 >= parts.len() { return .Lost }
+            let x = item(get(v, key), number(parts[at]))
+            return if is_object(x) { step(x, m, parts, at + 1, SHAPES[s.of].of) } else { .Lost }
+        }
+        if at + 1 == parts.len() && s.is == .List { return if number(parts[at]) < s.most { .Numbers { parts: 1 } } else { .Lost } }
+        if at < parts.len() { return .Lost }
+        return match s.is { .Bool => .Flag, .Number | .Int => .Numbers { parts: 1 }, .List => if key == "rotation" && parts.len() == 4 && parts[1] == "nodes" { .Turn } else if s.most > 0 { .Numbers { parts: s.most } } else { .Unknown }, _ => .Lost }
+    }
+    .Lost
+}
+priv fn number(s: str) -> u64 { let b = std.bytes.of_str(s); if b.len() == 0 || b.len() > 9 { return NONE }; let n = 0u64; for x in b { if x < 48u8 || x > 57u8 { return NONE }; n = n * 10 + (x - 48u8).to_u64() }; n }
+
+priv fn animations(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
+    let all = get(d, "animations")
+    let top = c.enter("animations")
+    for i in 0..count(all) { let was = c.enter_at(i); animation(mut c, d, item(all, i), mut m); c.leave(was) }
+    c.leave(top)
+}
+priv fn animation(mut c: Check, d: Option<view std.json.Value>, v: Option<view std.json.Value>, mut m: Model) {
+    let (samplers, channels) = (get(v, "samplers"), get(v, "channels"))
+    if !is_list(samplers) || !is_list(channels) { return }
+    let used: Vec<bool> = Vec.filled(count(samplers), false)
+    for i in 0..count(samplers) {
+        let s = item(samplers, i)
+        let was = c.enter("samplers"); let _ = c.enter_at(i)
+        let (a, b) = (whole(s, "input"), whole(s, "output"))
+        if a != NONE {
+            let at = c.enter("input")
+            use_accessor(mut c, mut m, a, .Input, .Other)
+            let x = m.accessors[a]
+            if strided(m, a) { c.note("ANIMATION_SAMPLER_ACCESSOR_WITH_BYTESTRIDE", "The buffer view of an animation can't have a stride") }
+            if x.parts != 1 || !(x.component is .F32) || x.normalized { c.note("ANIMATION_SAMPLER_INPUT_ACCESSOR_INVALID_FORMAT", "Times have to be single numbers in f32, not ${format(x)}") }
+            else if x.good { m.todo.push(Todo { accessor: a, job: .Times, pointer: c.here() }) }
+            if !(x.low && x.high) { c.note("ANIMATION_SAMPLER_INPUT_ACCESSOR_WITHOUT_BOUNDS", "Times need min and max") }
+            if text(s, "interpolation") == "CUBICSPLINE" && (x.count < 2 || x.count == NONE) { c.note("ANIMATION_SAMPLER_INPUT_ACCESSOR_TOO_FEW_ELEMENTS", "A cubic spline needs 2 times or more") }
+            c.leave(at)
+        }
+        if b != NONE {
+            let at = c.enter("output")
+            use_accessor(mut c, mut m, b, .Output, .Other)
+            if strided(m, b) { c.note("ANIMATION_SAMPLER_ACCESSOR_WITH_BYTESTRIDE", "The buffer view of an animation can't have a stride") }
+            c.leave(at)
+        }
+        c.leave(was)
+    }
+    let goals: Vec<(str, u64)> = []
+    for i in 0..count(channels) {
+        let x = item(channels, i)
+        let was = c.enter("channels"); let _ = c.enter_at(i)
+        let (t, n) = (get(x, "target"), whole(x, "sampler"))
+        let (node, path) = (whole(t, "node"), text(t, "path"))
+        let at = c.enter("target")
+        let to: Aim = .Unknown
+        let e = extension(t, "KHR_animation_pointer")
+        if is_object(e) {
+            let _ = c.enter("extensions"); let _ = c.enter("KHR_animation_pointer")
+            if has(t, "node") { c.note("KHR_ANIMATION_POINTER_ANIMATION_CHANNEL_TARGET_NODE", "With a pointer, there can't be a node") }
+            if path != "pointer" { c.note("KHR_ANIMATION_POINTER_ANIMATION_CHANNEL_TARGET_PATH", "With a pointer, the path has to be \"pointer\"") }
+            let p = text(e, "pointer")
+            if has(e, "pointer") && is_pointer(p) {
+                to = aim(d, m, p)
+                if to == .Lost { let _ = c.enter("pointer"); c.note("UNRESOLVED_REFERENCE", "Nothing at $p can be animated") }
+                goals.push((p.clone(), i))
+            }
+        } else {
+            if node != NONE {
+                let y = m.nodes[node]
+                let moves = path == "translation" || path == "rotation" || path == "scale"
+                if moves && y.matrix { c.note("ANIMATION_CHANNEL_TARGET_NODE_MATRIX", "Node $node has a matrix, so its $path can't be animated") }
+                if moves && y.skin != NONE { let _ = c.enter("path"); c.note("ANIMATION_CHANNEL_TARGET_NODE_SKIN", "What moves the node doesn't move a skinned mesh"); c.leave(at); let _ = c.enter("target") }
+                let targets = if y.mesh != NONE && m.meshes[y.mesh].targets != NONE { m.meshes[y.mesh].targets } else { 0 }
+                if path == "weights" && targets == 0 { c.note("ANIMATION_CHANNEL_TARGET_NODE_WEIGHTS_NO_MORPHS", "Node $node has no morph targets") }
+                goals.push(("/nodes/$node/$path", i))
+                if path == "weights" && targets > 0 { to = .Numbers { parts: targets } }
+            }
+            if path == "translation" || path == "scale" { to = .Numbers { parts: 3 } } else if path == "rotation" { to = .Turn }
+        }
+        c.leave(at)
+        if n != NONE {
+            let here = c.enter("sampler")
+            if n >= used.len() { c.note("UNRESOLVED_REFERENCE", "There's no number $n in samplers") }
+            else { used[n] = true; output(mut c, item(samplers, n), mut m, to, path) }
+            c.leave(here)
+        }
+        c.leave(was)
+    }
+    // Channels with the same goal, next to each other
+    goals.sort_by { (a: (str, u64), b: (str, u64)) -> std.Ordering => match a.0.cmp(b.0) { .Equal => a.1.cmp(b.1), o => o } }
+    for i in 0..goals.len() {
+        let j = i + 1
+        while j < goals.len() && c.may(1) { if goals[j].0 != goals[i].0 { break }; let was = c.enter("channels"); let _ = c.enter_at(goals[i].1); let _ = c.enter("target"); c.note("ANIMATION_DUPLICATE_TARGETS", "Channel ${goals[j].1} moves the same"); c.leave(was); j += 1 }
+    }
+    for i in 0..used.len() { if !used[i] { let was = c.enter("samplers"); let _ = c.enter_at(i); c.note("UNUSED_OBJECT", "Nothing refers to this"); c.leave(was) } }
+}
+/// The values of a channel, at its sampler
+priv fn output(mut c: Check, s: Option<view std.json.Value>, mut m: Model, to: Aim, path: str) {
+    let (a, b) = (whole(s, "input"), whole(s, "output"))
+    if b == NONE { return }
+    let (x, cubic) = (m.accessors[b], text(s, "interpolation") == "CUBICSPLINE")
+    let (f, small) = (x.component is .F32 && !x.normalized, x.normalized && x.component is .I8 | .U8 | .I16 | .U16)
+    // Extra weights are a list of single numbers. Properties behind a pointer can be whole numbers too
+    let (ok, each) = match to {
+        .Lost | .Unknown => (true, 0u64)
+        .Flag => (x.parts == 1 && x.component is .U8 && !x.normalized, 1u64)
+        .Turn => (x.parts == 4 && x.columns == 1 && (f || small), 1u64)
+        .Numbers { parts } => if path == "weights" || path == "pointer" && (parts > 4 || x.parts == 1) { (x.parts == 1 && (f || small || path == "pointer"), parts) } else { (x.parts == parts && x.columns == 1 && (f || path == "pointer"), 1u64) }
+    }
+    if !ok { c.note("ANIMATION_SAMPLER_OUTPUT_ACCESSOR_INVALID_FORMAT", "The values can't have ${format(x)}") }
+    else if to == .Turn && x.good { m.todo.push(Todo { accessor: b, job: .Turns { cubic }, pointer: c.here() }) }
+    if a == NONE || each == 0 || x.count == NONE { return }
+    let times = m.accessors[a].count
+    if times == NONE { return }
+    let need = times.to_f64() * each.to_f64() * (if cubic { 3.0 } else { 1.0 })
+    if x.count.to_f64() != need { c.note("ANIMATION_SAMPLER_OUTPUT_ACCESSOR_INVALID_COUNT", "There are ${x.count} values, but the times need $need") }
+}

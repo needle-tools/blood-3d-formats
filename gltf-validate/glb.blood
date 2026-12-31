@@ -1,0 +1,53 @@
+namespace gltf_validate
+
+/// The JSON and the binary chunk of a file: where they begin, and how long they are. broken: the container ends too early, so its data can't be trusted
+struct Container { text: (u64, u64), bin: Option<(u64, u64)> = .None, broken: bool = false }
+
+priv fn hex(x: u32) -> str { let s = "0x"; for i in 0..8u32 { let d = (x >> (28 - i * 4) & 15u32).to_u8(); s.push(str.from_utf8_lossy([if d < 10u8 { 48u8 + d } else { 87u8 + d }])) }; s }
+fn Check.glb(mut c: Check, code: str, offset: u64, message: str) { c.put(code, "", .Some(offset), message) }
+
+const JSON: u32 = 0x4e4f534a
+const BIN: u32 = 0x004e4942
+
+/// Splits a GLB. A .gltf is all text
+priv fn container(mut c: Check, file: [u8]) -> Container {
+    let r = Container { text: (0, 0) }
+    if file.len() == 0 { c.note_at("INVALID_JSON", "", "The file is empty"); return r }
+    if file[0] != 103u8 { r.text = (0, file.len()); return r }
+    c.glb = true
+    let size = file.len()
+    if size < 12 { c.glb("GLB_UNEXPECTED_END_OF_HEADER", size, "The file ends inside of its header"); return r }
+    let magic = std.bytes.load_u32_le(file, 0)
+    if magic != 0x46546c67 { c.glb("GLB_INVALID_MAGIC", 0, "The file begins with ${hex(magic)}, not with glTF"); return r }
+    let version = std.bytes.load_u32_le(file, 4)
+    if version != 2 { c.glb("GLB_INVALID_VERSION", 4, "Version $version of GLB isn't known"); return r }
+    let said = std.bytes.load_u32_le(file, 8).to_u64()
+    if said < 16 { c.glb("GLB_LENGTH_TOO_SMALL", 8, "A length of $said is too small for a GLB") }
+    let (at, index) = (12u64, 0u64)
+    // The length counts where a chunk ends, as only then the next one begins
+    while at < size && at != said {
+        if size - at < 8 { c.glb("GLB_UNEXPECTED_END_OF_CHUNK_HEADER", size, "The file ends inside of the header of a chunk"); r.broken = true; return r }
+        let (long, kind) = (std.bytes.load_u32_le(file, at).to_u64(), std.bytes.load_u32_le(file, at + 4))
+        let (name, from) = (hex(kind), at + 8)
+        if long & 3 != 0 { c.glb("GLB_CHUNK_LENGTH_UNALIGNED", at, "The length of chunk $name is not a multiple of 4") }
+        if from + long > said { c.glb("GLB_CHUNK_TOO_BIG", at, "Chunk $name with $long bytes is longer than the GLB") }
+        if index == 0 && kind != JSON { c.glb("GLB_UNEXPECTED_FIRST_CHUNK", at, "The first chunk is $name, not JSON") }
+        let whole = long <= size - from
+        if kind == JSON || kind == BIN {
+            let again = if kind == JSON { index > 0 && r.text.1 > 0 } else { r.bin is .Some(_) }
+            if kind == JSON && long == 0 { c.glb("GLB_EMPTY_CHUNK", at, "Chunk $name is empty") }
+            if kind == BIN && long == 0 { c.glb("GLB_EMPTY_BIN_CHUNK", at, "An empty binary chunk can be left out") }
+            if again { c.glb("GLB_DUPLICATE_CHUNK", at, "There's a chunk $name already") }
+            else {
+                if kind == BIN && index > 1 { c.glb("GLB_UNEXPECTED_BIN_CHUNK", at, "The binary chunk has to be the second one") }
+                if whole && long > 0 || kind == BIN { if kind == BIN { r.bin = .Some((from, if whole { long } else { size - from })) } else if index == 0 { r.text = (from, long) } }
+            }
+        } else { c.glb("GLB_UNKNOWN_CHUNK_TYPE", at, "Chunk $name isn't known") }
+        if !whole { c.glb("GLB_UNEXPECTED_END_OF_CHUNK_DATA", size, "The file ends inside of a chunk"); r.broken = true; return r }
+        at = from + long
+        index += 1
+    }
+    if at < size { c.glb("GLB_EXTRA_DATA", at, "There are ${size - at} bytes after the end of the GLB") }
+    else if said != at { c.glb("GLB_LENGTH_MISMATCH", size, "The header says $said bytes, but there are $size") }
+    r
+}

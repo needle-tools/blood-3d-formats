@@ -1,0 +1,277 @@
+namespace gltf_validate
+
+// The first stage: the JSON against the tables in table.blood. What's wrong is left out, or null in lists whose numbers mean something
+
+/// Extensions whose rules are checked without a type of their own
+const BARE: [str; 2] = ["KHR_mesh_quantization", "GODOT_single_root"]
+/// What images can be with an extension: the extension, its format, and the name of the format
+const PICTURES: [(str, str); 4] = [("EXT_texture_webp", "image/webp"), ("KHR_texture_basisu", "image/ktx2"), ("EXT_texture_avif", "image/avif"), ("MSFT_texture_dds", "image/vnd-ms.dds")]
+
+priv fn declared(c: Check, name: str) -> bool { try { let _ = c.names.binary_search(name)?; true } catch { std.NotFound => false } }
+/// What a value looks like in a message
+priv fn shown(v: std.json.Value) -> str { match v { .Object { .. } => "an object", .List { .. } => "a list", _ => { let s = v.encode(); if s.len() > 80 { let n = s.floor_char_boundary(80); let t = s[..n].clone(); "$t..." } else { s } } } }
+
+/// Which things there are, before anything refers to them, and which extensions are declared
+priv fn survey(mut c: Check, doc: Option<view std.json.Value>) {
+    for k in gltf.KINDS {
+        let list = if at_top(k) { get(doc, list_of(k)) } else { get(extension(doc, extension_of(k)), list_of(k)) }
+        let n = count(list)
+        c.has_list.push(at_top(k) || has(get(doc, "extensions"), extension_of(k)))
+        // Packets of metadata can be anything
+        let there = [k == .Packet || is_object(item(list, i)) for i in 0..n]
+        // Lists in extensions are lost with one bad thing in them, as their numbers can't be trusted
+        if !at_top(k) && there.contains(false) { there = Vec.filled(n, false) }
+        c.there.push(move there)
+        c.used.push(Vec.filled(n, false))
+    }
+    let names = get(doc, "extensionsUsed")
+    let ok = true
+    for i in 0..count(names) { if is_text(item(names, i)) { c.names.push(text_at(names, i)) } else { ok = false } }
+    if !ok { c.names = [] }
+    c.names.sort()
+}
+/// The parts of `Kind.path`, "/nodes/" or "/extensions/NAME/lights/"
+priv fn at_top(k: gltf.Kind) -> bool { !k.path().starts_with("/extensions/") }
+priv fn extension_of(k: gltf.Kind) -> str { let p = k.path().split("/"); if p.len() > 4 { p[2].clone() } else { "" } }
+priv fn list_of(k: gltf.Kind) -> str { let p = k.path().split("/"); p[p.len() - 2].clone() }
+
+/// Marks keys that come again later. Only the last one counts
+priv fn repeated(keys: Vec<str>) -> Vec<bool> {
+    let n = keys.len()
+    let r: Vec<bool> = Vec.filled(n, false)
+    if n <= 32 { for i in 0..n { for j in i + 1..n { if keys[i] == keys[j] { r[i] = true; break } } }; return r }
+    let order: Vec<u64> = [i for i in 0..n]
+    order.sort_by { (a: u64, b: u64) -> std.Ordering => match keys[a].cmp(keys[b]) { .Equal => a.cmp(b), o => o } }
+    for i in 1..n { if keys[order[i]] == keys[order[i - 1]] { r[order[i - 1]] = true } }
+    r
+}
+
+/// An object of a type
+priv fn object(mut c: Check, move v: std.json.Value, kind: u64) -> Option<std.json.Value> {
+    match move v {
+        .Object { keys, values } => .Some(fields(mut c, Vec { items: move keys }, Vec { items: move values }, kind))
+        other => { c.note("TYPE_MISMATCH", "This is ${shown(other)}, not an object"); .None }
+    }
+}
+/// Where a key is. null is a wrong type everywhere, and as good as nothing
+priv fn given(keys: Vec<str>, values: Vec<std.json.Value>, key: str) -> u64 { for i in 0..keys.len() { if keys[i] == key && !values[i].is_null() { return i } }; NONE }
+/// Whether a key is there with a value of the right type. The rules count only those
+priv fn sound(keys: Vec<str>, values: Vec<std.json.Value>, key: str, kind: u64) -> bool {
+    let i = given(keys, values, key)
+    if i == NONE { return false }
+    for f in KINDS[kind].from..KINDS[kind].to { if FIELDS[f].key == key { let is = SHAPES[FIELDS[f].shape].is; return fits(values[i], is) && !(is == .Id && whole_of(.Some(values[i])) == NONE) } }
+    false
+}
+priv fn fields(mut c: Check, move keys: Vec<str>, move values: Vec<std.json.Value>, kind: u64) -> std.json.Value {
+    let (from, to) = (KINDS[kind].from, KINDS[kind].to)
+    for f in from..to { if FIELDS[f].need && given(keys, values, FIELDS[f].key) == NONE { c.note("UNDEFINED_PROPERTY", "${FIELDS[f].key} is missing") } }
+    for r in RULES {
+        if r.kind != kind { continue }
+        let (a, b) = (sound(keys, values, r.a, kind), sound(keys, values, r.b, kind))
+        // links.blood has a code for nodes with a matrix
+        let one = match r.how { .Needs => { if a && !b { let was = c.enter(r.a); c.note("UNSATISFIED_DEPENDENCY", "This needs ${r.b} too"); c.leave(was) }; true }, .One => a != b, .Some => a || b, .NotBoth => r.a == "matrix" || !(a && b) }
+        if !one { c.note("ONE_OF_MISMATCH", "There has to be either ${r.a} or ${r.b}") }
+    }
+    let twice = repeated(keys)
+    let (names, kept): (Vec<str>, Vec<std.json.Value>) = ([], [])
+    let i = 0u64
+    for e in move values {
+        let blank = e.is_null()
+        let (key, again) = (std.mem.take(mut keys[i]), twice[i])
+        i += 1
+        if again { continue }
+        let was = c.enter(key)
+        let x: Option<std.json.Value> = .None
+        if key == "extensions" { x = extensions(mut c, move e, kind) }
+        else if key == "extras" { if !(e is .Object { .. } | .Null) { c.note("NON_OBJECT_EXTRAS", "Extras should be an object") }; x = .Some(move e) }
+        else {
+            let at = from
+            while at < to && FIELDS[at].key != key { at += 1 }
+            if at == to { c.note("UNEXPECTED_PROPERTY", "This key isn't known here") } else { x = value(mut c, move e, FIELDS[at].shape, kind == GLTF) }
+        }
+        c.leave(was)
+        if c.lost != NONE { let k = c.lost; c.lost = NONE; c.note("UNSATISFIED_DEPENDENCY", "The file has no ${extension_of(gltf.KINDS[k])}") }
+        if move x is .Some(y) { names.push(move key); kept.push(move y) }
+        // Without a good offset, nobody knows where the data is. Not even that it is at zero
+        else if key == "byteOffset" && !blank { names.push(move key); kept.push(.Null) }
+    }
+    .Object { keys: move names.items, values: move kept.items }
+}
+priv fn extensions(mut c: Check, move v: std.json.Value, kind: u64) -> Option<std.json.Value> {
+    match move v {
+        .Object { keys, values } => {
+            let keys: Vec<str> = Vec { items: move keys }
+            let values: Vec<std.json.Value> = Vec { items: move values }
+            let (twice, many) = (repeated(keys), values.len() > 1)
+            let (names, kept): (Vec<str>, Vec<std.json.Value>) = ([], [])
+            let i = 0u64
+            for x in move values {
+                let (key, again) = (std.mem.take(mut keys[i]), twice[i])
+                i += 1
+                if again { continue }
+                let was = c.enter(key)
+                let e = move x
+                if !e.is_object() { c.note("TYPE_MISMATCH", "This is ${shown(e)}, not an object"); e = .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+                if !declared(c, key) { c.note("UNDECLARED_EXTENSION", "The extension isn't in extensionsUsed") }
+                else {
+                    let to = NONE
+                    for p in KINDS[kind].place..KINDS[kind].places { if PLACES[p].name == key { to = PLACES[p].kind } }
+                    if many && kind == MATERIAL && (key == "KHR_materials_unlit" || key == "KHR_materials_pbrSpecularGlossiness") { c.note("MULTIPLE_EXTENSIONS", "This may not go together with the other extensions here") }
+                    if to != NONE { if move object(mut c, move e, to) is .Some(y) { names.push(move key); kept.push(move y) } }
+                    else if among(gltf.EXTENSIONS, key) || among(BARE, key) && key != "GODOT_single_root" { c.note("UNEXPECTED_EXTENSION_OBJECT", "The extension has no place here") }
+                    else { names.push(move key); kept.push(move e) }
+                }
+                c.leave(was)
+            }
+            // There were some, even if they are of no use
+            if names.len() == 0 && twice.len() > 0 { names.push(""); kept.push(.Null) }
+            .Some(.Object { keys: move names.items, values: move kept.items })
+        }
+        other => { c.note("TYPE_MISMATCH", "This is ${shown(other)}, not an object"); .None }
+    }
+}
+
+priv fn name_of(is: Is) -> str { match is { .Bool => "true or false", .Number => "a number", .Int | .Id | .Local => "a whole number", .Text => "text", .Object | .Map => "an object", .List | .AnyList => "a list", .Any => "a value" } }
+priv fn fits(v: std.json.Value, is: Is) -> bool {
+    match is { .Bool => v.is_bool(), .Number => v.is_number(), .Int | .Id | .Local => if v.as_f64() is .Some(f) { f == f.floor() } else { false }, .Text => v.is_str(), .Object | .Map => v.is_object(), .List | .AnyList => v.is_array(), .Any => true }
+}
+/// A value of a shape. top: whether this is a key of the file itself
+priv fn value(mut c: Check, move v: std.json.Value, shape: u64, top: bool) -> Option<std.json.Value> {
+    let s = SHAPES[shape]
+    if !fits(v, s.is) { c.note("TYPE_MISMATCH", "This is ${shown(v)}, not ${name_of(s.is)}"); return .None }
+    match s.is {
+        .Bool | .Any => .Some(move v)
+        .Number | .Int => if ranged(mut c, v, s) { .Some(move v) } else { .None }
+        .Text => { words(mut c, v, s, shape); .Some(move v) }
+        .Id | .Local => if index(mut c, v, s) { .Some(move v) } else { .None }
+        .Object => object(mut c, move v, s.of)
+        .AnyList => if v.len() < s.least { empty(mut c); .None } else { .Some(move v) }
+        .Map => map(mut c, move v, s)
+        .List => list(mut c, move v, s, top)
+    }
+}
+priv fn empty(mut c: Check) { c.note("EMPTY_ENTITY", "This is empty") }
+/// Whether a number can stay. Those out of range can't, choices neither
+priv fn ranged(mut c: Check, v: std.json.Value, s: Shape) -> bool {
+    let f = v.as_f64() ?? 0.0
+    if s.is == .Int && s.of != NONE {
+        for i in NUMBERS_AT[s.of]..NUMBERS_AT[s.of + 1] { if NUMBERS[i].to_f64() == f { return true } }
+        c.note("VALUE_NOT_IN_LIST", "${shown(v)} is not one of the values that are possible here")
+        return false
+    }
+    if f < s.low || s.above && f == s.low || f > s.high || s.below && f == s.high { c.note("VALUE_NOT_IN_RANGE", "${shown(v)} is out of range"); return false }
+    if s.step > 0 { if whole_of(.Some(v)) % s.step != 0 { c.note("VALUE_MULTIPLE_OF", "${shown(v)} is not a multiple of ${s.step}") } }
+    true
+}
+priv fn words(mut c: Check, v: std.json.Value, s: Shape, shape: u64) {
+    let t: view str = v.as_str_view() ?? ""
+    if s.of != NONE {
+        for i in WORDS_AT[s.of]..WORDS_AT[s.of + 1] { if WORDS[i] == t { return } }
+        for p in PICTURES { if p.1 == t && WORDS[WORDS_AT[s.of]] == "image/jpeg" && declared(c, p.0) { return } }
+        if t == "pointer" && c.path.len() > 12 && declared(c, "KHR_animation_pointer") { if c.here().ends_with("/target/path") { return } }
+        c.note("VALUE_NOT_IN_LIST", "${shown(v)} is not one of the values that are possible here")
+    }
+    let ok = match s.form { .Any | .Uri => true, .Version => version_of(t) is .Some(_), .Pointer => is_pointer(t) }
+    if !ok { c.note("PATTERN_MISMATCH", "${shown(v)} doesn't have the form that it should have") }
+}
+/// "2.0" as two numbers
+priv fn version_of(t: str) -> Option<(u64, u64)> {
+    let (n, dots, digits) = ([0u64, 0], 0u64, 0u64)
+    for b in std.bytes.of_str(t) {
+        if b == 46u8 { if dots == 1 || digits == 0 { return .None }; dots = 1; digits = 0 }
+        else if b >= 48u8 && b <= 57u8 { digits += 1; if n[dots] < 1000000000 { n[dots] = n[dots] * 10 + (b - 48u8).to_u64() } }
+        else { return .None }
+    }
+    if dots == 1 && digits > 0 { .Some((n[0], n[1])) } else { .None }
+}
+priv fn is_pointer(t: str) -> bool {
+    let b = std.bytes.of_str(t)
+    if b.len() > 0 && b[0] != 47u8 { return false }
+    for i in 0..b.len() { if b[i] == 126u8 && !(i + 1 < b.len() && (b[i + 1] == 48u8 || b[i + 1] == 49u8)) { return false } }
+    true
+}
+/// Whether a number leads to something. If so, that is used
+priv fn index(mut c: Check, v: std.json.Value, s: Shape) -> bool {
+    let i = whole_of(.Some(v))
+    if i == NONE { c.note("INVALID_INDEX", "${shown(v)} is not a number of something"); return false }
+    if s.is == .Local { return true }
+    if i < c.there[s.of].len() && c.there[s.of][i] { c.used[s.of][i] = true; return true }
+    if c.there[s.of].len() == 0 && !at_top(gltf.KINDS[s.of]) && !c.has_list[s.of] { c.lost = s.of } else { c.note("UNRESOLVED_REFERENCE", "There's no number $i in ${list_of(gltf.KINDS[s.of])}") }
+    false
+}
+/// An object whose keys are free. Numbers that lead nowhere become null, as the key alone means something
+priv fn map(mut c: Check, move v: std.json.Value, s: Shape) -> Option<std.json.Value> {
+    let inner = SHAPES[s.of]
+    if v.len() == 0 && (s.least > 0 || inner.is == .Id) { empty(mut c); return .None }
+    match move v {
+        .Object { keys, values } => {
+            let keys: Vec<str> = Vec { items: move keys }
+            let values: Vec<std.json.Value> = Vec { items: move values }
+            let twice = repeated(keys)
+            let (names, kept): (Vec<str>, Vec<std.json.Value>) = ([], [])
+            let i = 0u64
+            for e in move values {
+                let (key, again) = (std.mem.take(mut keys[i]), twice[i])
+                i += 1
+                if again { continue }
+                let was = c.enter(key)
+                if inner.is == .Id || inner.is == .Local { kept.push(if index(mut c, e, inner) { move e } else { .Null }); names.push(move key) }
+                else if move value(mut c, move e, s.of, false) is .Some(y) { names.push(move key); kept.push(move y) }
+                c.leave(was)
+            }
+            .Some(.Object { keys: move names.items, values: move kept.items })
+        }
+        _ => .None
+    }
+}
+priv fn list(mut c: Check, move v: std.json.Value, s: Shape, top: bool) -> Option<std.json.Value> {
+    let (n, inner) = (v.len(), SHAPES[s.of])
+    if n == 0 && s.least > 0 { empty(mut c); return .None }
+    if n < s.least || s.most > 0 && n > s.most { c.note("ARRAY_LENGTH_NOT_IN_LIST", "This has $n values, not ${s.least}"); return .None }
+    let numbers = inner.is == .Id || inner.is == .Local
+    if s.unique { unique(mut c, v, inner) }
+    // Without one of its things, the others would have wrong numbers
+    if !numbers && !(top && inner.is == .Object) {
+        let good = true
+        for i in 0..n {
+            if v.at_view(i) is .Some(x) { if fits(x, inner.is) { continue } }
+            good = false
+            let was = c.path.len()
+            if inner.is == .Text { let _ = c.enter_at(i) }
+            c.note("ARRAY_TYPE_MISMATCH", "Number $i is ${seen_at(.Some(v), i)}, not ${name_of(inner.is)}")
+            c.leave(was)
+        }
+        if !good { if inner.is == .Number || inner.is == .Int { for i in 0..n { if v.at_view(i) is .Some(x) { if fits(x, inner.is) { let was = c.enter_at(i); let _ = ranged(mut c, x, inner); c.leave(was) } } } }; return .None }
+    }
+    match move v {
+        .List { items } => {
+            let items: Vec<std.json.Value> = Vec { items: move items }
+            let (kept, i, good): (Vec<std.json.Value>, u64, bool) = ([], 0, true)
+            for e in move items {
+                let was = c.enter_at(i)
+                i += 1
+                if numbers { kept.push(if index(mut c, e, inner) { move e } else { .Null }) }
+                // Numbers out of range still are numbers
+                else if inner.is == .Number || inner.is == .Int { let _ = ranged(mut c, e, inner); kept.push(move e) }
+                else if move value(mut c, move e, s.of, false) is .Some(y) { kept.push(move y) } else { kept.push(.Null); if inner.is == .Map { good = false } }
+                c.leave(was)
+            }
+            if good { .Some(.List { items: move kept.items }) } else { .None }
+        }
+        _ => .None
+    }
+}
+priv fn unique(mut c: Check, v: std.json.Value, inner: Shape) {
+    let n = v.len()
+    let order: Vec<u64> = [i for i in 0..n]
+    let again: Vec<u64> = []
+    if inner.is == .Text {
+        order.sort_by { (a: u64, b: u64) -> std.Ordering => match text_at(.Some(v), a).cmp(text_at(.Some(v), b)) { .Equal => a.cmp(b), o => o } }
+        for i in 1..n { if text_at(.Some(v), order[i]) == text_at(.Some(v), order[i - 1]) && is_text(item(.Some(v), order[i])) && is_text(item(.Some(v), order[i - 1])) { again.push(order[i]) } }
+    } else {
+        let all: Vec<u64> = [whole_of(item(.Some(v), i)) for i in 0..n]
+        order.sort_by { (a: u64, b: u64) -> std.Ordering => match all[a].cmp(all[b]) { .Equal => a.cmp(b), o => o } }
+        for i in 1..n { if all[order[i]] == all[order[i - 1]] && all[order[i]] != NONE { again.push(order[i]) } }
+    }
+    for i in again { let was = c.enter_at(i); c.note("DUPLICATE_ELEMENTS", "This is in the list already"); c.leave(was) }
+}

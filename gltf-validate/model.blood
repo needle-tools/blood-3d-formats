@@ -1,0 +1,59 @@
+namespace gltf_validate
+
+// What the later stages know about accessors, buffer views, meshes and nodes. The types of `gltf` can't be used here, as a file with one bad accessor has no `gltf.Gltf` at all
+
+/// What a buffer view is used for
+@derive(Copy, Eq) enum Use { Free, Vertices, Indices, Matrices, Image, Other }
+fn Use.name(u: Use) -> str { match u { .Free => "nothing", .Vertices => "vertices", .Indices => "indices", .Matrices => "inverse bind matrices", .Image => "an image", .Other => "other data" } }
+/// What an accessor is used for
+@derive(Copy, Eq) enum Role { Free, Attribute, Indices, Matrices, Input, Output }
+fn Role.name(r: Role) -> str { match r { .Free => "nothing", .Attribute => "a vertex attribute", .Indices => "indices", .Matrices => "inverse bind matrices", .Input => "times", .Output => "animated values" } }
+
+/// length is NONE if it's missing. first: the first accessor with vertices in it.
+@derive(Copy) priv struct View { buffer: u64, from: u64, length: u64, stride: u64, targeted: bool, use: Use, first: u64 = NONE }
+@derive(Copy) priv struct Part { view: u64, from: u64 }
+@derive(Copy) priv struct Sparse { count: u64, indices: Part, component: gltf.ComponentType, values: Part }
+/// parts: how many numbers an element has, 0 if nobody knows. rows: how many of them are in a column. low, high: whether min and max can be used. good: the data can be read. vertices: an attribute uses it
+@derive(Copy) struct Acc { view: u64, from: u64, component: gltf.ComponentType, normalized: bool, count: u64, parts: u64, rows: u64, columns: u64, sparse: Option<Sparse>, low: bool = false, high: bool = false, good: bool = true, vertices: bool = false, role: Role = Role.Free }
+/// How many bytes an element has without the padding after its last column, and with it
+fn Acc.size(a: Acc) -> (u64, u64) {
+    let column = a.rows * a.component.size()
+    if a.columns < 2 { return (column, column) }
+    let wide = (column + 3) / 4 * 4
+    (wide * (a.columns - 1) + column, wide * a.columns)
+}
+fn Acc.of(v: Option<view std.json.Value>) -> Acc {
+    let kind = gltf.ElementType.from_name(text(v, "type"))
+    let columns: u64 = match kind { .Mat2 => 2, .Mat3 => 3, .Mat4 => 4, _ => 1 }
+    let s = get(v, "sparse")
+    let (i, x) = (get(s, "indices"), get(s, "values"))
+    let sparse: Option<Sparse> = if has(s, "count") { .Some(Sparse { count: whole(s, "count"), indices: Part { view: whole(i, "bufferView"), from: begins(i) }, component: component_of(i), values: Part { view: whole(x, "bufferView"), from: begins(x) } }) } else { .None }
+    Acc { view: whole(v, "bufferView"), from: begins(v), component: component_of(v), normalized: truth(v, "normalized"), count: whole(v, "count"), parts: kind.parts(), rows: kind.parts() / columns, columns, sparse }
+}
+priv fn component_of(v: Option<view std.json.Value>) -> gltf.ComponentType { let n = whole(v, "componentType"); gltf.ComponentType.from_number(if n == NONE { 0 } else { n }) }
+/// NONE if the offset is wrong
+priv fn begins(v: Option<view std.json.Value>) -> u64 { if has(v, "byteOffset") { whole(v, "byteOffset") } else { 0 } }
+
+/// Something that data.blood does with an accessor. The pointer is where its issues are
+@derive(Copy, Eq) priv enum Job { Unit, Tangent, Color, Times, Turns { cubic: bool }, Matrices, Indices { vertices: u64, triangles: bool, restart: bool } }
+priv struct Todo { accessor: u64, job: Job, pointer: str }
+/// The joints and weights of a primitive
+priv struct Bones { mesh: u64, pointer: str, joints: Vec<u64>, weights: Vec<u64> }
+/// targets is NONE if the primitives can't be read
+priv struct Mesh { targets: u64 = NONE, skinned: bool = false, skins: Vec<u64> = [], weights: bool = false, nodes: u64 = 0, plain: u64 = 0 }
+/// Where a material needs texture coordinates, which ones, and those that it names without needing them, and which of its textures need a tangent space
+priv struct Paint { textures: Vec<(str, u64, u64)> = [], normal: bool = false, others: bool = false }
+/// root: the node at the top of the tree. begin..end: numbers of the nodes below, so that one can see who is above whom
+@derive(Copy) priv struct Joint { parent: u64 = NONE, root: u64 = NONE, begin: u64 = 0, end: u64 = 0, looped: bool = false, mesh: u64 = NONE, skin: u64 = NONE, matrix: bool = false }
+struct Model { accessors: Vec<Acc>, views: Vec<View>, meshes: Vec<Mesh>, paints: Vec<Paint>, nodes: Vec<Joint>, todo: Vec<Todo> = [], bones: Vec<Bones> = [], quantized: bool = false }
+
+fn Model.of(d: Option<view std.json.Value>) -> Model {
+    let (a, v, n) = (get(d, "accessors"), get(d, "bufferViews"), get(d, "nodes"))
+    let views: Vec<View> = []
+    for i in 0..count(v) {
+        let x = item(v, i)
+        let target = whole(x, "target")
+        views.push(View { buffer: whole(x, "buffer"), from: begins(x), length: whole(x, "byteLength"), stride: whole(x, "byteStride"), targeted: target != NONE, use: if target == 34962 { .Vertices } else if target == 34963 { .Indices } else { .Free } })
+    }
+    Model { accessors: [Acc.of(item(a, i)) for i in 0..count(a)], views: move views, meshes: [Mesh {} for i in 0..count(get(d, "meshes"))], paints: [], nodes: [Joint { mesh: whole(item(n, i), "mesh"), skin: whole(item(n, i), "skin"), matrix: has(item(n, i), "matrix") } for i in 0..count(n)] }
+}

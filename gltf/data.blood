@@ -6,6 +6,7 @@ pub fn ComponentType.size(c: ComponentType) -> u64 { match c { .I8 | .U8 => 1, .
 pub fn ElementType.parts(t: ElementType) -> u64 { match t { .Scalar => 1, .Vec2 => 2, .Vec3 => 3, .Vec4 | .Mat2 => 4, .Mat3 => 9, .Mat4 => 16, .Other { .. } => 0 } }
 /// Columns of matrices begin at multiples of 4 bytes: how many numbers and how many bytes one has
 priv fn column(t: ElementType, size: u64) -> (u64, u64) { let n: u64 = match t { .Mat2 => 2, .Mat3 => 3, .Mat4 => 4, _ => t.parts() }; (n, if t.parts() > 4 || t is .Mat2 { (n * size + 3) / 4 * 4 } else { n * size }) }
+priv fn padding(t: ElementType, size: u64) -> u64 { let (n, bytes) = column(t, size); bytes - n * size }
 /// How many bytes an element has
 pub fn Accessor.element(a: Accessor) -> u64 { let (n, bytes) = column(a.kind, a.component_type.size()); if n == 0 { 0 } else { a.kind.parts() / n * bytes } }
 
@@ -25,24 +26,26 @@ pub fn Gltf.raw(g: Gltf, id: AccessorId) -> Option<Vec<u8>> {
     let a: view Accessor = g.accessors[id.at]
     let each = a.element()
     if each == 0 || a.count == 0 { return .None }
+    // the last column of a matrix may do without its padding
+    let used = each - padding(a.kind, a.component_type.size())
     let out: Vec<u8> = []
     if a.buffer_view is .Some(v) {
         let .Some(d) = g.view(v) else { return .None }
         let stride = g.buffer_views[v.at].byte_stride ?? each
-        if stride < each || a.byte_offset > d.len() || d.len() - a.byte_offset < each || (d.len() - a.byte_offset - each) / stride < a.count - 1 { return .None }
-        if stride == each { out = d[a.byte_offset..a.byte_offset + a.count * each].to_vec() }
-        else { out = Vec.with_capacity(a.count * each); for i in 0..a.count { let p = a.byte_offset + i * stride; for k in 0..each { out.push(d[p + k]) } } }
+        if stride < each || a.byte_offset > d.len() || d.len() - a.byte_offset < used || (d.len() - a.byte_offset - used) / stride < a.count - 1 { return .None }
+        if stride == each && used == each { out = d[a.byte_offset..a.byte_offset + a.count * each].to_vec() }
+        else { out = Vec.with_capacity(a.count * each); for i in 0..a.count { let p = a.byte_offset + i * stride; for k in 0..each { out.push(if k < used { d[p + k] } else { 0u8 }) } } }
     } else {
         // a small file can't ask for any number of zeros
         if a.count > (g.bin.len() + 65536) * 64 / each { return .None }; out = Vec.filled(a.count * each, 0u8) }
     if a.sparse is .Some(s) {
         let size = s.indices.component_type.size()
         let (.Some(at), .Some(new)) = (g.view(s.indices.buffer_view), g.view(s.values.buffer_view)) else { return .None }
-        if size == 0 || s.indices.byte_offset > at.len() || (at.len() - s.indices.byte_offset) / size < s.count || s.values.byte_offset > new.len() || (new.len() - s.values.byte_offset) / each < s.count { return .None }
+        if size == 0 || s.indices.byte_offset > at.len() || (at.len() - s.indices.byte_offset) / size < s.count || s.values.byte_offset > new.len() || (new.len() - s.values.byte_offset + each - used) / each < s.count { return .None }
         for i in 0..s.count {
             let to = whole_at(at, s.indices.byte_offset + i * size, s.indices.component_type).to_u64()
             if to >= a.count { return .None }
-            for k in 0..each { out[to * each + k] = new[s.values.byte_offset + i * each + k] }
+            for k in 0..used { out[to * each + k] = new[s.values.byte_offset + i * each + k] }
         }
     }
     .Some(move out)

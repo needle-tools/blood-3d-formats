@@ -61,6 +61,7 @@ Files and compression:
 | Package | Folder | |
 | --- | --- | --- |
 | `gltf` | [`gltf/`](gltf) | Whole glTF files as typed data, to read, change and write. Knows 51 extensions, and keeps all others |
+| `gltf_validate` | [`gltf-validate/`](gltf-validate) | Finds mistakes in glTF files, with the codes of the Khronos validator |
 | `gltf_pack` | [`gltf-pack/`](gltf-pack) | Packs geometry and animations with Draco or meshopt, and unpacks them. Swaps pictures |
 | `gltf_plan` | [`gltf-plan/`](gltf-plan) | The fastest way from a file to a renderer: only what a GPU needs, as one list of numbers. Programs can add extensions of their own |
 | `blood_jpeg` | [`jpeg/`](jpeg) | Baseline and progressive JPEG, as coefficients for a GPU |
@@ -147,6 +148,18 @@ Pictures come from your program, already compressed: `how.pictures` takes PNG, J
 
 What `pack()` had to leave alone is in `g.notes`.
 
+## Checking files
+
+```blood
+fn errors(file: [u8]) -> u64 { gltf_validate.validate(file, [], gltf_validate.How {}).errors }
+```
+
+`gltf_validate` has all 169 codes of the [Khronos validator](https://github.com/KhronosGroup/glTF-Validator), with the same severities and JSON pointers. It also checks the extensions that `gltf` knows, where the original only says that it doesn't support them, and follows animation pointers to their target. On the glTF sample models it's about 8 times as fast.
+
+It doesn't decode what Draco or meshopt has packed, and of `KHR_interactivity` it only checks the form.
+
+`blood run gltf_validate.try.main -- model.glb` prints the issues as JSON.
+
 ## Drawing files
 
 `gltf_plan.plan(json)` turns the JSON of a file into one list of numbers: nodes, draws, materials, textures, animations, and which bytes of the file the GPU needs. [docs/plan.md](docs/plan.md) describes it.
@@ -205,6 +218,8 @@ blood check
 blood test --release
 ./build.sh
 ```
+
+`gltf/types.blood` and `gltf-validate/table.blood` are made from Khronos' schemas, see [AGENTS.md](AGENTS.md).
 
 If a file isn't read correctly, please open an issue and attach it.
 
