@@ -1,0 +1,116 @@
+namespace blood_avif
+
+// The forward transforms, for writing. They are the steps of the inverse ones the other way round, with floats, so nothing is rounded.
+
+@inline(always)
+fn unrot(mut t: [simd<f32, 8>; 64], a: u64, b: u64, c: f32, s: f32) {
+    let (x, y): (simd<f32, 8>, simd<f32, 8>) = (t[a], t[b])
+    t[a] = x * allf(c) + y * allf(s)
+    t[b] = y * allf(c) - x * allf(s)
+}
+@inline(always)
+fn unrot_swap(mut t: [simd<f32, 8>; 64], a: u64, b: u64, c: f32, s: f32) {
+    let (x, y): (simd<f32, 8>, simd<f32, 8>) = (t[b], t[a])
+    t[a] = x * allf(c) + y * allf(s)
+    t[b] = y * allf(c) - x * allf(s)
+}
+@inline(always)
+fn sums(mut t: [simd<f32, 8>; 64], a: u64, b: u64) {
+    let (x, y): (simd<f32, 8>, simd<f32, 8>) = (t[a], t[b])
+    t[a] = x + y
+    t[b] = x - y
+}
+priv const ORDER_8F: [u8; 8] = [0, 4, 6, 2, 3, 7, 5, 1]
+priv const ORDER_16F: [u8; 16] = [0, 8, 12, 4, 6, 14, 10, 2, 3, 11, 15, 7, 5, 13, 9, 1]
+/// Eight transforms at once. `t` has the values in their own order, and gets the coefficients in the order of the inverse transform, `order_of`
+@inline(never)
+fn forward(mut t: [simd<f32, 8>; 64], kind: u32, log: u32) {
+    if kind == 0 {
+        if log == 2 { forward_dct4(mut t) } else if log == 3 { forward_dct8(mut t) } else if log == 4 { forward_dct16(mut t) } else if log == 5 { forward_dct32(mut t) } else { forward_dct64(mut t) }
+    } else if kind == 3 {
+        let by = if log == 2 { 1.4142135f32 } else if log == 3 { 2.0 } else if log == 4 { 2.828427 } else { 4.0 }
+        for i in 0..1u64 << log { t[i] = t[i] * allf(by) }
+    } else if log == 2 {
+        let (a, b, c, d): (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) = (t[0], t[1], t[2], t[3])
+        let (k1, k2, k3, k4) = (allf(0.32250977), allf(0.60595703), allf(0.8164063), allf(0.92846680))
+        t[0] = a * k1 + b * k2 + c * k3 + d * k4
+        t[1] = (a + b - d) * k3
+        t[2] = a * k4 - b * k1 - c * k3 + d * k2
+        t[3] = a * k2 - b * k4 + c * k3 - d * k1
+    } else if log == 3 {
+        let o = t
+        for i in 0..8u64 { t[ORDER_8F[i].to_u64()] = if i & 1 == 1 { allf(0.0) - o[i] } else { o[i] } }
+        forward_adst8(mut t)
+    } else {
+        let o = t
+        for i in 0..16u64 { t[ORDER_16F[i].to_u64()] = if i & 1 == 1 { allf(0.0) - o[i] } else { o[i] } }
+        forward_adst16(mut t)
+    }
+}
+@inline(always)
+fn turn8f(r: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let a = [[0.0f32; 8]; 8]
+    for i in 0..8u64 { a[i] = std.simd.f32x8.to_array(r[i]) }
+    let o = r
+    for i in 0..8u64 { o[i] = std.simd.f32x8.from_array([a[0][i], a[1][i], a[2][i], a[3][i], a[4][i], a[5][i], a[6][i], a[7][i]]) }
+    o
+}
+/// Makes the coefficients of what is left after prediction. `left` has lines of 64, the coefficients lie by columns like those of `inverse`.
+/// They are 8 times those of a transform that keeps sums of squares, so a quantizer divides them by its step.
+@overflow(wrap)
+fn coefficients_of(left: [i16; 4096], mut out: [f32; 1304], tx: u64, kind: u64) {
+    let (lw, lh): (u32, u32) = (TX_W_LOG2[tx].to_u32(), TX_H_LOG2[tx].to_u32())
+    let (w, h): (u64, u64) = (1u64 << lw, 1u64 << lh)
+    let (across, down): (u32, u32) = (ACROSS[kind].to_u32(), DOWN[kind].to_u32())
+    let (cw, ch) = (least(w, 32), least(h, 32))
+    let by = [1.0f32, 1.0, 0.70710677, 0.5, 0.35355338, 0.25, 0.17677669]
+    let scale = allf(8.0 * by[lw.to_u64()] * by[lh.to_u64()])
+    let tmp = [[allf(0.0); 32]; 8]
+    let t: [simd<f32, 8>; 64] = [allf(0.0); 64]
+    let c: u64 = 0
+    while c < w {
+        for y in 0..h { t[if down == 2 { h - 1 - y } else { y }] = std.simd.i32x8.to_f32(wide(at8(left[..], y * 64 + c))) }
+        forward(mut t, down, lh)
+        for i in 0..h { let j = order_of(down, lh, i); if j < ch { tmp[c >> 3][j] = t[i] * scale } }
+        c += 8
+    }
+    let r: u64 = 0
+    while r < ch {
+        c = 0
+        while c < w {
+            let part = [allf(0.0); 8]
+            for k in 0..least(8, ch) { part[k] = tmp[c >> 3][r + k] }
+            let o = turn8f(part)
+            for k in 0..least(8, w) { t[if across == 2 { w - 1 - c - k } else { c + k }] = o[k] }
+            c += 8
+        }
+        forward(mut t, across, lw)
+        for i in 0..w { let j = order_of(across, lw, i); if j < cw { std.simd.f32x8.store_slice(t[i], mut out[..], j * COLUMN + r) } }
+        r += 8
+    }
+}
+/// The forward transform for lossless blocks of 4x4. The inverse one gives back exactly the same
+@overflow(wrap)
+fn coefficients_exact(left: [i16; 4096], mut out: [i32; 16]) {
+    let t = [0i32; 16]
+    for y in 0..4u64 { for x in 0..4u64 { t[x * 4 + y] = left[y * 64 + x].to_i32() } }
+    for pass in 0..2u64 {
+        let old = t
+        for i in 0..4u64 {
+            // from (a, b, c, d) of the inverse steps to what they were made of
+            let (a, b, c, d): (i32, i32, i32, i32) = (old[i * 4], old[i * 4 + 1], old[i * 4 + 2], old[i * 4 + 3])
+            a += b
+            d -= c
+            let e = (a - d) >> 1
+            b = e - b
+            c = e - c
+            a -= c
+            d += b
+            t[i] = a
+            t[4 + i] = c
+            t[8 + i] = d
+            t[12 + i] = b
+        }
+    }
+    for i in 0..16u64 { out[i] = t[i] }
+}

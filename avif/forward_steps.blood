@@ -1,0 +1,106 @@
+namespace blood_avif
+
+// Made by tables.py from the AV1 specification, see NOTICE.md. Not edited by hand
+
+/// A DCT of 4 values. They come out in the order of the inverse one
+@inline(always)
+fn forward_dct4(mut t: [simd<f32, 8>; 64]) {
+    sums(mut t, 1, 2); sums(mut t, 0, 3); unrot(mut t, 2, 3, 0.382568359375, 0.923828125); unrot_swap(mut t, 0, 1, 0.70703125, 0.70703125)
+}
+/// A DCT of 8 values. They come out in the order of the inverse one
+@inline(always)
+fn forward_dct8(mut t: [simd<f32, 8>; 64]) {
+    sums(mut t, 3, 4); sums(mut t, 2, 5); sums(mut t, 1, 6); sums(mut t, 0, 7); unrot_swap(mut t, 6, 5, 0.70703125, 0.70703125); sums(mut t, 7, 6); sums(mut t, 4, 5);
+    unrot(mut t, 5, 6, 0.83154296875, 0.5556640625); unrot(mut t, 4, 7, 0.195068359375, 0.980712890625)
+    forward_dct4(mut t)
+}
+/// A DCT of 16 values. They come out in the order of the inverse one
+@inline(always)
+fn forward_dct16(mut t: [simd<f32, 8>; 64]) {
+    sums(mut t, 7, 8); sums(mut t, 6, 9); sums(mut t, 5, 10); sums(mut t, 4, 11); sums(mut t, 3, 12); sums(mut t, 2, 13); sums(mut t, 1, 14); sums(mut t, 0, 15);
+    unrot_swap(mut t, 12, 11, 0.70703125, 0.70703125); unrot_swap(mut t, 13, 10, 0.70703125, 0.70703125); sums(mut t, 14, 13); sums(mut t, 15, 12); sums(mut t, 9, 10);
+    sums(mut t, 8, 11); unrot_swap(mut t, 13, 10, -0.923828125, 0.382568359375); unrot_swap(mut t, 14, 9, 0.382568359375, 0.923828125); sums(mut t, 15, 14);
+    sums(mut t, 12, 13); sums(mut t, 11, 10); sums(mut t, 8, 9); unrot(mut t, 11, 12, 0.95703125, 0.290283203125); unrot(mut t, 10, 13, 0.471435546875, 0.8818359375);
+    unrot(mut t, 9, 14, 0.77294921875, 0.63427734375); unrot(mut t, 8, 15, 0.097900390625, 0.9951171875)
+    forward_dct8(mut t)
+}
+/// A DCT of 32 values. They come out in the order of the inverse one
+@inline(always)
+fn forward_dct32(mut t: [simd<f32, 8>; 64]) {
+    sums(mut t, 15, 16); sums(mut t, 14, 17); sums(mut t, 13, 18); sums(mut t, 12, 19); sums(mut t, 11, 20); sums(mut t, 10, 21); sums(mut t, 9, 22); sums(mut t, 8, 23);
+    sums(mut t, 7, 24); sums(mut t, 6, 25); sums(mut t, 5, 26); sums(mut t, 4, 27); sums(mut t, 3, 28); sums(mut t, 2, 29); sums(mut t, 1, 30); sums(mut t, 0, 31);
+    unrot_swap(mut t, 24, 23, 0.70703125, 0.70703125); unrot_swap(mut t, 25, 22, 0.70703125, 0.70703125); unrot_swap(mut t, 26, 21, 0.70703125, 0.70703125);
+    unrot_swap(mut t, 27, 20, 0.70703125, 0.70703125); sums(mut t, 28, 27); sums(mut t, 29, 26); sums(mut t, 30, 25); sums(mut t, 31, 24); sums(mut t, 19, 20);
+    sums(mut t, 18, 21); sums(mut t, 17, 22); sums(mut t, 16, 23); unrot_swap(mut t, 26, 21, -0.923828125, 0.382568359375);
+    unrot_swap(mut t, 27, 20, -0.923828125, 0.382568359375); unrot_swap(mut t, 28, 19, 0.382568359375, 0.923828125);
+    unrot_swap(mut t, 29, 18, 0.382568359375, 0.923828125); sums(mut t, 30, 29); sums(mut t, 31, 28); sums(mut t, 25, 26); sums(mut t, 24, 27); sums(mut t, 22, 21);
+    sums(mut t, 23, 20); sums(mut t, 17, 18); sums(mut t, 16, 19); unrot_swap(mut t, 25, 22, -0.5556640625, 0.83154296875);
+    unrot_swap(mut t, 26, 21, 0.83154296875, 0.5556640625); unrot_swap(mut t, 29, 18, -0.980712890625, 0.195068359375);
+    unrot_swap(mut t, 30, 17, 0.195068359375, 0.980712890625); sums(mut t, 31, 30); sums(mut t, 28, 29); sums(mut t, 27, 26); sums(mut t, 24, 25); sums(mut t, 23, 22);
+    sums(mut t, 20, 21); sums(mut t, 19, 18); sums(mut t, 16, 17); unrot(mut t, 23, 24, 0.9892578125, 0.146728515625); unrot(mut t, 22, 25, 0.595703125, 0.80322265625);
+    unrot(mut t, 21, 26, 0.857666015625, 0.51416015625); unrot(mut t, 20, 27, 0.242919921875, 0.969970703125); unrot(mut t, 19, 28, 0.941650390625, 0.3369140625);
+    unrot(mut t, 18, 29, 0.427490234375, 0.904052734375); unrot(mut t, 17, 30, 0.740966796875, 0.671630859375); unrot(mut t, 16, 31, 0.049072265625, 0.998779296875)
+    forward_dct16(mut t)
+}
+/// A DCT of 64 values. They come out in the order of the inverse one
+@inline(always)
+fn forward_dct64(mut t: [simd<f32, 8>; 64]) {
+    sums(mut t, 31, 32); sums(mut t, 30, 33); sums(mut t, 29, 34); sums(mut t, 28, 35); sums(mut t, 27, 36); sums(mut t, 26, 37); sums(mut t, 25, 38);
+    sums(mut t, 24, 39); sums(mut t, 23, 40); sums(mut t, 22, 41); sums(mut t, 21, 42); sums(mut t, 20, 43); sums(mut t, 19, 44); sums(mut t, 18, 45);
+    sums(mut t, 17, 46); sums(mut t, 16, 47); sums(mut t, 15, 48); sums(mut t, 14, 49); sums(mut t, 13, 50); sums(mut t, 12, 51); sums(mut t, 11, 52);
+    sums(mut t, 10, 53); sums(mut t, 9, 54); sums(mut t, 8, 55); sums(mut t, 7, 56); sums(mut t, 6, 57); sums(mut t, 5, 58); sums(mut t, 4, 59); sums(mut t, 3, 60);
+    sums(mut t, 2, 61); sums(mut t, 1, 62); sums(mut t, 0, 63); unrot_swap(mut t, 48, 47, 0.70703125, 0.70703125); unrot_swap(mut t, 49, 46, 0.70703125, 0.70703125);
+    unrot_swap(mut t, 50, 45, 0.70703125, 0.70703125); unrot_swap(mut t, 51, 44, 0.70703125, 0.70703125); unrot_swap(mut t, 52, 43, 0.70703125, 0.70703125);
+    unrot_swap(mut t, 53, 42, 0.70703125, 0.70703125); unrot_swap(mut t, 54, 41, 0.70703125, 0.70703125); unrot_swap(mut t, 55, 40, 0.70703125, 0.70703125);
+    sums(mut t, 56, 55); sums(mut t, 39, 40); sums(mut t, 57, 54); sums(mut t, 38, 41); sums(mut t, 58, 53); sums(mut t, 37, 42); sums(mut t, 59, 52);
+    sums(mut t, 36, 43); sums(mut t, 60, 51); sums(mut t, 35, 44); sums(mut t, 61, 50); sums(mut t, 34, 45); sums(mut t, 62, 49); sums(mut t, 33, 46);
+    sums(mut t, 63, 48); sums(mut t, 32, 47); unrot_swap(mut t, 52, 43, -0.923828125, 0.382568359375); unrot_swap(mut t, 53, 42, -0.923828125, 0.382568359375);
+    unrot_swap(mut t, 54, 41, -0.923828125, 0.382568359375); unrot_swap(mut t, 55, 40, -0.923828125, 0.382568359375);
+    unrot_swap(mut t, 56, 39, 0.382568359375, 0.923828125); unrot_swap(mut t, 57, 38, 0.382568359375, 0.923828125);
+    unrot_swap(mut t, 58, 37, 0.382568359375, 0.923828125); unrot_swap(mut t, 59, 36, 0.382568359375, 0.923828125); sums(mut t, 60, 59); sums(mut t, 61, 58);
+    sums(mut t, 62, 57); sums(mut t, 63, 56); sums(mut t, 51, 52); sums(mut t, 50, 53); sums(mut t, 49, 54); sums(mut t, 48, 55); sums(mut t, 44, 43);
+    sums(mut t, 45, 42); sums(mut t, 46, 41); sums(mut t, 47, 40); sums(mut t, 35, 36); sums(mut t, 34, 37); sums(mut t, 33, 38); sums(mut t, 32, 39);
+    unrot_swap(mut t, 50, 45, -0.5556640625, 0.83154296875); unrot_swap(mut t, 51, 44, -0.5556640625, 0.83154296875);
+    unrot_swap(mut t, 52, 43, 0.83154296875, 0.5556640625); unrot_swap(mut t, 53, 42, 0.83154296875, 0.5556640625);
+    unrot_swap(mut t, 58, 37, -0.980712890625, 0.195068359375); unrot_swap(mut t, 59, 36, -0.980712890625, 0.195068359375);
+    unrot_swap(mut t, 60, 35, 0.195068359375, 0.980712890625); unrot_swap(mut t, 61, 34, 0.195068359375, 0.980712890625); sums(mut t, 62, 61); sums(mut t, 63, 60);
+    sums(mut t, 57, 58); sums(mut t, 56, 59); sums(mut t, 54, 53); sums(mut t, 55, 52); sums(mut t, 49, 50); sums(mut t, 48, 51); sums(mut t, 46, 45);
+    sums(mut t, 47, 44); sums(mut t, 41, 42); sums(mut t, 40, 43); sums(mut t, 38, 37); sums(mut t, 39, 36); sums(mut t, 33, 34); sums(mut t, 32, 35);
+    unrot_swap(mut t, 49, 46, -0.290283203125, 0.95703125); unrot_swap(mut t, 50, 45, 0.95703125, 0.290283203125);
+    unrot_swap(mut t, 53, 42, -0.8818359375, 0.471435546875); unrot_swap(mut t, 54, 41, 0.471435546875, 0.8818359375);
+    unrot_swap(mut t, 57, 38, -0.63427734375, 0.77294921875); unrot_swap(mut t, 58, 37, 0.77294921875, 0.63427734375);
+    unrot_swap(mut t, 61, 34, -0.9951171875, 0.097900390625); unrot_swap(mut t, 62, 33, 0.097900390625, 0.9951171875); sums(mut t, 63, 62); sums(mut t, 60, 61);
+    sums(mut t, 59, 58); sums(mut t, 56, 57); sums(mut t, 55, 54); sums(mut t, 52, 53); sums(mut t, 51, 50); sums(mut t, 48, 49); sums(mut t, 47, 46);
+    sums(mut t, 44, 45); sums(mut t, 43, 42); sums(mut t, 40, 41); sums(mut t, 39, 38); sums(mut t, 36, 37); sums(mut t, 35, 34); sums(mut t, 32, 33);
+    unrot(mut t, 47, 48, 0.997314453125, 0.073486328125); unrot(mut t, 46, 49, 0.653076171875, 0.75732421875); unrot(mut t, 45, 50, 0.893310546875, 0.44970703125);
+    unrot(mut t, 44, 51, 0.313720703125, 0.949462890625); unrot(mut t, 43, 52, 0.9638671875, 0.2666015625); unrot(mut t, 42, 53, 0.492919921875, 0.8701171875);
+    unrot(mut t, 41, 54, 0.788330078125, 0.615234375); unrot(mut t, 40, 55, 0.122314453125, 0.992431640625); unrot(mut t, 39, 56, 0.9853515625, 0.1708984375);
+    unrot(mut t, 38, 57, 0.575927734375, 0.817626953125); unrot(mut t, 37, 58, 0.844970703125, 0.534912109375); unrot(mut t, 36, 59, 0.218994140625, 0.9755859375);
+    unrot(mut t, 35, 60, 0.93310546875, 0.35986328125); unrot(mut t, 34, 61, 0.4052734375, 0.914306640625); unrot(mut t, 33, 62, 0.724365234375, 0.689453125);
+    unrot(mut t, 32, 63, 0.024658203125, 0.999755859375)
+    forward_dct32(mut t)
+}
+/// An ADST of 8 values, after the first change of order
+@inline(always)
+fn forward_adst8(mut t: [simd<f32, 8>; 64]) {
+    unrot_swap(mut t, 6, 7, 0.70703125, 0.70703125); unrot_swap(mut t, 2, 3, 0.70703125, 0.70703125); sums(mut t, 5, 7); sums(mut t, 1, 3); sums(mut t, 4, 6);
+    sums(mut t, 0, 2); unrot_swap(mut t, 7, 6, 0.923828125, 0.382568359375); unrot_swap(mut t, 4, 5, 0.382568359375, 0.923828125); sums(mut t, 3, 7); sums(mut t, 2, 6);
+    sums(mut t, 1, 5); sums(mut t, 0, 4); unrot_swap(mut t, 6, 7, 0.95703125, 0.290283203125); unrot_swap(mut t, 4, 5, 0.77294921875, 0.63427734375);
+    unrot_swap(mut t, 2, 3, 0.471435546875, 0.8818359375); unrot_swap(mut t, 0, 1, 0.097900390625, 0.9951171875)
+}
+/// An ADST of 16 values, after the first change of order
+@inline(always)
+fn forward_adst16(mut t: [simd<f32, 8>; 64]) {
+    unrot_swap(mut t, 14, 15, 0.70703125, 0.70703125); unrot_swap(mut t, 10, 11, 0.70703125, 0.70703125); unrot_swap(mut t, 6, 7, 0.70703125, 0.70703125);
+    unrot_swap(mut t, 2, 3, 0.70703125, 0.70703125); sums(mut t, 13, 15); sums(mut t, 9, 11); sums(mut t, 5, 7); sums(mut t, 1, 3); sums(mut t, 12, 14);
+    sums(mut t, 8, 10); sums(mut t, 4, 6); sums(mut t, 0, 2); unrot_swap(mut t, 15, 14, 0.923828125, 0.382568359375);
+    unrot_swap(mut t, 7, 6, 0.923828125, 0.382568359375); unrot_swap(mut t, 12, 13, 0.382568359375, 0.923828125); unrot_swap(mut t, 4, 5, 0.382568359375, 0.923828125);
+    sums(mut t, 11, 15); sums(mut t, 3, 7); sums(mut t, 10, 14); sums(mut t, 2, 6); sums(mut t, 9, 13); sums(mut t, 1, 5); sums(mut t, 8, 12); sums(mut t, 0, 4);
+    unrot_swap(mut t, 15, 14, 0.5556640625, 0.83154296875); unrot_swap(mut t, 10, 11, 0.83154296875, 0.5556640625);
+    unrot_swap(mut t, 13, 12, 0.980712890625, 0.195068359375); unrot_swap(mut t, 8, 9, 0.195068359375, 0.980712890625); sums(mut t, 7, 15); sums(mut t, 6, 14);
+    sums(mut t, 5, 13); sums(mut t, 4, 12); sums(mut t, 3, 11); sums(mut t, 2, 10); sums(mut t, 1, 9); sums(mut t, 0, 8);
+    unrot_swap(mut t, 14, 15, 0.9892578125, 0.146728515625); unrot_swap(mut t, 12, 13, 0.941650390625, 0.3369140625);
+    unrot_swap(mut t, 10, 11, 0.857666015625, 0.51416015625); unrot_swap(mut t, 8, 9, 0.740966796875, 0.671630859375);
+    unrot_swap(mut t, 6, 7, 0.595703125, 0.80322265625); unrot_swap(mut t, 4, 5, 0.427490234375, 0.904052734375); unrot_swap(mut t, 2, 3, 0.242919921875, 0.969970703125);
+    unrot_swap(mut t, 0, 1, 0.049072265625, 0.998779296875)
+}

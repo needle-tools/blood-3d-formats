@@ -204,3 +204,24 @@ for n in range(2, 7):
 write('adst8', 'An inverse ADST of 8 values, before the last change of order', adst(3))
 write('adst16', 'An inverse ADST of 16 values, before the last change of order', adst(4))
 open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'steps.blood'), 'w').write('\n'.join(steps) + '\n')
+
+# The same steps from the last to the first, each the other way round, are the forward transforms (times a constant)
+steps = ['namespace blood_avif', '', '// Made by tables.py from the AV1 specification, see NOTICE.md. Not edited by hand', '']
+def turned(name, note, ops, after=None):
+    steps.append('/// ' + note)
+    steps.append('@inline(always)\nfn %s(mut t: [simd<f32, 8>; 64]) {' % name)
+    line = '   '
+    for o in reversed(ops):
+        if o[0] == 'B': s = ' %s(mut t, %d, %d, %s, %s);' % ('unrot_swap' if o[5] else 'unrot', o[1], o[2], o[3] / 4096, o[4] / 4096)
+        else: s = ' sums(mut t, %d, %d);' % (o[1], o[2])
+        if len(line) + len(s) > 170: steps.append(line); line = '   '
+        line += s
+    steps.append(line.rstrip(';'))
+    if after: steps.append('    %s(mut t)' % after)
+    steps.append('}')
+for n in range(2, 7):
+    less = dct(n - 1) if n > 2 else []
+    turned('forward_dct%d' % (1 << n), 'A DCT of %d values. They come out in the order of the inverse one' % (1 << n), [o for o in dct(n) if o not in less], 'forward_dct%d' % (1 << (n - 1)) if n > 2 else None)
+turned('forward_adst8', 'An ADST of 8 values, after the first change of order', adst(3))
+turned('forward_adst16', 'An ADST of 16 values, after the first change of order', adst(4))
+open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'forward_steps.blood'), 'w').write('\n'.join(steps) + '\n')

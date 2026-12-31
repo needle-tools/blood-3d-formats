@@ -1,0 +1,36 @@
+namespace blood_avif.forward_tests
+
+test "blood_avif: forward transforms undo the inverse ones" {
+    let seed = 1u32
+    for tx in 0..19u64 { for kind in 0..16u64 {
+        let (w, h) = (1u64 << blood_avif.TX_W_LOG2[tx].to_u32(), 1u64 << blood_avif.TX_H_LOG2[tx].to_u32())
+        if kind > 0 && !blood_avif.in_set(blood_avif.type_set(tx, true, false), kind) { continue }
+        let left = [0i16; 4096]
+        for y in 0..h { for x in 0..w {
+            seed = std.u32.wrapping_add(std.u32.wrapping_mul(seed, 1103515245), 12345)
+            // transforms of 64 only keep low frequencies
+            left[y * 64 + x] = if w == 64 || h == 64 { (x * 3 + y).to_i16() - 60 } else { ((seed >> 16) % 201).to_i16() - 100 }
+        } }
+        let f = [0.0f32; 1304]
+        blood_avif.coefficients_of(left, mut f, tx, kind)
+        let less = if w * h > 1024 { 4.0f32 } else if w * h > 256 { 2.0 } else { 1.0 }
+        let c = [0i32; 1304]
+        for i in 0..1304u64 { let v = f[i] / less; c[i] = (if v < 0.0 { v - 0.5 } else { v + 0.5 }).to_i32() }
+        let px = [512i16; 4096]
+        let tmp = [0i32; 4160]
+        blood_avif.inverse(mut px[..], 0, 64, mut c, mut tmp, tx, kind, 10, blood_avif.least(w, 32), blood_avif.least(h, 32))
+        for y in 0..h { for x in 0..w {
+            let d = px[y * 64 + x] - 512i16 - left[y * 64 + x]
+            assert d >= -2i16 && d <= 2i16
+        } }
+    } }
+    let left = [0i16; 4096]
+    for i in 0..4096u64 { left[i] = ((i * i * 7) % 511).to_i16() - 255 }
+    let e = [0i32; 16]
+    blood_avif.coefficients_exact(left, mut e)
+    let c = [0i32; 1304]
+    for x in 0..4u64 { for y in 0..4u64 { c[x * blood_avif.COLUMN + y] = e[x * 4 + y] * 4 } }
+    let px = [512i16; 4096]
+    blood_avif.inverse_exact(mut px[..], 0, 64, mut c, 10)
+    for y in 0..4u64 { for x in 0..4u64 { assert px[y * 64 + x] - 512i16 == left[y * 64 + x] } }
+}
