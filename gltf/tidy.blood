@@ -56,7 +56,7 @@ pub fn Gltf.dedup(mut g: Gltf, allow_unknown: [str]) fails { UnknownExtensions }
         for i in 0..into.len() {
             if now.pointed.contains((k.at(), i)) { continue }
             let .Some(text) = g.about(k, i) else { continue }
-            if seen.get_view(text) is .Some(j) { into[i] = j.to_owned(); drop(mut to, k, i); some = true } else { seen.insert(move text, i) }
+            if seen.lookup(text) is .Some(j) { into[i] = j; drop(mut to, k, i); some = true } else { seen.insert(move text, i) }
         }
         if !some { continue }
         count_again(mut to, k, into)

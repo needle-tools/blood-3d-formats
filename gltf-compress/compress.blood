@@ -59,7 +59,7 @@ priv fn jobs_of(g: gltf.Gltf, mut notes: Vec<str>) -> Vec<Job> {
         for t in targets { put_key(mut key, t) }
         if prim.indices is .Some(i) { key.push_str("#"); key.push_u64(i.at) }
         let name = str.from_utf8_lossy(key.view_of())
-        if seen.get_view(name) is .Some(k) { r[k.to_owned()].users.push((m, p)); continue }
+        if seen.lookup(name) is .Some(k) { r[k].users.push((m, p)); continue }
         seen.insert(name, r.len())
         r.push(Job { inputs: move inputs, targets: move targets, indices: prim.indices, users: [(m, p)] })
     } }
