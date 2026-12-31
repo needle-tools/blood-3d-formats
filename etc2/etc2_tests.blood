@@ -1,0 +1,132 @@
+namespace blood_etc2.etc2_tests
+
+/// Ten blocks with any bits, two for each mode, and the pixels that a GPU made of them (Apple M2)
+priv const BLOCKS: str = "e3c720f3d874453412e6907a8c445e090ffe2ea6cd6e78be72948f0bf3549243b4ac0c10c077f93db20cc7862b515c33262b5eb609cd09f31ffb7cf3b2b9c1794812216d58d628298289efc84d901d0148d5369f8e937677aa7ef6699c701cacaacecc31842907d3ba8e060fb570b5fab48296d47ae6238f492f0553173e2fb6a6f87fa531abd6d6fa9277dfab75e8da1391137af09b9f57155612625b57992c"
+priv const PIXELS: str = "3affbea71df4a1a742f7b55f8bfffe837b9c940071928a0071928a006b8c843c71e8009671e800969fff17504f2d82c8f48ee318f48ee31228f4e332ffa4f928f2f2ff436767cd4f057ce24f3fb6ff49b784ff009d6af2cab784ff62804dd500750e10fe5f383b7a49626562328b903e92af8abc97898f749c6394ffa13c998c7777dd1037379d2e7777ddf1ee99221011226600112266490e1f63250e1f637f1df4a1bf1df4a1ff8bfffeff42f7b5fb7b9c940075968e006b8c840071928a004f2d82504f2d82509fff17d29fff17c83efff938f48ee322ffa4f912ffa4f938a9a9ff46a9a9ff4c2ba2ff4c2ba2ff46b784ff96804dd5b0b784ff62b784ff005d36473e476071fe308a9c4a1ab4c6ff9fa29ed4a47ca38ca956a88cae30adecb7b7ffff7777ddb57777dd2e37379d101122662514256900112266649955664903da87a703da875f006c2abf8bfffeff7b6a7b5a675667008d7c8d3c7b6a7b877d5bb0969fff17964f2d82ff4f2d82ff3efff92e28f4e31c3efff91828f4e332a9a9ff40a9a9ff3b057ce2491990f64cc7ff8396a1e55d008dd149b0b3f76fb0455f7e7a2e88a87a18b2d34a02dcfd4aad96b3d4b26fb8ffb749bdbcbc23c28c7777ddff37379dffee9922ffb7b7ff2e0e1f6364112266649955667f112266003affbeff1df4a1bf006c2afb00b573fb8d7c8d008d7c8d5a8d7c8d87675667787d5bb08c7d5bb09671e800ff7d5bb0d2f48ee312ffa4f91c3efff922f48ee312a9a9ff4f6767cd46057ce2402ba2ff43c7ff8300c7ff83b08dd149caa1e55dca2c87b43e16b1dfce00daff7a00ffff3eba89c7d4bf63cc74c43cd174c916d6ffb7b7ff2eb7b7ff4c37379df137379dff1425697f995566000e1f63001425697f"
+
+priv fn unhexed(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let v = if b[i] < 58u8 { b[i] - 48u8 } else { b[i] - 87u8 }
+        if i % 2 == 0 { out.push(v * 16u8) } else { out[i / 2] = out[i / 2] + v }
+    }
+    out
+}
+
+/// Numbers that look random
+@overflow(wrap)
+priv fn next(mut seed: u64) -> u64 { seed = seed * 6364136223846793005 + 1442695040888963407; seed >> 33 }
+
+/// The square error of some channels, for each value
+priv fn off(a: [u8], b: [u8], from: u64, many: u64) -> f32 {
+    let sum = 0.0f64
+    for i in 0..a.len() / 4 { for c in from..from + many { let d = a[i * 4 + c].to_f64() - b[i * 4 + c].to_f64(); sum = sum + d * d } }
+    (sum / (a.len() / 4 * many).to_f64()).to_f32()
+}
+
+priv fn there_and_back(p: [u8], w: u64, h: u64, f: blood_etc2.Format, effort: u32) -> Vec<u8> needs { std.tasks.Tasks, std.test.Asserts } {
+    let .Some(b) = blood_etc2.etc2_encode(p, w, h, f, blood_etc2.How { effort }) else { assert false; return [] }
+    assert b.len() == blood_etc2.etc2_size(w, h, f)
+    let .Some(q) = blood_etc2.etc2_decode(b, w, h, f) else { assert false; return [] }
+    assert q.len() == p.len()
+    q
+}
+
+test "all modes decode as on a GPU" { provide { std.tasks.PoolTasks } {
+    assert blood_etc2.etc2_decode(unhexed(BLOCKS), 40, 4, .Rgba) == .Some(unhexed(PIXELS))
+} }
+
+test "a slope, worked out by hand" { provide { std.tasks.PoolTasks } {
+    // 12 64 62, 50 5 37, 40 112 45, with the bits that choose the mode
+    let v = 12u64 << 57 | 1u64 << 56 | 1u64 << 48 | 3u64 << 43 | 6u64 << 39 | 25u64 << 34 | 1u64 << 33 | 5u64 << 25 | 37u64 << 19 | 40u64 << 13 | 112u64 << 6 | 45
+    let b = [0u8; 8]
+    // blue goes beyond 31
+    std.bytes.store_u64_le_slice(mut b, 0, (v | 7u64 << 45 & 0xe00000000000).swap_bytes())
+    let .Some(p) = blood_etc2.etc2_decode(b, 4, 4, .Rgb) else { assert false; return }
+    assert p[0..16].to_vec() == [48u8, 129, 251, 255, 87, 99, 226, 255, 126, 70, 201, 255, 164, 40, 175, 255]
+} }
+
+test "11 bits" { provide { std.tasks.PoolTasks } {
+    // base 129, and table 13 with its steps -1 and 0. Without a multiplier the steps are eight times smaller
+    for (by, low) in [(0u64, 1035u64), (1u64, 1028u64), (4u64, 1004u64)] {
+        let b = [0u8; 8]
+        std.bytes.store_u64_le_slice(mut b, 0, (129u64 << 56 | by << 52 | 13u64 << 48 | 4u64 << 45).swap_bytes())
+        let .Some(p) = blood_etc2.etc2_decode(b, 1, 2, .R11) else { assert false; return }
+        assert p == [((1036u64 * 510 + 2047) / 4094).to_u8(), 0, 0, 255, ((low * 510 + 2047) / 4094).to_u8(), 0, 0, 255]
+    }
+} }
+
+test "pictures of all sorts" { provide { std.tasks.PoolTasks } {
+    let seed: u64 = 1
+    let (w, h) = (64u64, 48u64)
+    let (slope, two, noise, dark): (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [], [])
+    for y in 0..h { for x in 0..w {
+        for c in [x * 3, y * 4, 255 - x * 2 - y, (x + y) * 2] { slope.push(c.to_u8()) }
+        // two colors with the same brightness, and a little of it added
+        let k = next(mut seed) % 9
+        for c in if (x / 3 + y / 5) % 2 == 0 { [200 + k, 40 + k, 30 + k, 0u64] } else { [20 + k, 120 + k, 130 + k, 255u64] } { two.push(c.to_u8()) }
+        for _ in 0..4u64 { noise.push(next(mut seed).to_u8()) }
+        for _ in 0..4u64 { dark.push((next(mut seed) % 12).to_u8()) }
+    } }
+    // the most that the square error may be: colors with each effort, and alpha
+    for (p, limits, alpha) in [(slope, [1.5f32, 1.5, 1.5], 0.7f32), (two, [18.0f32, 18.0, 18.0], 0.0f32), (noise, [3300.0f32, 3100.0, 3000.0], 420.0f32), (dark, [11.0f32, 9.5, 9.5], 0.6f32)] {
+        let last = 1.0e9f32
+        for effort in 0..3u32 {
+            let q = there_and_back(p, w, h, .Rgba, effort)
+            let e = off(p, q, 0, 3)
+            assert e <= limits[effort.to_u64()]
+            assert e <= last * 1.01
+            assert off(p, q, 3, 1) <= alpha
+            last = e
+        }
+        assert off(p, there_and_back(p, w, h, .Rg11, 1), 0, 2) <= 420.0
+        assert off(p, there_and_back(p, w, h, .R11, 1), 0, 1) <= 420.0
+    }
+} }
+
+test "flat colors, and alpha that is only 0 or 255" { provide { std.tasks.PoolTasks } {
+    let p: Vec<u8> = []
+    for y in 0..64u64 { for x in 0..64u64 { for c in [x / 4 * 17, y / 4 * 17, (x / 4 ^ y / 4) * 17, if (x * 7 + y * 3) % 5 < 2 { 0 } else { 255 }] { p.push(c.to_u8()) } } }
+    for effort in 0..3u32 {
+        let q = there_and_back(p, 64, 64, .Rgba, effort)
+        for i in 0..p.len() { let d = p[i].to_i32() - q[i].to_i32(); assert if i % 4 == 3 { d == 0 } else { d * d <= 9 } }
+    }
+    for v in 0..256u64 { let b = Vec.filled(4, v.to_u8()); let q = there_and_back(b, 1, 1, .Rgba, 1); assert q[3] == v.to_u8(); let r = there_and_back(b, 1, 1, .R11, 1); assert r[0] == v.to_u8() }
+} }
+
+test "all sizes" { provide { std.tasks.PoolTasks } {
+    for (w, h) in [(1u64, 1u64), (2u64, 1u64), (1u64, 3u64), (5u64, 4u64), (4u64, 5u64), (7u64, 9u64), (130u64, 3u64)] {
+        let p: Vec<u8> = []
+        for y in 0..h { for x in 0..w { for c in [x + 100, y * 3 + 20, 60, 200 + x % 4] { p.push(c.to_u8()) } } }
+        for f in [blood_etc2.Format.Rgb, .Rgba, .R11, .Rg11] {
+            let q = there_and_back(p, w, h, f, 1)
+            assert off(p, q, 0, if f == .R11 { 1 } else if f == .Rg11 { 2 } else { 3 }) < 4.0
+            assert f == .Rgba || q[3] == 255u8
+        }
+    }
+    assert blood_etc2.etc2_encode([], 0, 0, .Rgb, blood_etc2.How {}) is .None
+    assert blood_etc2.etc2_encode([], 4, 0, .Rgb, blood_etc2.How {}) is .None
+    assert blood_etc2.etc2_encode(Vec.filled(63, 0u8), 4, 4, .Rgb, blood_etc2.How {}) is .None
+    assert blood_etc2.etc2_encode([], 65537, 1, .Rgb, blood_etc2.How {}) is .None
+    assert blood_etc2.etc2_decode(Vec.filled(15, 0u8), 4, 4, .Rgba) is .None
+    assert blood_etc2.etc2_decode([], 0, 4, .Rgba) == .Some([])
+} }
+
+test "the blocks go into KTX2 files, with all levels" { provide { std.tasks.PoolTasks } {
+    for (f, kind) in [(blood_etc2.Format.Rgb, blood_ktx2.ETC2), (blood_etc2.Format.Rgba, blood_ktx2.ETC2_ALPHA), (blood_etc2.Format.R11, blood_ktx2.EAC_R11), (blood_etc2.Format.Rg11, blood_ktx2.EAC_RG11)] {
+        let levels: Vec<Vec<u8>> = []
+        let all: Vec<u8> = []
+        for l in 0..5u64 {
+            let (w, h) = (std.num.max(20u64 >> l, 1), std.num.max(12u64 >> l, 1))
+            let .Some(b) = blood_etc2.etc2_encode(Vec.filled(w * h * 4, 77u8), w, h, f, blood_etc2.How {}) else { assert false; return }
+            all.append_copy(b)
+            levels.push(move b)
+        }
+        let k = blood_ktx2.Ktx2 { width: 20, height: 12, levels: 5, kind, second: 0, alpha: f == .Rgba, srgb: f == .Rgb || f == .Rgba, scheme: 2 }
+        let .Some(file) = blood_ktx2.ktx2_write(k, levels, []) else { assert false; return }
+        let out: Vec<u8> = Vec.filled(all.len(), 0u8)
+        assert blood_ktx2.ktx2_levels(file, 0, 5, if f == .Rgba { blood_ktx2.ETC2 } else { kind }, true, true, mut out) == blood_ktx2.GOOD
+        assert out == all
+    }
+} }

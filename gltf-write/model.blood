@@ -93,11 +93,18 @@ priv fn put_side(mut to: std.bytes.Bytes, uri: str, sides: [Side]) -> Option<u64
     for s in sides { if s.uri == uri { to.push_bytes(s.data); return .Some(s.data.len()) } }
     .None
 }
+/// Whether one of the brands in `ftyp` is AVIF's
+priv fn avif(d: [u8]) -> bool {
+    let end = std.num.min(d.len(), std.bytes.load_u32_be(d, 0).to_u64())
+    let at: u64 = 8
+    while at + 4 <= end { let k = std.bytes.load_u32_le(d, at); if at != 12 && (k == 0x66697661 || k == 0x73697661) { return true }; at += 4 }
+    false
+}
 /// What kind of picture this is, by its first bytes. Empty if it's none that glTF has
 pub fn mime_of(d: [u8]) -> str {
     if d.len() < 12 { return "" }
     let first = std.bytes.load_u32_le(d, 0)
-    if first == 0x474e5089 { "image/png" } else if first & 0xffffff == 0xffd8ff { "image/jpeg" } else if first == 0x46464952 && std.bytes.load_u32_le(d, 8) == 0x50424557 { "image/webp" } else if first == 0x58544bab { "image/ktx2" } else { "" }
+    if first == 0x474e5089 { "image/png" } else if first & 0xffffff == 0xffd8ff { "image/jpeg" } else if first == 0x46464952 && std.bytes.load_u32_le(d, 8) == 0x50424557 { "image/webp" } else if first == 0x58544bab { "image/ktx2" } else if std.bytes.load_u32_le(d, 4) == 0x70797466 && avif(d) { "image/avif" } else { "" }
 }
 
 /// Opens a .glb or a .gltf. `sides` has the files that it refers to. Buffers have to be there. Pictures that aren't there keep their address.

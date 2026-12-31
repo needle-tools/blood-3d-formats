@@ -1,0 +1,86 @@
+namespace blood_hdr.write_tests
+
+priv const MOST: f32 = 1.6947657e38
+
+/// Numbers that look random
+@overflow(wrap)
+priv fn next(mut seed: u64) -> u64 { seed = seed * 6364136223846793005 + 1442695040888963407; seed >> 33 }
+
+priv fn off(a: f32, b: f32) -> f32 { std.f32.abs(a - b) }
+
+/// What a value becomes: not negative, a number, and not larger than the format allows
+priv fn wanted(v: f32) -> f32 { if v > 0.0 { if v > MOST { MOST } else { v } } else { 0.0 } }
+
+/// Whether the file holds these pixels, as exactly as it can
+priv fn holds(file: [u8], w: u64, h: u64, pixels: [f32], n: u64) -> bool needs { std.tasks.Tasks } fails { blood_hdr.Bad } {
+    let f = blood_hdr.File.open(file)?
+    if f.width != w || f.height != h { return false }
+    let p = f.floats()?
+    for i in 0..w * h {
+        let most = 0.0f32
+        for c in 0..3u64 { most = most.max(wanted(pixels[i * n + c])) }
+        // half of a step: the largest mantissa is 128 or more
+        for c in 0..3u64 { if off(p[i * 4 + c], wanted(pixels[i * n + c])) > most / 255.0 + 1.2e-38 { return false } }
+        if p[i * 4 + 3] != 1.0 { return false }
+    }
+    true
+}
+
+test "what is written can be read, in all widths" {
+    provide { std.tasks.PoolTasks } {
+        let seed: u64 = 1
+        for w in [1u64, 2, 3, 7, 8, 9, 127, 128, 129, 130, 255, 256, 257, 1000] { for (h, n) in [(1u64, 3u64), (17u64, 4u64), (33u64, 3u64)] {
+            let p: Vec<f32> = []
+            for i in 0..w * h * n { p.push(if i % 97 < 40 { 0.75 } else { (next(mut seed) & 65535).to_f32() / 256.0 }) }
+            let .Some(b) = blood_hdr.hdr_write(w, h, p) else { assert false; return }
+            assert holds(b, w, h, p, n)?
+        } }
+    }
+}
+
+test "values of all sizes" {
+    provide { std.tasks.PoolTasks } {
+        let seed: u64 = 2
+        let p: Vec<f32> = [f32.from_bits(0x7fc00000), 1.0, -1.0, f32.from_bits(0x7f800000), 1.0, 0.0, f32.from_bits(0xff800000), 2.0, -0.0, 3.4028235e38, 3.0e37, 0.0, 65504.0, 0.001, 1.0e9, 1.0e-39, 1.0e-45, 0.0, 1.17549435e-38, 0.0, 0.0, 255.9, 1.0, 0.0, 0.999, 0.5, 0.25]
+        while p.len() < 3 * 5000 { p.push(f32.from_bits((next(mut seed) & 0xffffffff).to_u32())) }
+        let .Some(b) = blood_hdr.hdr_write(5000, 1, p) else { assert false; return }
+        assert holds(b, 5000, 1, p, 3)?
+        // the same as pixels without runs
+        let .Some(c) = blood_hdr.hdr_write(1, 5000, p) else { assert false; return }
+        assert holds(c, 1, 5000, p, 3)?
+        assert blood_hdr.File.open(b)?.floats()? == blood_hdr.File.open(c)?.floats()?
+    }
+}
+
+test "a file that is read and written again keeps every bit" {
+    provide { std.tasks.PoolTasks } {
+        let seed: u64 = 3
+        let p: Vec<f32> = []
+        for _ in 0..300 * 20 * 3u64 { p.push(f32.from_bits((next(mut seed) & 0xffffffff).to_u32())) }
+        let .Some(b) = blood_hdr.hdr_write(300, 20, p) else { assert false; return }
+        let .Some(c) = blood_hdr.hdr_write(300, 20, blood_hdr.File.open(b)?.floats()?) else { assert false; return }
+        assert b == c
+        // half floats that hold the values exactly give the same file
+        let q: Vec<f32> = []
+        for i in 0..300 * 20 * 4u64 { q.push((i % 255).to_f32() * 0.5) }
+        let r = [f16.to_bits(f32.to_f16(v)) for v in q]
+        assert blood_hdr.hdr_write(300, 20, q) == blood_hdr.hdr_write_halves(300, 20, r)
+    }
+}
+
+test "runs make files smaller" {
+    provide { std.tasks.PoolTasks } {
+        let .Some(b) = blood_hdr.hdr_write(1270, 1, Vec.filled(1270 * 3, 0.5f32)) else { assert false; return }
+        assert b.len() == 48 + 4 + 4 * 20
+    }
+}
+
+test "sizes that don't fit give nothing" {
+    provide { std.tasks.PoolTasks } {
+        assert blood_hdr.hdr_write(0, 0, []) is .None
+        assert blood_hdr.hdr_write(0, 5, []) is .None
+        assert blood_hdr.hdr_write(2, 2, [0.0f32; 11]) is .None
+        assert blood_hdr.hdr_write(65537, 1, Vec.filled(65537 * 3, 0.0f32)) is .None
+        assert blood_hdr.hdr_write(0xffffffffffffffff, 2, []) is .None
+    }
+}

@@ -1,0 +1,250 @@
+namespace blood_exr
+
+// Writes PIZ: a wavelet over each channel, and Huffman codes. The code follows OpenEXR's, see NOTICE.md.
+
+/// Bits from the front, most significant bit first
+priv struct Bits { have: u64, acc: u64, at: u64, out: Vec<u8> }
+
+@inline(always)
+@overflow(wrap)
+priv fn Bits.put(mut b: Bits, n: u64, v: u64) {
+    // at most 31 bits wait
+    if n > 32 { b.few(n - 32, v >> 32); b.few(32, v & 0xffffffff) } else { b.few(n, v) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Bits.few(mut b: Bits, n: u64, v: u64) {
+    b.acc = b.acc << n | v
+    b.have += n
+    if b.have >= 32 {
+        b.have -= 32
+        std.bytes.store_u32_le_slice(mut b.out, b.at, bytes_turned((b.acc >> b.have).to_u32()))
+        b.at += 4
+    }
+}
+
+@inline(always)
+priv fn bytes_turned(v: u32) -> u32 { v << 24 | (v & 0xff00) << 8 | (v >> 8) & 0xff00 | v >> 24 }
+
+/// Fills the last byte with zeros. Returns the number of bits before them.
+@overflow(wrap)
+priv fn Bits.end(mut b: Bits) -> u64 {
+    let n = b.at * 8 + b.have
+    let v = b.acc << (64 - b.have)
+    if b.have > 0 { for i in 0..(b.have + 7) / 8 { b.out[b.at + i] = (v >> (56 - i * 8)).to_u8() } }
+    b.at += (b.have + 7) / 8
+    b.have = 0
+    b.acc = 0
+    n
+}
+
+/// The lengths of the best codes for symbols that come `count` times. Those that don't occur get 0.
+@overflow(wrap)
+priv fn lengths_of(count: [u32]) -> Vec<u8> {
+    let leaves: Vec<u64> = []
+    for s in 0..count.len() { if count[s] > 0 { leaves.push(count[s].to_u64() << 20 | s) } }
+    leaves.sort()
+    let n = leaves.len()
+    let len = std.Vec.zeroed_u8(count.len())
+    if n < 2 { for v in leaves { len[v & 0xfffff] = 1u8 }; return len }
+    // two sorted queues, the leaves and the pairs made so far, and always the two rarest are joined
+    let sums: Vec<u64> = Vec.with_capacity(n)
+    let above: Vec<u32> = Vec.filled(n * 2, 0u32)
+    let (i, j): (u64, u64) = (0, 0)
+    for k in 0..n - 1 {
+        let sum: u64 = 0
+        for _ in 0..2u64 {
+            if i < n && (j >= sums.len() || leaves[i] >> 20 <= sums[j]) { sum += leaves[i] >> 20; above[i] = (n + k).to_u32(); i += 1 }
+            else { sum += sums[j]; above[n + j] = (n + k).to_u32(); j += 1 }
+        }
+        sums.push(sum)
+    }
+    let deep: Vec<u8> = Vec.filled(n * 2, 0u8)
+    let k = n * 2 - 2
+    while k > 0 { k -= 1; deep[k] = deep[above[k].to_u64()] + 1u8 }
+    for i in 0..n { len[leaves[i] & 0xfffff] = deep[i] }
+    len
+}
+
+/// For each symbol its code, and in the lowest 6 bits its length. The longest codes are the smallest numbers.
+@overflow(wrap)
+priv fn codes_of(len: [u8]) -> Vec<u64> {
+    let count = [0u64; 64]
+    for l in len { count[l.to_u64()] += 1 }
+    let c: u64 = 0
+    let l: u64 = 58
+    let next = [0u64; 64]
+    while l > 0 { next[l] = c; c = (c + count[l]) >> 1; l -= 1 }
+    let codes: Vec<u64> = Vec.filled(len.len(), 0u64)
+    for s in 0..len.len() { let l = len[s].to_u64(); if l > 0 { codes[s] = next[l] << 6 | l; next[l] += 1 } }
+    codes
+}
+
+/// The opposite of `piz_codes`, for at least one value
+@overflow(wrap)
+priv fn into_codes(v: [u16], mut out: std.bytes.Bytes) {
+    let count: Vec<u32> = Vec.filled(65537, 0u32)
+    for x in v { count[x.to_u64()] += 1 }
+    let low: u64 = 0
+    while count[low] == 0 { low += 1 }
+    let top: u64 = 65535
+    while count[top] == 0 { top -= 1 }
+    // one more symbol, which repeats the last value
+    let again = top + 1
+    count[again] = 1
+    let len = lengths_of(count)
+    // now count only what remains when runs are used, and adapt the codes to that
+    let left: Vec<u32> = Vec.filled(65537, 0u32)
+    let i: u64 = 0
+    while i < v.len() {
+        let k = run_at(v, i)
+        let s = v[i].to_u64()
+        if len[s].to_u64() + len[again].to_u64() + 8 < len[s].to_u64() * (k - 1) { left[s] += 1; left[again] += 1 } else { left[s] += k.to_u32() }
+        i += k
+    }
+    if left[again] == 0 { left[again] = 1 }
+    len = lengths_of(left)
+    // a run is only used where it is shorter
+    let size: u64 = 0
+    for s in low..again { size += count[s].to_u64() * len[s].to_u64() }
+    let table = packed_lengths(len[low..again + 1])
+    let (bytes, bits) = coded(v, codes_of(len), again, size / 8 + 64)
+    for x in [low, again, table.len(), bits, 0] { out.push_u32_le(x.to_u32()) }
+    out.push_bytes(table)
+    out.push_bytes(bytes)
+}
+
+/// The lengths of the codes, 6 bits each. Zeros in a row are shorter
+@overflow(wrap)
+priv fn packed_lengths(len: [u8]) -> Vec<u8> {
+    let b = Bits { have: 0, acc: 0, at: 0, out: std.Vec.zeroed_u8(len.len() + 16) }
+    let s: u64 = 0
+    while s < len.len() {
+        let l = len[s].to_u64()
+        if l > 0 { b.few(6, l); s += 1; continue }
+        let k: u64 = 1
+        while k < 261 && len[s + k] == 0u8 { k += 1 }
+        if k == 1 { b.few(6, 0) } else if k < 6 { b.few(6, 57 + k) } else { b.few(6, 63); b.few(8, k - 6) }
+        s += k
+    }
+    let _ = b.end()
+    b.out.truncate(b.at)
+    std.mem.take(mut b.out)
+}
+
+/// The codes of all values in at most `room` bytes, and how many bits they are
+@overflow(wrap)
+priv fn coded(v: [u16], codes: [u64], again: u64, room: u64) -> (Vec<u8>, u64) {
+    let b = Bits { have: 0, acc: 0, at: 0, out: std.Vec.zeroed_u8(room) }
+    let code = codes[again]
+    let i: u64 = 0
+    while i < v.len() {
+        let k = run_at(v, i)
+        let c = codes[v[i].to_u64()]
+        i += k
+        let l = c & 63
+        if k > 1 && l + (code & 63) + 8 < l * (k - 1) { b.put(l, c >> 6); b.put(code & 63, code >> 6); b.few(8, k - 1); continue }
+        for _ in 0..k { b.put(l, c >> 6) }
+    }
+    let bits = b.end()
+    b.out.truncate(b.at)
+    (std.mem.take(mut b.out), bits)
+}
+
+/// How often the value at `i` comes in a row, up to 256
+@inline(always)
+@overflow(wrap)
+priv fn run_at(v: [u16], i: u64) -> u64 {
+    let k: u64 = 1
+    let most = std.num.min(v.len() - i, 256)
+    while k < most && v[i + k] == v[i] { k += 1 }
+    k
+}
+
+/// The opposite of `join`
+@inline(always)
+@overflow(wrap)
+priv fn parted(a: u32, b: u32, wide: bool) -> (u32, u32) {
+    if wide {
+        let x = (a + 0x8000) & 0xffff
+        let m = (x + b) >> 1
+        if x < b { m = (m + 0x8000) & 0xffff }
+        return (m, (x - b) & 0xffff)
+    }
+    // 16 bits with a sign
+    let (s, t) = ((a ^ 0x8000) - 0x8000, (b ^ 0x8000) - 0x8000)
+    ((((s + t).to_i32() >> 1).to_u32()) & 0xffff, (s - t) & 0xffff)
+}
+
+/// The opposite of `wavelet_as`, over `nx` * `ny` values, `ox` apart in a row
+@inline(always)
+@overflow(wrap)
+priv fn into_wavelet(mut d: [u16], nx: u64, ox: u64, ny: u64, wide: bool) {
+    let oy = nx * ox
+    let n = std.num.min(nx, ny)
+    let p: u64 = 1
+    let p2: u64 = 2
+    while p2 <= n {
+        let (ox1, oy1) = (ox * p, oy * p)
+        let y: u64 = 0
+        while y + p2 <= ny {
+            let q = y * oy
+            for _ in 0..nx / p2 {
+                let (a, b) = parted(d[q].to_u32(), d[q + ox1].to_u32(), wide)
+                let (c, e) = parted(d[q + oy1].to_u32(), d[q + oy1 + ox1].to_u32(), wide)
+                let (s, t) = parted(a, c, wide)
+                let (u, v) = parted(b, e, wide)
+                d[q] = s.to_u16()
+                d[q + oy1] = t.to_u16()
+                d[q + ox1] = u.to_u16()
+                d[q + oy1 + ox1] = v.to_u16()
+                q += ox * p2
+            }
+            if nx & p != 0 { let (s, t) = parted(d[q].to_u32(), d[q + oy1].to_u32(), wide); d[q] = s.to_u16(); d[q + oy1] = t.to_u16() }
+            y += p2
+        }
+        if ny & p != 0 {
+            let q = y * oy
+            for _ in 0..nx / p2 { let (s, t) = parted(d[q].to_u32(), d[q + ox1].to_u32(), wide); d[q] = s.to_u16(); d[q + ox1] = t.to_u16(); q += ox * p2 }
+        }
+        p = p2
+        p2 = p2 * 2
+    }
+}
+
+/// See `piz`
+@overflow(wrap)
+priv fn to_piz(job: Job, rows: u64, raw: [u8], mut out: std.bytes.Bytes) {
+    let line = job.w * job.many * job.each
+    let units = job.each / 2
+    let across = job.w * units
+    // one channel after the other. Floats are two values each
+    let vals: Vec<u16> = Vec.filled(rows * line / 2, 0u16)
+    let used = std.Vec.zeroed_u8(65536)
+    for c in 0..job.many { for y in 0..rows {
+        let from = raw[y * line + c * across * 2..y * line + (c + 1) * across * 2]
+        let to = (c * rows + y) * across
+        for x in 0..across { let v = std.bytes.load_u16_le(from, x * 2); vals[to + x] = v; used[v.to_u64()] = 1u8 }
+    } }
+    // which values occur, as bits, and their new numbers. 0 always has a number, but its bit is not set
+    let map = [0u8; 8192]
+    let place: Vec<u16> = Vec.filled(65536, 0u16)
+    let top: u32 = 1
+    for v in 1..65536u64 { if used[v] != 0u8 { map[v >> 3] = map[v >> 3] | 1u8 << (v & 7).to_u8(); place[v] = top.to_u16(); top += 1 } }
+    let (low, high): (u64, u64) = (0, 8191)
+    while low < 8192 && map[low] == 0u8 { low += 1 }
+    while high > 0 && map[high] == 0u8 { high -= 1 }
+    if low == 8192 { low = 8191; high = 0 }
+    out.push_bytes([low.to_u8(), (low >> 8).to_u8(), high.to_u8(), (high >> 8).to_u8()])
+    if low <= high { out.push_bytes(map[low..high + 1]) }
+    for v in mut vals { v = place[v.to_u64()] }
+    for c in 0..job.many { for u in 0..units {
+        let from = c * rows * across + u
+        if top > 16384 { into_wavelet(mut vals[from..(c + 1) * rows * across], job.w, units, rows, true) } else { into_wavelet(mut vals[from..(c + 1) * rows * across], job.w, units, rows, false) }
+    } }
+    let codes = std.bytes.Bytes.with_capacity(vals.len())
+    into_codes(vals, mut codes)
+    out.push_u32_le(codes.len().to_u32())
+    out.push_bytes(codes)
+}

@@ -1,0 +1,36 @@
+namespace blood_etc2
+
+// ETC2 and EAC, the compressed textures of OpenGL ES 3, written from the Khronos Data Format Specification.
+
+/// What blocks hold. `Rgb`: 8 bytes for 4 by 4 pixels. `Rgba`: 16 bytes, alpha first. `R11` and `Rg11`: 8 and 16 bytes for one or two channels, more exact than colors
+@derive(Copy, Eq)
+pub enum Format { Rgb, Rgba, R11, Rg11 }
+
+/// Bytes of a block
+pub fn Format.bytes(f: Format) -> u64 { match f { .Rgb => 8, .Rgba => 16, .R11 => 8, .Rg11 => 16 } }
+
+/// Bytes of a picture. The last blocks reach over the edges
+pub fn etc2_size(width: u64, height: u64, format: Format) -> u64 { (width + 3) / 4 * ((height + 3) / 4) * format.bytes() }
+
+/// effort: 0 is the fastest, 1 looks at many more colors, 2 is slow and only a little better
+@derive(Copy)
+pub struct How { effort: u32 = 1 }
+
+/// The two sizes of the changes that a table allows. Each can go up or down
+priv const STEPS: [[i32; 2]; 8] = [[2, 8], [5, 17], [9, 29], [13, 42], [18, 60], [24, 80], [33, 106], [47, 183]]
+/// The distances between colors in the modes T and H
+priv const FAR: [i32; 8] = [3, 6, 11, 16, 23, 32, 41, 64]
+/// The steps of EAC. A multiplier makes them larger
+priv const EAC: [[i32; 8]; 16] = [
+    [-3, -6, -9, -15, 2, 5, 8, 14], [-3, -7, -10, -13, 2, 6, 9, 12], [-2, -5, -8, -13, 1, 4, 7, 12], [-2, -4, -6, -13, 1, 3, 5, 12]
+    [-3, -6, -8, -12, 2, 5, 7, 11], [-3, -7, -9, -11, 2, 6, 8, 10], [-4, -7, -8, -11, 3, 6, 7, 10], [-3, -5, -8, -11, 2, 4, 7, 10]
+    [-2, -6, -8, -10, 1, 5, 7, 9], [-2, -5, -8, -10, 1, 4, 7, 9], [-2, -4, -8, -10, 1, 3, 7, 9], [-2, -5, -7, -10, 1, 4, 6, 9]
+    [-3, -4, -7, -10, 2, 3, 6, 9], [-1, -2, -3, -10, 0, 1, 2, 9], [-4, -6, -8, -9, 3, 5, 7, 8], [-3, -5, -7, -9, 2, 4, 6, 8]]
+
+@inline(always)
+priv fn at_most(v: i32, top: i32) -> i32 { if v < 0 { 0 } else if v > top { top } else { v } }
+
+/// A number of 4, 5, 6 or 7 bits as one of 8
+@inline(always)
+@overflow(wrap)
+priv fn wide(v: i32, bits: i32) -> i32 { v << (8 - bits) | v >> (bits * 2 - 8) }

@@ -1,0 +1,136 @@
+namespace blood_exr.write_tests
+
+/// Numbers that look random
+@overflow(wrap)
+priv fn next(mut seed: u64) -> u64 { seed = seed * 6364136223846793005 + 1442695040888963407; seed >> 33 }
+
+priv fn all() -> [blood_exr.Packing; 10] { [.None, .Rle, .Zips, .Zip, .Piz, .Pxr24, .B44, .B44a, .Dwaa, .Dwab] }
+
+/// What `File.floats()` gives for a value: 0 for what is not finite, or 1 in alpha
+priv fn read(v: f32, c: u64) -> f32 { if std.f32.is_finite(v) { v } else if c == 3 { 1.0 } else { 0.0 } }
+
+/// As a half float, without becoming infinite
+priv fn small(v: f32) -> f32 { if std.f32.is_finite(v) { f16.to_f32(f32.to_f16(std.f32.max(std.f32.min(v, 65504.0), -65504.0))) } else { v } }
+
+priv fn hill(w: u64, h: u64, n: u64) -> Vec<f32> {
+    let p: Vec<f32> = []
+    for y in 0..h { for x in 0..w { for c in 0..n { p.push(0.4 + 0.3 * std.f32.sin(x.to_f32() * 0.11 + c.to_f32()) * std.f32.cos(y.to_f32() * 0.07) + (if x > w / 2 { 2.0 } else { 0.0 })) } } }
+    p
+}
+
+/// The largest relative difference between a file and `p`
+priv fn off(file: [u8], w: u64, h: u64, p: [f32], n: u64) -> f32 needs { std.tasks.Tasks, std.test.Asserts } fails { blood_exr.Bad } {
+    let f = blood_exr.File.open(file)?
+    assert f.width == w && f.height == h && f.alpha == (n == 4)
+    let q = f.floats()?
+    let most = 0.0f32
+    for i in 0..w * h {
+        for c in 0..n { let v = read(p[i * n + c], c); most = most.max(std.f32.abs(q[i * 4 + c] - v) / (0.01 + std.f32.abs(v))) }
+        if n == 3 { assert q[i * 4 + 3] == 1.0 }
+    }
+    most
+}
+
+test "every compression, in all sizes" {
+    provide { std.tasks.PoolTasks } {
+        for (w, h, n) in [(1u64, 1u64, 3u64), (1u64, 1u64, 4u64), (2u64, 1u64, 4u64), (1u64, 40u64, 3u64), (7u64, 9u64, 4u64), (8u64, 8u64, 3u64), (37u64, 31u64, 4u64), (130u64, 300u64, 3u64)] {
+            let p = hill(w, h, n)
+            let s = [small(v) for v in p]
+            for k in all() { for wide in [false, true] {
+                let .Some(b) = blood_exr.exr_write(w, h, p, blood_exr.How { packing: k, wide }) else { assert false; return }
+                let d = off(b, w, h, if wide { p } else { s }, n)?
+                // what each one may lose
+                if k == .Dwaa || k == .Dwab { assert d < 0.03 }
+                else if k == .Pxr24 && wide { assert d < 0.0000153 }
+                else if (k == .B44 || k == .B44a) && !wide { assert d < 0.125 }
+                else { assert d == 0.0 }
+            } }
+        }
+    }
+}
+
+test "values of all kinds" {
+    provide { std.tasks.PoolTasks } {
+        let seed: u64 = 5
+        let odd = [f32.from_bits(0x7fc00000), f32.from_bits(0x7f800000), f32.from_bits(0xff800000), -0.0, 0.0, 65504.0, 65519.0, 65520.0, 1.0e30, -1.0e30, 3.4028235e38, 1.0e-45, 6.0e-8, -3.5]
+        let p: Vec<f32> = []
+        for i in 0..61 * 35 * 4u64 { p.push(if i % 3 == 0 { odd[next(mut seed) % 14] } else { f32.from_bits((next(mut seed) & 0xffffffff).to_u32()) }) }
+        let s = [small(v) for v in p]
+        for k in all() {
+            let .Some(a) = blood_exr.exr_write(61, 35, p, blood_exr.How { packing: k }) else { assert false; return }
+            let .Some(b) = blood_exr.exr_write(61, 35, p, blood_exr.How { packing: k, wide: true }) else { assert false; return }
+            if k == .Dwaa || k == .Dwab {
+                // only finite colors come out, and alpha is exact
+                let q = blood_exr.File.open(b)?.floats()?
+                for i in 0..q.len() { assert std.f32.is_finite(q[i]) && (i % 4 < 3 || q[i] == read(p[i], 3)) }
+                continue
+            }
+            if k == .B44 || k == .B44a { for v in blood_exr.File.open(a)?.floats()? { assert std.f32.is_finite(v) } } else { assert off(a, 61, 35, s, 4)? == 0.0 }
+            if k == .Pxr24 { assert off(b, 61, 35, p, 4)? < 0.0000153 } else { assert off(b, 61, 35, p, 4)? == 0.0 }
+        }
+    }
+}
+
+test "values that are not finite stay in the file" {
+    provide { std.tasks.PoolTasks } {
+        let p = [f32.from_bits(0x7fc00000), f32.from_bits(0x7f800000), f32.from_bits(0xff800000)]
+        let .Some(b) = blood_exr.exr_write(1, 1, p, blood_exr.How {}) else { assert false; return }
+        // B G R
+        let n = b.len()
+        assert b[n - 6..].to_vec() == [0u8, 0xfc, 0, 0x7c, 0, 0x7e]
+        let .Some(c) = blood_exr.exr_write(1, 1, p, blood_exr.How { wide: true }) else { assert false; return }
+        assert c[c.len() - 12..].to_vec() == [0u8, 0, 0x80, 0xff, 0, 0, 0x80, 0x7f, 0, 0, 0xc0, 0x7f]
+    }
+}
+
+test "half floats, and alpha that is left out" {
+    provide { std.tasks.PoolTasks } {
+        let p = hill(50, 40, 4)
+        let q = [f16.to_bits(f32.to_f16(v)) for v in p]
+        for k in all() {
+            assert blood_exr.exr_write(50, 40, p, blood_exr.How { packing: k }) == blood_exr.exr_write_halves(50, 40, q, blood_exr.How { packing: k })
+            let .Some(b) = blood_exr.exr_write(50, 40, p, blood_exr.How { packing: k, alpha: false }) else { assert false; return }
+            assert !blood_exr.File.open(b)?.alpha
+            // the same as without alpha from the start
+            let r: Vec<f32> = []
+            for i in 0..50 * 40u64 { for c in 0..3u64 { r.push(p[i * 4 + c]) } }
+            assert blood_exr.exr_write(50, 40, r, blood_exr.How { packing: k }) == .Some(b)
+        }
+    }
+}
+
+test "large flat pictures become small" {
+    provide { std.tasks.PoolTasks } {
+        let p = Vec.filled(65536 * 40 * 3, 0x3800u16)
+        for k in all() {
+            let .Some(b) = blood_exr.exr_write_halves(65536, 40, p, blood_exr.How { packing: k }) else { assert false; return }
+            assert if k == .None { b.len() > p.len() * 2 } else if k == .B44 { b.len() < p.len() } else { b.len() < p.len() / 5 }
+            let q = blood_exr.File.open(b)?.halves()?
+            for i in [0u64, q.len() - 2] { assert if k == .Dwaa || k == .Dwab { q[i] >= 0x37f0u16 && q[i] < 0x3808u16 } else { q[i] == 0x3800u16 } }
+        }
+    }
+}
+
+test "DWA loses less when it may lose less" {
+    provide { std.tasks.PoolTasks } {
+        let p = hill(200, 100, 3)
+        let (size, d) = (0u64, 1.0f32)
+        for loss in [450.0f32, 45.0, 4.5, 0.0] {
+            let .Some(b) = blood_exr.exr_write(200, 100, p, blood_exr.How { packing: .Dwaa, loss }) else { assert false; return }
+            let now = off(b, 200, 100, p, 3)?
+            assert b.len() > size && now < d
+            size = b.len()
+            d = now
+        }
+    }
+}
+
+test "sizes that don't fit give nothing" {
+    provide { std.tasks.PoolTasks } {
+        assert blood_exr.exr_write(0, 0, [], blood_exr.How {}) is .None
+        assert blood_exr.exr_write(3, 0, [], blood_exr.How {}) is .None
+        assert blood_exr.exr_write(2, 2, [0.0f32; 11], blood_exr.How {}) is .None
+        assert blood_exr.exr_write_halves(65537, 1, Vec.filled(65537 * 3, 0u16), blood_exr.How {}) is .None
+        assert blood_exr.exr_write(0xffffffffffffffff, 2, [], blood_exr.How {}) is .None
+    }
+}

@@ -1,6 +1,7 @@
 namespace gltf_write.write_tests
 
 priv const PNG: [u8; 16] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0, 0, 0, 0, 0]
+priv const AVIF: [u8; 24] = [0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x69, 0x66, 0x31, 0, 0, 0, 0, 0x61, 0x76, 0x69, 0x66, 0x6d, 0x69, 0x61, 0x66]
 priv const WEBP: [u8; 16] = [0x52, 0x49, 0x46, 0x46, 8, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0, 0, 0, 0]
 priv const KTX2: [u8; 16] = [0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]
 
@@ -80,6 +81,9 @@ test "new pictures get the extension that they need" { provide { std.tasks.PoolT
     m.pack(gltf_write.How { meshes: .None, pictures: [gltf_write.Picture { image: 0, data: WEBP.to_vec() }] })?
     let names = at(m.doc, ["extensionsRequired"]).encode()
     assert names.contains("EXT_texture_webp") && !names.contains("basisu")
+    m.pack(gltf_write.How { meshes: .None, pictures: [gltf_write.Picture { image: 0, data: AVIF.to_vec() }] })?
+    assert at(m.doc, ["textures"]).encode() == "[{\"name\":\"t\",\"extensions\":{\"EXT_texture_avif\":{\"source\":0}}}]"
+    assert at(nth(at(m.doc, ["images"]), 0), ["mimeType"]).encode() == "\"image/avif\""
     m.pack(gltf_write.How { meshes: .None, pictures: [gltf_write.Picture { image: 0, data: PNG.to_vec() }] })?
     assert at(m.doc, ["textures"]).encode() == "[{\"name\":\"t\",\"source\":0}]"
     assert !at(m.doc, ["extensionsRequired"]).encode().contains("texture")

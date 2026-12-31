@@ -1,0 +1,13 @@
+namespace blood_etc2.cabi
+
+/// The rows of blocks from `first` on, as many as `out` has room for. `rgba`: the whole picture. format: 0 RGB, 1 RGBA, 2 R11, 3 RG11. Returns how many rows there are, or 0xffffffff if something doesn't fit
+@export("etc2")
+pub fn etc2(rgba: [u8], width: u32, height: u32, format: u32, effort: u32, first: u32, mut out: [u8]) -> u32 {
+    let (w, h, y) = (width.to_u64(), height.to_u64(), first.to_u64())
+    if w == 0 || h == 0 || w > 65536 || h > 65536 || rgba.len() < w * h * 4 || format > 3 { return 0xffffffff }
+    let f = [blood_etc2.Format.Rgb, .Rgba, .R11, .Rg11][format]
+    let line = (w + 3) / 4 * f.bytes()
+    let n: u64 = 0
+    while y + n < (h + 3) / 4 && (n + 1) * line <= out.len() { blood_etc2.etc2_row(rgba[0..w * h * 4], w, h, f, effort, y + n, mut out[n * line..(n + 1) * line]); n += 1 }
+    n.to_u32()
+}

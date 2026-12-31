@@ -1,0 +1,459 @@
+namespace blood_etc2
+
+// Colors: finds the mode, colors and steps with which a block comes closest to its pixels.
+// In every mode but one, a pixel has a color of the block plus the same change in all three channels. So of the error of a color, one part doesn't depend on the changes, and the other
+// one only on the sums of the three channels. That makes it cheap to try many colors, all steps with each.
+
+/// Eight pixels in the order of the blocks. `rg`, `b`: channels in pairs for `madd`. `s`: the sum of the channels. `sum`: of all pixels. `p2`, `s2`: the squares of all channels and of all `s`
+@derive(Copy)
+priv struct Half { rg: [simd<i16, 8>; 2], b: [simd<i16, 8>; 2], s: simd<i16, 8>, sum: [i32; 3], p2: i32, s2: i32 }
+
+/// A color with its bits, the table for it, and three times the square error
+@derive(Copy)
+priv struct Pick { c: [i32; 3], table: u64, e: i32 }
+
+/// The best fit of four colors to eight pixels: the square error, and the two bits of each pixel
+@derive(Copy)
+priv struct Fit { e: i32, high: u32, low: u32 }
+
+/// A finished block and its square error
+@derive(Copy)
+priv struct Block { e: i32, bits: u64 }
+
+priv const NEVER: i32 = 0x3fffffff
+
+@inline(always)
+priv fn all(v: i32) -> simd<i16, 8> { std.simd.i16x8.splat(v.to_i16()) }
+
+@inline(always)
+priv fn abs(v: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.max(v, std.simd.i16x8.wrapping_sub(std.simd.i16x8.splat(0i16), v)) }
+
+@inline(always)
+priv fn minus(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.wrapping_sub(a, b) }
+
+@inline(always)
+priv fn square(v: simd<i16, 8>) -> i32 { std.simd.i32x4.reduce_add(std.simd.i16x8.madd(v, v)) }
+
+@overflow(wrap)
+priv fn half_of(p: [[i32; 3]; 16], order: [u8; 8]) -> Half {
+    let (rg, b, s) = ([0i16; 16], [0i16; 16], [0i16; 8])
+    let sum = [0i32; 3]
+    let (p2, s2) = (0i32, 0i32)
+    for i in 0..8u64 {
+        let c = p[order[i].to_u64()]
+        rg[i * 2] = c[0].to_i16()
+        rg[i * 2 + 1] = c[1].to_i16()
+        b[i * 2] = c[2].to_i16()
+        let t = c[0] + c[1] + c[2]
+        s[i] = t.to_i16()
+        for k in 0..3u64 { sum[k] += c[k] }
+        p2 += c[0] * c[0] + c[1] * c[1] + c[2] * c[2]
+        s2 += t * t
+    }
+    Half { rg: [std.simd.i16x8.load_slice(rg, 0), std.simd.i16x8.load_slice(rg, 8)], b: [std.simd.i16x8.load_slice(b, 0), std.simd.i16x8.load_slice(b, 8)], s: std.simd.i16x8.load_slice(s, 0), sum, p2, s2 }
+}
+
+/// Colors around the average of a half, brighter and darker, with the best table for each. The changes add up to nearly the same for all pixels, so the best color is on this line.
+/// `reach`: how many steps up and down, and there are three to a number. `exact`: with the limits of 0 and 255. Otherwise the real error can be smaller
+@inline(always)
+@overflow(wrap)
+priv fn search(h: Half, bits: i32, reach: i32, exact: bool, some: bool, mut out: [Pick; 40]) -> u64 {
+    let n: u64 = 0
+    let top = (1i32 << bits) - 1
+    // a third of a step, for the sum of eight pixels
+    let third = 2040 / (top * 3)
+    let last = [-1i32, 0, 0]
+    let total = h.sum[0] + h.sum[1] + h.sum[2]
+    for k in 0 - reach..reach + 1 {
+        let c = [0i32; 3]
+        for i in 0..3u64 { c[i] = (at_most(h.sum[i] + k * third, 2040) * top + 1020) / 2040 }
+        if c == last { continue }
+        last = c
+        let w = [wide(c[0], bits), wide(c[1], bits), wide(c[2], bits)]
+        let sum = w[0] + w[1] + w[2]
+        let apart = 3 * (h.p2 - 2 * (w[0] * h.sum[0] + w[1] * h.sum[1] + w[2] * h.sum[2]) + 8 * (w[0] * w[0] + w[1] * w[1] + w[2] * w[2])) - (h.s2 - 2 * sum * total + 8 * sum * sum)
+        let x = abs(minus(h.s, all(sum)))
+        let (e, table) = (NEVER, 0u64)
+        for t in 0..8u64 {
+            let z = square(std.simd.i16x8.min(abs(minus(x, all(STEPS[t][0] * 3))), abs(minus(x, all(STEPS[t][1] * 3)))))
+            if z < e { e = z; table = t }
+        }
+        e += apart
+        // where the limits of 0 and 255 matter, colors come closer than that
+        if exact {
+            let (low, high) = (std.num.min(std.num.min(w[0], w[1]), w[2]), std.num.max(std.num.max(w[0], w[1]), w[2]))
+            for t in (if some { table } else { 0u64 })..(if some { std.num.min(table + 3, 8) } else { 8u64 }) { if low < STEPS[t][1] || high > 255 - STEPS[t][1] { let f = fit(h, stepped(w, t)).e * 3; if f < e { e = f; table = t } } }
+        }
+        out[n] = Pick { c, table, e }
+        n += 1
+    }
+    n
+}
+
+/// The nearest of four colors for each pixel
+@inline(always)
+@overflow(wrap)
+priv fn fit(h: Half, paints: [[i32; 3]; 4]) -> Fit {
+    let none = std.simd.i32x4.splat(NEVER)
+    let (e, at) = ([none, none], [std.simd.i32x4.splat(0), std.simd.i32x4.splat(0)])
+    for k in 0..4u64 {
+        let q = paints[k]
+        let (r, g, b, o) = (q[0].to_i16(), q[1].to_i16(), q[2].to_i16(), 0i16)
+        let (rg, bo) = (std.simd.i16x8.from_array([r, g, r, g, r, g, r, g]), std.simd.i16x8.from_array([b, o, b, o, b, o, b, o]))
+        for i in 0..2u64 {
+            let (u, v) = (minus(h.rg[i], rg), minus(h.b[i], bo))
+            let d = std.simd.i32x4.wrapping_add(std.simd.i16x8.madd(u, u), std.simd.i16x8.madd(v, v))
+            let m = d < e[i]
+            e[i] = std.simd.i32x4.select(m, d, e[i])
+            at[i] = std.simd.i32x4.select(m, std.simd.i32x4.splat(k.to_i32()), at[i])
+        }
+    }
+    let (one, two) = (std.simd.i32x4.splat(1), std.simd.i32x4.splat(2))
+    Fit {
+        e: std.simd.i32x4.reduce_add(std.simd.i32x4.wrapping_add(e[0], e[1]))
+        high: std.simd.boolx4.bitmask((at[0] & two) == two) | std.simd.boolx4.bitmask((at[1] & two) == two) << 4
+        low: std.simd.boolx4.bitmask((at[0] & one) == one) | std.simd.boolx4.bitmask((at[1] & one) == one) << 4
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn stepped(c: [i32; 3], table: u64) -> [[i32; 3]; 4] { let s = STEPS[table]; [moved(c, s[0]), moved(c, s[1]), moved(c, 0 - s[0]), moved(c, 0 - s[1])] }
+
+@inline(always)
+@overflow(wrap)
+priv fn as_wide(c: [i32; 3], bits: i32) -> [i32; 3] { [wide(c[0], bits), wide(c[1], bits), wide(c[2], bits)] }
+
+/// Two halves -> a block. `flip`: they are on top of each other. `bits`: 4 for separate colors, 5 for a color and a difference
+@inline(always)
+@overflow(wrap)
+priv fn two_halves(a: Half, b: Half, p: Pick, q: Pick, bits: i32, flip: bool) -> Block {
+    let (f, g) = (fit(a, stepped(as_wide(p.c, bits), p.table)), fit(b, stepped(as_wide(q.c, bits), q.table)))
+    let r: u64 = 0
+    for i in 0..3u64 {
+        let v = if bits == 4 { p.c[i] << 4 | q.c[i] } else { p.c[i] << 3 | (q.c[i] - p.c[i]) & 7 }
+        r |= v.to_u64() << (56 - i * 8)
+    }
+    r |= p.table << 37 | q.table << 34 | (if bits == 5 { 1u64 << 33 } else { 0u64 }) | (if flip { 1u64 << 32 } else { 0u64 })
+    let (high, low) = if flip { (spread(f.high) | spread(g.high) << 2, spread(f.low) | spread(g.low) << 2) } else { (f.high | g.high << 8, f.low | g.low << 8) }
+    Block { e: f.e + g.e, bits: r | high.to_u64() << 16 | low.to_u64() }
+}
+
+/// Bits of the upper half -> their places in the block, two of every four
+@inline(always)
+@overflow(wrap)
+priv fn spread(v: u32) -> u32 { v & 3 | (v & 12) << 2 | (v & 48) << 4 | (v & 192) << 6 }
+
+/// The best two colors whose difference can be stored. Returns three times the error
+@inline(always)
+@overflow(wrap)
+priv fn pair(a: [Pick; 40], n: u64, b: [Pick; 40], m: u64, mut p: Pick, mut q: Pick) -> i32 {
+    let best = NEVER
+    let least = NEVER
+    for j in 0..m { if b[j].e < least { least = b[j].e } }
+    for i in 0..n {
+        if a[i].e + least >= best { continue }
+        for j in 0..m {
+            let e = a[i].e + b[j].e
+            if e >= best { continue }
+            let ok = true
+            for k in 0..3u64 { let d = b[j].c[k] - a[i].c[k]; if d < -4 || d > 3 { ok = false } }
+            if ok { best = e; p = a[i]; q = b[j] }
+        }
+    }
+    best
+}
+
+@inline(always)
+priv fn least(a: [Pick; 40], n: u64) -> Pick { let p = a[0]; for i in 1..n { if a[i].e < p.e { p = a[i] } }; p }
+
+/// A slope of colors: the best plane for each channel, then the numbers around it that fit best together
+@inline(always)
+@overflow(wrap)
+priv fn planar(p: [[i32; 3]; 16]) -> Block {
+    let c = [[0i32; 3]; 3]
+    for k in 0..3u64 {
+        let (sum, x, y) = (0i32, 0i32, 0i32)
+        for i in 0..16u64 { let v = p[i][k]; sum += v; x += ((i >> 2).to_i32() * 2 - 3) * v; y += ((i & 3).to_i32() * 2 - 3) * v }
+        // the change from one pixel to the next is x / 40
+        let (o, h, v) = (sum.to_f32() / 16.0 - (x + y).to_f32() * 0.0375, x.to_f32() * 0.1, y.to_f32() * 0.1)
+        let bits = if k == 1 { 7i32 } else { 6i32 }
+        let top = (1i32 << bits) - 1
+        let ideal = [o, o + h, o + v]
+        let low = [0i32; 3]
+        for i in 0..3u64 { low[i] = at_most((ideal[i] * top.to_f32() / 255.0).to_i32(), top - 1) }
+        let best = 1.0e30f32
+        for m in 0..8i32 {
+            let t = [low[0] + (m & 1), low[1] + (m >> 1 & 1), low[2] + (m >> 2)]
+            let (a, b, d) = (wide(t[0], bits).to_f32() - ideal[0], wide(t[1], bits).to_f32() - ideal[1], wide(t[2], bits).to_f32() - ideal[2])
+            // the sum over all pixels of (a * (4 - x - y) + b * x + d * y) squared
+            let e = a * a * 56.0 + (b * b + d * d) * 56.0 + a * (b + d) * 2.0 * 4.0 + b * d * 72.0
+            if e < best { best = e; c[k] = t }
+        }
+    }
+    let e: i32 = 0
+    for k in 0..3u64 {
+        let bits = if k == 1 { 7i32 } else { 6i32 }
+        let (o, h, v) = (wide(c[k][0], bits), wide(c[k][1], bits), wide(c[k][2], bits))
+        for i in 0..16u64 { let d = at_most(((i >> 2).to_i32() * (h - o) + (i & 3).to_i32() * (v - o) + 4 * o + 2) >> 2, 255) - p[i][k]; e += d * d }
+    }
+    let (r, g, b) = (c[0], c[1], c[2])
+    let (ro, go, bo) = (r[0].to_u64(), g[0].to_u64(), b[0].to_u64())
+    let v = ro << 57 | (go >> 6) << 56 | (go & 63) << 49 | (bo >> 5) << 48 | (bo >> 3 & 3) << 43 | (bo & 7) << 39 | (r[1].to_u64() >> 1) << 34 | 1u64 << 33 | (r[1].to_u64() & 1) << 32
+    v |= g[1].to_u64() << 25 | b[1].to_u64() << 19 | r[2].to_u64() << 13 | g[2].to_u64() << 6 | b[2].to_u64()
+    // red and green must be valid as a color and a difference, blue must not be
+    Block { e, bits: beyond(v, 40) | within(v, 56) | within(v, 48) }
+}
+
+/// Sets the highest of eight bits from `at` on so that the difference in the lowest three doesn't lead below 0 or above 31
+@inline(always)
+@overflow(wrap)
+priv fn within(v: u64, at: u64) -> u64 { if (v >> at) & 4 != 0 && ((v >> (at + 3)) & 15) + ((v >> at) & 3) < 4 { v | 1u64 << (at + 7) } else { v } }
+
+/// The same with the upper three bits and the first of the difference, so that it does
+@inline(always)
+@overflow(wrap)
+priv fn beyond(v: u64, at: u64) -> u64 { if ((v >> (at + 3)) & 3) + ((v >> at) & 3) < 4 { v | 1u64 << (at + 2) } else { v | 7u64 << (at + 5) } }
+
+/// A part of the pixels: which ones as bits and as masks, how many, and sums as in `Half`
+@derive(Copy)
+priv struct Part { on: [simd<i16, 8>; 2], n: i32, sum: [i32; 3], p2: i32, s2: i32 }
+
+@inline(always)
+@overflow(wrap)
+priv fn part_of(p: [[i32; 3]; 16], which: u32) -> Part {
+    let on = [0i16; 16]
+    let r = Part { on: [all(0), all(0)], n: 0, sum: [0; 3], p2: 0, s2: 0 }
+    for i in 0..16u64 {
+        if (which >> i.to_u32()) & 1 == 0 { continue }
+        on[i] = -1i16
+        let c = p[i]
+        let t = c[0] + c[1] + c[2]
+        r.n += 1
+        for k in 0..3u64 { r.sum[k] += c[k] }
+        r.p2 += c[0] * c[0] + c[1] * c[1] + c[2] * c[2]
+        r.s2 += t * t
+    }
+    r.on = [std.simd.i16x8.load_slice(on, 0), std.simd.i16x8.load_slice(on, 8)]
+    r
+}
+
+/// For a part of the pixels, the best color with 4 bits for each distance: with two colors around it, and with these and itself. And the error of a single color
+priv struct Around { two: [Pick; 8], three: [Pick; 8], one: Pick }
+
+@inline(always)
+@overflow(wrap)
+priv fn around(s: [simd<i16, 8>; 2], p: Part, reach: i32) -> Around {
+    let none = Pick { c: [0; 3], table: 0, e: NEVER }
+    let r = Around { two: [none; 8], three: [none; 8], one: none }
+    let total = p.sum[0] + p.sum[1] + p.sum[2]
+    let last = [-1i32, 0, 0]
+    for k in 0 - reach..reach + 1 {
+        let c = [0i32; 3]
+        for i in 0..3u64 { c[i] = at_most(((p.sum[i] + k * 6 * p.n) * 30 + p.n * 255) / (p.n * 510), 15) }
+        if c == last { continue }
+        last = c
+        let (sum, cc) = ((c[0] + c[1] + c[2]) * 17, (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]) * 289)
+        let full = 3 * (p.p2 - 2 * 17 * (c[0] * p.sum[0] + c[1] * p.sum[1] + c[2] * p.sum[2]) + p.n * cc)
+        if full < r.one.e { r.one = Pick { c, table: 0, e: full } }
+        let apart = full - (p.s2 - 2 * sum * total + p.n * sum * sum)
+        let (x, y) = (abs(minus(s[0], all(sum))), abs(minus(s[1], all(sum))))
+        for t in 0..8u64 {
+            let far = all(FAR[t] * 3)
+            let (u, v) = (abs(minus(x, far)), abs(minus(y, far)))
+            let e = apart + square(u & p.on[0]) + square(v & p.on[1])
+            if e < r.two[t].e { r.two[t] = Pick { c, table: t, e } }
+            let f = apart + square(std.simd.i16x8.min(u, x) & p.on[0]) + square(std.simd.i16x8.min(v, y) & p.on[1])
+            if f < r.three[t].e { r.three[t] = Pick { c, table: t, e: f } }
+        }
+    }
+    r
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn as_17(c: [i32; 3]) -> [i32; 3] { [c[0] * 17, c[1] * 17, c[2] * 17] }
+
+/// Mode T: a color, and three in a row
+@inline(always)
+@overflow(wrap)
+priv fn mode_t(l: Half, r: Half, p: Pick, q: Pick) -> Block {
+    let (a, b, d) = (as_17(p.c), as_17(q.c), FAR[q.table])
+    let paints = [a, moved(b, d), b, moved(b, 0 - d)]
+    let (f, g) = (fit(l, paints), fit(r, paints))
+    let (x, y) = ([p.c[0].to_u64(), p.c[1].to_u64(), p.c[2].to_u64()], [q.c[0].to_u64(), q.c[1].to_u64(), q.c[2].to_u64()])
+    let v = (x[0] >> 2) << 59 | (x[0] & 3) << 56 | x[1] << 52 | x[2] << 48 | y[0] << 44 | y[1] << 40 | y[2] << 36 | (q.table >> 1) << 34 | 1u64 << 33 | (q.table & 1) << 32
+    Block { e: f.e + g.e, bits: beyond(v, 56) | (f.high | g.high << 8).to_u64() << 16 | (f.low | g.low << 8).to_u64() }
+}
+
+/// Mode H: two pairs of colors with the same distance. Which color comes first is part of the distance
+@inline(always)
+@overflow(wrap)
+priv fn mode_h(l: Half, r: Half, p_: Pick, q_: Pick) -> Block {
+    let t = p_.table
+    let (p, q) = (p_.c, q_.c)
+    if (value(p) >= value(q)) != (t & 1 == 1) { if p == q { return Block { e: NEVER, bits: 0 } }; p = q_.c; q = p_.c }
+    let (a, b, d) = (as_17(p), as_17(q), FAR[t])
+    let paints = [moved(a, d), moved(a, 0 - d), moved(b, d), moved(b, 0 - d)]
+    let (f, g) = (fit(l, paints), fit(r, paints))
+    let (x, y) = ([p[0].to_u64(), p[1].to_u64(), p[2].to_u64()], [q[0].to_u64(), q[1].to_u64(), q[2].to_u64()])
+    let v = x[0] << 59 | (x[1] >> 1) << 56 | (x[1] & 1) << 52 | (x[2] >> 3) << 51 | (x[2] & 7) << 47 | y[0] << 43 | y[1] << 39 | y[2] << 35 | (t >> 2) << 34 | 1u64 << 33 | (t >> 1 & 1) << 32
+    Block { e: f.e + g.e, bits: beyond(within(v, 56), 48) | (f.high | g.high << 8).to_u64() << 16 | (f.low | g.low << 8).to_u64() }
+}
+
+/// Modes T and H for two groups of pixels. Afterwards `which` has the pixels that came to the first color
+@inline(always)
+@overflow(wrap)
+priv fn two_groups(p: [[i32; 3]; 16], l: Half, r: Half, mut which: u32, reach: i32) -> Block {
+    let s = [l.s, r.s]
+    let (a, b) = (around(s, part_of(p, which), reach), around(s, part_of(p, which ^ 0xffff), reach))
+    let (h, t, u) = (0u64, 0u64, 0u64)
+    for i in 1..8u64 {
+        if a.two[i].e + b.two[i].e < a.two[h].e + b.two[h].e { h = i }
+        if b.three[i].e < b.three[t].e { t = i }
+        if a.three[i].e < a.three[u].e { u = i }
+    }
+    let best = mode_h(l, r, a.two[h], b.two[h])
+    which = first_two(best.bits)
+    let x = mode_t(l, r, a.one, b.three[t])
+    if x.e < best.e { best = x; which = first_one(x.bits) }
+    let y = mode_t(l, r, b.one, a.three[u])
+    if y.e < best.e { best = y; which = first_one(y.bits) }
+    best
+}
+@inline(always)
+priv fn first_two(b: u64) -> u32 { ((b >> 16) & 0xffff).to_u32() ^ 0xffff }
+@inline(always)
+priv fn first_one(b: u64) -> u32 { (((b >> 16) | b) & 0xffff).to_u32() ^ 0xffff }
+
+/// The pixels on one side of the largest gap along the direction in which they differ most. `gray`: without the differences in brightness, which the steps take care of
+@inline(always)
+@overflow(wrap)
+priv fn halved(p: [[i32; 3]; 16], gray: bool) -> u32 {
+    let q = [[0.0f32; 3]; 16]
+    let mean = [0.0f32; 3]
+    for i in 0..16u64 {
+        let c = p[i]
+        let third = if gray { (c[0] + c[1] + c[2]).to_f32() / 3.0 } else { 0.0 }
+        for k in 0..3u64 { q[i][k] = c[k].to_f32() - third; mean[k] = mean[k] + q[i][k] / 16.0 }
+    }
+    let m = [0.0f32; 6]
+    for i in 0..16u64 {
+        let (r, g, b) = (q[i][0] - mean[0], q[i][1] - mean[1], q[i][2] - mean[2])
+        m = [m[0] + r * r, m[1] + g * g, m[2] + b * b, m[3] + r * g, m[4] + r * b, m[5] + g * b]
+    }
+    let a = if m[0] >= m[1] && m[0] >= m[2] { [m[0], m[3], m[4]] } else if m[1] >= m[2] { [m[3], m[1], m[5]] } else { [m[4], m[5], m[2]] }
+    for _ in 0..3u64 {
+        let b = [m[0] * a[0] + m[3] * a[1] + m[4] * a[2], m[3] * a[0] + m[1] * a[1] + m[5] * a[2], m[4] * a[0] + m[5] * a[1] + m[2] * a[2]]
+        let size = std.f32.max(std.f32.max(std.f32.abs(b[0]), std.f32.abs(b[1])), std.f32.abs(b[2]))
+        if size <= 0.0 { return 0 }
+        a = [b[0] / size, b[1] / size, b[2] / size]
+    }
+    // places on the line, sorted
+    let (at, who) = ([0.0f32; 16], [0u32; 16])
+    let total = 0.0f32
+    for i in 0..16u64 {
+        let v = (q[i][0] - mean[0]) * a[0] + (q[i][1] - mean[1]) * a[1] + (q[i][2] - mean[2]) * a[2]
+        total = total + v
+        let j = i
+        while j > 0 && at[j - 1] > v { at[j] = at[j - 1]; who[j] = who[j - 1]; j -= 1 }
+        at[j] = v
+        who[j] = i.to_u32()
+    }
+    // where the two groups are the tightest
+    let (best, which, now, left) = (-1.0f32, 0u32, 0u32, 0.0f32)
+    for i in 0..15u64 {
+        now |= 1u32 << who[i]
+        left = left + at[i]
+        let (n, k) = ((i + 1).to_f32(), (15 - i).to_f32())
+        let d = left / n - (total - left) / k
+        let e = d * d * n * k
+        if e > best { best = e; which = now }
+    }
+    which
+}
+
+/// 16 pixels, column by column -> a block
+@overflow(wrap)
+priv fn color_block(p: [[i32; 3]; 16], effort: u32) -> u64 {
+    let h = [half_of(p, [0, 1, 2, 3, 4, 5, 6, 7]), half_of(p, [8, 9, 10, 11, 12, 13, 14, 15]), half_of(p, [0, 1, 4, 5, 8, 9, 12, 13]), half_of(p, [2, 3, 6, 7, 10, 11, 14, 15])]
+    let none = Pick { c: [0; 3], table: 0, e: NEVER }
+    let best = planar(p)
+    let reach = if effort == 0 { 2i32 } else if effort == 1 { 7i32 } else { 19i32 }
+    let (a, b) = ([none; 40], [none; 40])
+    for f in 0..2u64 {
+        let n = search(h[f * 2], 5, reach, effort > 0, effort == 1, mut a)
+        let m = search(h[f * 2 + 1], 5, reach, effort > 0, effort == 1, mut b)
+        let (u, v) = (none, none)
+        let e = pair(a, n, b, m, mut u, mut v)
+        if e < NEVER && e / 3 < best.e * 2 { let x = two_halves(h[f * 2], h[f * 2 + 1], u, v, 5, f == 1); if x.e < best.e { best = x } }
+        // colors with 4 bits only help where the two are too different
+        if effort < 2 && e < NEVER { if effort == 0 { continue }; let free = least(a, n).e + least(b, m).e; if e <= free + free / 16 { continue } }
+        n = search(h[f * 2], 4, reach / 2 + 1, effort > 0, effort == 1, mut a)
+        m = search(h[f * 2 + 1], 4, reach / 2 + 1, effort > 0, effort == 1, mut b)
+        u = least(a, n)
+        v = least(b, m)
+        if (u.e + v.e) / 3 < best.e * 2 { let x = two_halves(h[f * 2], h[f * 2 + 1], u, v, 4, f == 1); if x.e < best.e { best = x } }
+    }
+    // two groups of colors that aren't on one line with gray
+    if best.e > (if effort == 0 { 1500i32 } else if effort == 1 { 200i32 } else { 16i32 }) {
+        for gray in [false, true] {
+            let which = halved(p, gray)
+            for _ in 0..(if effort == 0 { 1u64 } else if effort == 1 { 2u64 } else { 4u64 }) {
+                if which == 0 || which == 0xffff { break }
+                let before = which
+                let x = two_groups(p, h[0], h[1], mut which, if effort == 0 { 1 } else if effort == 1 { 2 } else { 5 })
+                if x.e < best.e { best = x }
+                if which == before { break }
+            }
+        }
+    }
+    best.bits
+}
+
+/// ETC2 or EAC blocks from pixels: R G B A with 8 bits each, the top row first. Beyond the edges, the last pixels are repeated.
+/// The blocks are the same for sRGB and for linear colors, only the file or the texture says which it is. `R11` takes red, `Rg11` red and green.
+/// None if the size is 0 or more than 65536, or doesn't fit the pixels
+pub fn etc2_encode(rgba: [u8], width: u64, height: u64, format: Format, how: How) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    if width == 0 || height == 0 || width > 65536 || height > 65536 || rgba.len() != width * height * 4 { return .None }
+    let out = std.Vec.zeroed_u8(etc2_size(width, height, format))
+    std.tasks.par_for_chunks_mut(mut out, (width + 3) / 4 * format.bytes()) { y, mut to => etc2_row(rgba, width, height, format, how.effort, y, mut to) }
+    .Some(out)
+}
+
+/// One row of blocks, `y` from the top, for programs with threads of their own. The sizes must be right
+@overflow(wrap)
+pub fn etc2_row(rgba: [u8], width: u64, height: u64, format: Format, effort: u32, y: u64, mut to: [u8]) {
+    let size = format.bytes()
+    let (last, done) = ([0u32; 16], [0u64; 2])
+    for bx in 0..(width + 3) / 4 {
+        let now = [0u32; 16]
+        for i in 0..16u64 { now[i] = std.bytes.load_u32_le(rgba, (std.num.min(y * 4 + (i & 3), height - 1) * width + std.num.min(bx * 4 + (i >> 2), width - 1)) * 4) }
+        if bx == 0 || now != last {
+            last = now
+            done = match format {
+                .Rgb => [color_block(colors_of(now), effort), 0]
+                .Rgba => [eac_block(channel(now, 24), false, effort), color_block(colors_of(now), effort)]
+                .R11 => [eac_block(channel(now, 0), true, effort), 0]
+                .Rg11 => [eac_block(channel(now, 0), true, effort), eac_block(channel(now, 8), true, effort)]
+            }
+        }
+        for k in 0..size / 8 { std.bytes.store_u64_le_slice(mut to, bx * size + k * 8, done[k].swap_bytes()) }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn colors_of(p: [u32; 16]) -> [[i32; 3]; 16] {
+    let r = [[0i32; 3]; 16]
+    for i in 0..16u64 { let v = p[i]; r[i] = [(v & 255).to_i32(), ((v >> 8) & 255).to_i32(), ((v >> 16) & 255).to_i32()] }
+    r
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn channel(p: [u32; 16], from: u32) -> [i32; 16] {
+    let r = [0i32; 16]
+    for i in 0..16u64 { r[i] = ((p[i] >> from) & 255).to_i32() }
+    r
+}
