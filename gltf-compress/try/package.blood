@@ -4,5 +4,5 @@ Package {
     version: "0.1.0"
     src: "."
     entry: "gltf_compress.try.main"
-    deps: [Dep { name: "gltf" }, Dep { name: "gltf_compress" }]
+    deps: [Dep { name: "gltf" }, Dep { name: "gltf_compress", caps: [.Scheduler] }]
 }

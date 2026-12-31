@@ -4,5 +4,5 @@ Package {
     version: "0.1.0"
     src: "."
     entry: "blood_avif.try.main"
-    deps: [Dep { name: "blood_avif" }]
+    deps: [Dep { name: "blood_avif", caps: [.Scheduler] }]
 }

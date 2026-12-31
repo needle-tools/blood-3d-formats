@@ -3,7 +3,7 @@ Package {
     name: "blood_ktx2.cabi"
     version: "0.1.0"
     src: "."
-    caps: []
-    deps: [Dep { name: "blood_ktx2" }]
+    caps: [.Scheduler]
+    deps: [Dep { name: "blood_ktx2", caps: [.Scheduler] }]
     ffi: Ffi { symbols: ["ktx2_transcode", "ktx2_*"] }
 }

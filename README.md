@@ -66,13 +66,21 @@ fn to_bc7(file: [u8]) -> Option<Vec<u8>> {
 
 Add a package with its `--name` and `--path`. Blood adds what it depends on. No package can access files or the network: you pass bytes in and get bytes back.
 
+Some packages use several CPU cores, marked with ⚡ below. Allow it with `--caps=Scheduler`:
+
+```sh
+blood pkg add github:needle-tools/blood-3d-formats@v0.1.0 --name=gltf_compress --path=gltf-compress --caps=Scheduler
+```
+
+`blood_ktx2` also needs a grant for the Zstandard package that it uses. `blood pkg add` prints the line for your `package.blood`.
+
 ### glTF
 
 | Package | Folder | What it does |
 | --- | --- | --- |
 | `gltf` | [`gltf/`](gltf) | Reads, edits and writes whole glTF files as typed data, with 51 extensions |
 | `gltf_validate` | [`gltf-validate/`](gltf-validate) | Finds errors in glTF files, with the codes of the Khronos validator |
-| `gltf_compress` | [`gltf-compress/`](gltf-compress) | Compresses geometry and animations, decompresses them, and replaces images |
+| `gltf_compress` ⚡ | [`gltf-compress/`](gltf-compress) | Compresses geometry and animations, decompresses them, and replaces images |
 | `gltf_load` | [`gltf-load/`](gltf-load) | Turns a glTF file into a GPU scene for renderers: one buffer with nodes, draws, materials and textures |
 
 ### Formats
@@ -81,16 +89,16 @@ Add a package with its `--name` and `--path`. Blood adds what it depends on. No 
 | --- | --- | --- |
 | `blood_draco` | [`draco/`](draco) | Draco meshes. Decoder with the same values as Google's, and encoder |
 | `blood_meshopt` | [`meshopt/`](meshopt) | meshopt geometry and animations. Decoder and encoder |
-| `blood_ktx2` | [`ktx2/`](ktx2) | KTX2 textures and environments. Transcodes to BC7, ASTC, ETC2 and BC6H, and writes KTX2 files |
-| `blood_etc2` | [`etc2/`](etc2) | ETC2 and EAC blocks. Encoder and decoder |
-| `blood_avif` | [`avif/`](avif) | AVIF with up to 12 bits, HDR and alpha. Decoder and encoder |
+| `blood_ktx2` ⚡ | [`ktx2/`](ktx2) | KTX2 textures and environments. Transcodes to BC7, ASTC, ETC2 and BC6H, and writes KTX2 files |
+| `blood_etc2` ⚡ | [`etc2/`](etc2) | ETC2 and EAC blocks. Encoder and decoder |
+| `blood_avif` ⚡ | [`avif/`](avif) | AVIF with up to 12 bits, HDR and alpha. Decoder and encoder |
 | `blood_webp` | [`webp/`](webp) | WebP, lossy and lossless. Decoder |
 | `blood_jpeg` | [`jpeg/`](jpeg) | JPEG up to the coefficients, so that a GPU can do the rest |
 | `blood_png` | [`png/`](png) | PNG up to the filtered rows, so that a GPU can do the rest |
-| `blood_hdr` | [`hdr/`](hdr) | Radiance HDR. Decoder and encoder |
-| `blood_exr` | [`exr/`](exr) | OpenEXR. Decoder and encoder |
+| `blood_hdr` ⚡ | [`hdr/`](hdr) | Radiance HDR. Decoder and encoder |
+| `blood_exr` ⚡ | [`exr/`](exr) | OpenEXR. Decoder and encoder |
 | `blood_deflate` | [`deflate/`](deflate) | deflate and zlib. Decoder |
-| `blood_zstd` | [`zstd/`](zstd) | Zstandard. Decoder and encoder |
+| `blood_zstd` ⚡ | [`zstd/`](zstd) | Zstandard. Decoder and encoder |
 | `materialx` | [`materialx/`](materialx) | MaterialX materials as numbers and WGSL |
 
 ### glTF extensions
@@ -224,7 +232,7 @@ Measured on an M2 Max.
 
 ## Development
 
-Blood is an early pre-release, and so is blood-3d-formats. You need Blood 0.0.19, and `wasm-ld` for WebAssembly.
+Blood is an early pre-release, and so is blood-3d-formats. You need Blood 0.0.19 on macOS or Linux. WebAssembly also needs `wasm-ld`, and on Linux clang and LLD 19 or newer.
 
 ```sh
 blood check
