@@ -1,5 +1,5 @@
 /// Light that comes with a glTF file, for EXT_lights_image_based. The file has a cube map in several levels, for a roughness from 0 to 1 in even steps, and nine coefficients of the
-/// light that falls on a surface from all sides. This makes the texture that all renderers here read, see src/env.js in texopt: six faces below each other that go on a little beyond
+/// light that falls on a surface from all sides. This makes the texture: six faces below each other that go on a little beyond
 /// their edges, level l of n for the roughness 1 - sqrt(1 - l / (n - 1)), and 8 pixels along a face in the last level. That one is also the light of matte surfaces, so the
 /// coefficients go there.
 ///

@@ -4,7 +4,7 @@
 
 ### Added
 
-- `gltf` opens any glTF file as typed data and writes it again. It covers all of glTF 2.0 and 51 extensions, and keeps unknown extensions and `extras` unchanged.
+- `gltf` opens any glTF file as typed data and writes it again. It covers all of glTF 2.0 with KHR, EXT, vendor and Needle extensions, and keeps unknown extensions and `extras` unchanged.
 - `prune()`, `dedup()`, `remove()` and `resample()` make files smaller or take things out. Indices stay correct everywhere, also in extensions and animation pointers.
 - `gltf_validate` finds errors in glTF files, with the codes, severities and JSON pointers of the Khronos validator. It also checks extensions that the original skips.
 - `gltf_compress.compress()` compresses geometry with Draco or meshopt, and replaces images. Meshopt also compresses animations and skins.
@@ -12,7 +12,7 @@
 - `blood_avif` reads and writes AVIF: up to 12 bits, HDR with PQ and HLG, alpha and lossless. A GPU can take the YUV planes directly, without RGBA in memory.
 - `EXT_texture_avif` in `gltf`, `gltf_load` and `gltf_compress`.
 - Encoders for Draco, meshopt and Zstandard.
-- `blood_etc2` encodes and decodes ETC2 and EAC textures, with three levels of effort.
+- `blood_etc2` encodes and decodes ETC2 and EAC textures, from fast to best quality.
 - `blood_ktx2.write()` writes KTX2 files with mipmaps, cube maps and Zstandard.
 - `blood_exr` and `blood_hdr` read whole files as floats or half floats on all CPU cores, and write them.
 - OpenEXR files with tiles, and with PXR24, B44 and DWA compression.
@@ -34,7 +34,7 @@
 ### Added
 
 - `gltf_load.build_gpu_scene()` takes glTF extensions from your program. An `Extension` lists the numbers and textures of a material, and can have functions for nodes, primitives and animations.
-- Needle's hull effects, with ice, flames, outlines and nine more: `needle_hull_effect`.
+- Needle's hull effects, with ice, flames, outlines, force fields and more: `needle_hull_effect`.
 - Octahedral, box and voxel impostors: `needle_mesh_impostor`, `needle_box_impostor` and `needle_pixel_impostor`.
 
 ## 2026-12-27 – MaterialX and Gaussian splats
@@ -47,7 +47,7 @@
 
 ### Changed
 
-- Materials have room for 20 textures in the GPU scene.
+- Materials can use more textures in the GPU scene.
 
 ## 2026-12-26 – Scenes, morph targets and unusual files
 
@@ -63,7 +63,7 @@
 
 ### Fixed
 
-- Fixed materials with texture coordinates beyond the first two sets. Any two sets work now.
+- Fixed materials that use higher texture coordinate sets, such as `TEXCOORD_2`.
 - Fixed skins whose weights don't add up to 1.
 - Fixed animations with 8-bit rotations, with two keyframes at the same time, and with invalid numbers.
 - Fixed small damaged files that could take gigabytes of memory.

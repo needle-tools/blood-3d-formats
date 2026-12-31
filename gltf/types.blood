@@ -28,7 +28,7 @@ pub fn Kind.path(k: Kind) -> str { match k { .Accessor => "/accessors/", .Animat
 @derive(Copy, Eq) pub struct PacketId { at: u64 }
 
 /// Extensions that this package has types for
-pub const EXTENSIONS: [str; 51] = ["KHR_animation_pointer", "KHR_draco_mesh_compression", "KHR_gaussian_splatting", "KHR_interactivity", "KHR_lights_punctual", "KHR_materials_anisotropy", "KHR_materials_clearcoat", "KHR_materials_diffuse_transmission", "KHR_materials_dispersion", "KHR_materials_emissive_strength", "KHR_materials_ior", "KHR_materials_iridescence", "KHR_materials_retroreflection", "KHR_materials_sheen", "KHR_materials_specular", "KHR_materials_transmission", "KHR_materials_unlit", "KHR_materials_variants", "KHR_materials_volume", "KHR_meshopt_compression", "KHR_node_hoverability", "KHR_node_selectability", "KHR_node_visibility", "KHR_texture_basisu", "KHR_texture_transform", "KHR_xmp_json_ld", "ADOBE_materials_clearcoat_specular", "ADOBE_materials_clearcoat_tint", "ADOBE_materials_thin_transparency", "CESIUM_primitive_outline", "EXT_lights_ies", "EXT_lights_image_based", "EXT_mesh_gpu_instancing", "EXT_mesh_manifold", "EXT_mesh_primitive_edge_visibility", "EXT_mesh_primitive_restart", "EXT_meshopt_compression", "EXT_texture_astc", "EXT_texture_webp", "MSFT_lod", "MSFT_packing_normalRoughnessMetallic", "MSFT_packing_occlusionRoughnessMetallic", "MSFT_texture_dds", "KHR_materials_pbrSpecularGlossiness", "EXT_texture_avif", "KHR_materials_volume_scatter", "NEEDLE_mesh_impostor", "NEEDLE_box_impostor", "NEEDLE_pixel_impostor", "NEEDLE_hull_effect", "NEEDLE_look"]
+pub const EXTENSIONS: [str; 50] = ["KHR_animation_pointer", "KHR_draco_mesh_compression", "KHR_gaussian_splatting", "KHR_interactivity", "KHR_lights_punctual", "KHR_materials_anisotropy", "KHR_materials_clearcoat", "KHR_materials_diffuse_transmission", "KHR_materials_dispersion", "KHR_materials_emissive_strength", "KHR_materials_ior", "KHR_materials_iridescence", "KHR_materials_retroreflection", "KHR_materials_sheen", "KHR_materials_specular", "KHR_materials_transmission", "KHR_materials_unlit", "KHR_materials_variants", "KHR_materials_volume", "KHR_meshopt_compression", "KHR_node_hoverability", "KHR_node_selectability", "KHR_node_visibility", "KHR_texture_basisu", "KHR_texture_transform", "KHR_xmp_json_ld", "ADOBE_materials_clearcoat_specular", "ADOBE_materials_clearcoat_tint", "ADOBE_materials_thin_transparency", "CESIUM_primitive_outline", "EXT_lights_ies", "EXT_lights_image_based", "EXT_mesh_gpu_instancing", "EXT_mesh_manifold", "EXT_mesh_primitive_edge_visibility", "EXT_mesh_primitive_restart", "EXT_meshopt_compression", "EXT_texture_astc", "EXT_texture_webp", "MSFT_lod", "MSFT_packing_normalRoughnessMetallic", "MSFT_packing_occlusionRoughnessMetallic", "MSFT_texture_dds", "KHR_materials_pbrSpecularGlossiness", "EXT_texture_avif", "KHR_materials_volume_scatter", "NEEDLE_mesh_impostor", "NEEDLE_box_impostor", "NEEDLE_pixel_impostor", "NEEDLE_hull_effect"]
 /// Extensions without anything that points to other parts of the file
 pub const EXTENSIONS_WITHOUT_REFERENCES: [str; 6] = ["KHR_xmp", "NEEDLE_progressive", "NEEDLE_progressive_mesh_settings", "NEEDLE_mesh_compression", "KHR_mesh_quantization", "GODOT_single_root"]
 /// Extensions that point to parts of the file in ways of their own
@@ -246,7 +246,7 @@ pub struct Material {
     msft_packing_occlusion_roughness_metallic: Option<MsftPackingOcclusionRoughnessMetallic> = .None
     khr_materials_pbr_specular_glossiness: Option<KhrMaterialsPbrSpecularGlossiness> = .None
     khr_materials_volume_scatter: Option<KhrMaterialsVolumeScatter> = .None
-    needle_look: Option<NeedleLook> = .None
+    effect_shader: Option<EffectShader> = .None
     untyped: Vec<Untyped> = []
 }
 pub struct TextureInfo {
@@ -846,8 +846,8 @@ pub struct NeedleHullEffect {
     values: Vec<(str, std.json.Value)> = []
     untyped: Vec<Untyped> = []
 }
-pub struct NeedleLook {
-    look: u64 = 0
+pub struct EffectShader {
+    shader: u64 = 0
     stands: u64 = 0
     across: f64 = 4.0
     numbers: Vec<f64> = []
@@ -1301,7 +1301,7 @@ priv fn read_material(v: std.json.Value, mut why: str) -> Material {
                 if ALL && n == "MSFT_packing_occlusionRoughnessMetallic" && take_some(mut r.msft_packing_occlusion_roughness_metallic, e, read_msft_packing_occlusion_roughness_metallic) { continue }
                 if ALL && n == "KHR_materials_pbrSpecularGlossiness" && take_some(mut r.khr_materials_pbr_specular_glossiness, e, read_khr_materials_pbr_specular_glossiness) { continue }
                 if ALL && n == "KHR_materials_volume_scatter" && take_some(mut r.khr_materials_volume_scatter, e, read_khr_materials_volume_scatter) { continue }
-                if ALL && n == "NEEDLE_look" && take_some(mut r.needle_look, e, read_needle_look) { continue }
+                if ALL && n == "effect_shader" && take_some(mut r.effect_shader, e, read_effect_shader) { continue }
                 r.untyped.push(kept(.Extension, x, j))
             }
             continue
@@ -3095,12 +3095,12 @@ priv fn read_needle_hull_effect(v: std.json.Value, mut why: str) -> NeedleHullEf
     }
     r
 }
-priv fn read_needle_look(v: std.json.Value, mut why: str) -> NeedleLook {
-    let r = NeedleLook {  }
+priv fn read_effect_shader(v: std.json.Value, mut why: str) -> EffectShader {
+    let r = EffectShader {  }
     let .Object { keys, values } = v else { why = " has the wrong type"; return r }
     for i in 0..keys.len() {
         let (k, x): (view str, view std.json.Value) = (keys[i], values[i])
-        if k == "look" && take(mut r.look, x, read_whole) { continue }
+        if k == "shader" && take(mut r.shader, x, read_whole) { continue }
         if k == "stands" && take(mut r.stands, x, read_whole) { continue }
         if k == "across" && take(mut r.across, x, read_real) { continue }
         if k == "numbers" && take(mut r.numbers, x, read_list_vec_f64) { continue }
@@ -3413,7 +3413,7 @@ priv fn put_material(mut o: std.bytes.Bytes, x: Material) {
     if ALL { if x.msft_packing_occlusion_roughness_metallic is .Some(y) { extension_key(mut o, n, mut at, "MSFT_packing_occlusionRoughnessMetallic"); put_msft_packing_occlusion_roughness_metallic(mut o, y) } }
     if ALL { if x.khr_materials_pbr_specular_glossiness is .Some(y) { extension_key(mut o, n, mut at, "KHR_materials_pbrSpecularGlossiness"); put_khr_materials_pbr_specular_glossiness(mut o, y) } }
     if ALL { if x.khr_materials_volume_scatter is .Some(y) { extension_key(mut o, n, mut at, "KHR_materials_volume_scatter"); put_khr_materials_volume_scatter(mut o, y) } }
-    if x.needle_look is .Some(y) { extension_key(mut o, n, mut at, "NEEDLE_look"); put_needle_look(mut o, y) }
+    if x.effect_shader is .Some(y) { extension_key(mut o, n, mut at, "effect_shader"); put_effect_shader(mut o, y) }
     if at != 0 { put(mut o, "}") }
     put_rest(mut o, n, x.untyped)
     put(mut o, "}")
@@ -4391,10 +4391,10 @@ priv fn put_needle_hull_effect(mut o: std.bytes.Bytes, x: NeedleHullEffect) {
     put_rest(mut o, n, x.untyped)
     put(mut o, "}")
 }
-priv fn put_needle_look(mut o: std.bytes.Bytes, x: NeedleLook) {
+priv fn put_effect_shader(mut o: std.bytes.Bytes, x: EffectShader) {
     put(mut o, "{")
     let n = o.len()
-    if x.look != 0 { key(mut o, n, "look"); put_whole(mut o, x.look) }
+    if x.shader != 0 { key(mut o, n, "shader"); put_whole(mut o, x.shader) }
     if x.stands != 0 { key(mut o, n, "stands"); put_whole(mut o, x.stands) }
     if x.across != 4.0 { key(mut o, n, "across"); put_real(mut o, x.across) }
     if x.numbers.len() > 0 { key(mut o, n, "numbers"); put(mut o, "["); for i0 in 0..x.numbers.len() { if i0 > 0 { put(mut o, ",") }; put_real(mut o, x.numbers[i0]) }; put(mut o, "]") }
@@ -4517,7 +4517,7 @@ priv fn see_material(x: Material, mut m: References) {
     if x.msft_packing_occlusion_roughness_metallic is .Some(y) { see_msft_packing_occlusion_roughness_metallic(y, mut m) }
     if x.khr_materials_pbr_specular_glossiness is .Some(y) { see_khr_materials_pbr_specular_glossiness(y, mut m) }
     if x.khr_materials_volume_scatter is .Some(y) { see_khr_materials_volume_scatter(y, mut m) }
-    if x.needle_look is .Some(y) { see_needle_look(y, mut m) }
+    if x.effect_shader is .Some(y) { see_effect_shader(y, mut m) }
 }
 priv fn see_texture_info(x: TextureInfo, mut m: References) {
     see_rest(mut m, x.untyped)
@@ -4931,7 +4931,7 @@ priv fn see_needle_pixel_impostor_display(x: NeedlePixelImpostorDisplay, mut m: 
 priv fn see_needle_hull_effect(x: NeedleHullEffect, mut m: References) {
     see_rest(mut m, x.untyped)
 }
-priv fn see_needle_look(x: NeedleLook, mut m: References) {
+priv fn see_effect_shader(x: EffectShader, mut m: References) {
     see_rest(mut m, x.untyped)
     if x.texture0 is .Some(y) { see_texture_info(y, mut m) }
     if x.texture1 is .Some(y) { see_texture_info(y, mut m) }
@@ -5051,7 +5051,7 @@ priv fn move_material(mut x: Material, to: Renumbering) -> bool {
     if move std.mem.take(mut x.msft_packing_occlusion_roughness_metallic) is .Some(e) { let y = move e; if move_msft_packing_occlusion_roughness_metallic(mut y, to) { x.msft_packing_occlusion_roughness_metallic = .Some(move y) } }
     if move std.mem.take(mut x.khr_materials_pbr_specular_glossiness) is .Some(e) { let y = move e; if move_khr_materials_pbr_specular_glossiness(mut y, to) { x.khr_materials_pbr_specular_glossiness = .Some(move y) } }
     if move std.mem.take(mut x.khr_materials_volume_scatter) is .Some(e) { let y = move e; if move_khr_materials_volume_scatter(mut y, to) { x.khr_materials_volume_scatter = .Some(move y) } }
-    if move std.mem.take(mut x.needle_look) is .Some(e) { let y = move e; if move_needle_look(mut y, to) { x.needle_look = .Some(move y) } }
+    if move std.mem.take(mut x.effect_shader) is .Some(e) { let y = move e; if move_effect_shader(mut y, to) { x.effect_shader = .Some(move y) } }
     whole
 }
 priv fn move_texture_info(mut x: TextureInfo, to: Renumbering) -> bool {
@@ -5556,7 +5556,7 @@ priv fn move_needle_hull_effect(mut x: NeedleHullEffect, to: Renumbering) -> boo
     let whole = true
     whole
 }
-priv fn move_needle_look(mut x: NeedleLook, to: Renumbering) -> bool {
+priv fn move_effect_shader(mut x: EffectShader, to: Renumbering) -> bool {
     let whole = true
     if move std.mem.take(mut x.texture0) is .Some(e) { let y = move e; let was = whole; whole = true; if !move_texture_info(mut y, to) { whole = false }; if whole { x.texture0 = .Some(move y) }; whole = was }
     if move std.mem.take(mut x.texture1) is .Some(e) { let y = move e; let was = whole; whole = true; if !move_texture_info(mut y, to) { whole = false }; if whole { x.texture1 = .Some(move y) }; whole = was }

@@ -2,7 +2,7 @@
 
 Read, edit, validate, compress and write glTF files in [Blood](https://github.com/anomalyco/blood), with decoders and encoders for everything inside: Draco, meshopt, KTX2, WebP, AVIF, HDR environments, Gaussian splats and MaterialX.
 
-Draco meshes decode about three times as fast as with Google's decoder, to exactly the same values. Textures can stay compressed all the way to the GPU. And unknown extensions survive when you edit a file.
+Draco meshes decode much faster than with Google's decoder, to exactly the same values. Textures can stay compressed all the way to the GPU. And unknown extensions survive when you edit a file.
 
 Every format is a small package of its own. Use the packages in Blood, or most of them as WebAssembly or a C library.
 
@@ -78,7 +78,7 @@ blood pkg add github:needle-tools/blood-3d-formats@v0.1.0 --name=gltf_compress -
 
 | Package | Folder | What it does |
 | --- | --- | --- |
-| `gltf` | [`gltf/`](gltf) | Reads, edits and writes whole glTF files as typed data, with 51 extensions |
+| `gltf` | [`gltf/`](gltf) | Reads, edits and writes whole glTF files as typed data, including KHR, EXT, vendor and Needle extensions |
 | `gltf_validate` | [`gltf-validate/`](gltf-validate) | Finds errors in glTF files, with the codes of the Khronos validator |
 | `gltf_compress` ⚡ | [`gltf-compress/`](gltf-compress) | Compresses geometry and animations, decompresses them, and replaces images |
 | `gltf_load` | [`gltf-load/`](gltf-load) | Turns a glTF file into a GPU scene for renderers: one buffer with nodes, draws, materials and textures |
@@ -107,14 +107,14 @@ Their folders have the names of the extensions.
 
 | Package | Folder | What it does |
 | --- | --- | --- |
-| `blood_splats` | [`KHR_gaussian_splatting/`](KHR_gaussian_splatting) | Packs Gaussian splats for the GPU and sorts them |
-| `blood_image_light` | [`EXT_lights_image_based/`](EXT_lights_image_based) | Turns the light in a glTF file into an environment texture |
-| `needle_hull_effect` | [`NEEDLE_hull_effect/`](NEEDLE_hull_effect) | Ice, flames, outlines and nine other effects |
-| `needle_mesh_impostor` | [`NEEDLE_mesh_impostor/`](NEEDLE_mesh_impostor) | Octahedral impostors |
-| `needle_box_impostor` | [`NEEDLE_box_impostor/`](NEEDLE_box_impostor) | Box impostors |
-| `needle_pixel_impostor` | [`NEEDLE_pixel_impostor/`](NEEDLE_pixel_impostor) | Voxel impostors |
+| `blood_splats` | [`extensions/KHR_gaussian_splatting/`](extensions/KHR_gaussian_splatting) | Packs Gaussian splats for the GPU and sorts them |
+| `blood_image_light` | [`extensions/EXT_lights_image_based/`](extensions/EXT_lights_image_based) | Turns the light in a glTF file into an environment texture |
+| `needle_hull_effect` | [`extensions/NEEDLE_hull_effect/`](extensions/NEEDLE_hull_effect) | Ice, flames, outlines, force fields and more |
+| `needle_mesh_impostor` | [`extensions/NEEDLE_mesh_impostor/`](extensions/NEEDLE_mesh_impostor) | Octahedral impostors |
+| `needle_box_impostor` | [`extensions/NEEDLE_box_impostor/`](extensions/NEEDLE_box_impostor) | Box impostors |
+| `needle_pixel_impostor` | [`extensions/NEEDLE_pixel_impostor/`](extensions/NEEDLE_pixel_impostor) | Voxel impostors |
 
-The four `NEEDLE_` packages have one function, `expand()`. It replaces the extension with ordinary meshes and materials. [`NEEDLE_look/`](NEEDLE_look) holds what they share.
+The `NEEDLE_` packages are the Blood version of [@needle-tools/three-mesh-effects](https://www.npmjs.com/package/@needle-tools/three-mesh-effects). Call `expand()`, and the extension becomes ordinary meshes and materials. [`mesh-effects/`](mesh-effects) isn't an extension: it holds the shader code that they share.
 
 ## Edit glTF files
 

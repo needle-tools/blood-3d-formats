@@ -1,5 +1,5 @@
 /// What boxes and voxels have in common: a cube whose far sides start the pixels, which then follow their ray inside of it. After three-mesh-effects 0.4.0 by Needle (MIT, see NOTICE.md)
-namespace needle_look
+namespace mesh_effects
 
 // The words of a cube, from q on: 0-2 its middle, 3-5 half its size, 6-14 its axes, all in the space of the mesh
 /// How many words of the material come before the first cube

@@ -1,6 +1,6 @@
 /// Pictures of a file, and surfaces that something else stands for. Rays can't follow a shader that looks for its surface, so they meet these triangles instead. Only for programs with rays, which say how to
 /// read a picture
-namespace needle_look
+namespace mesh_effects
 
 /// rgba: four bytes for each pixel, from the top left
 pub struct Picture { width: u32, height: u32, rgba: Vec<u8> }
@@ -16,8 +16,8 @@ pub fn Surface.corner(mut s: Surface, at: [f32; 3], n: [f32; 3], more: [f32; 4])
 pub fn Surface.count(s: Surface) -> u32 { (s.words.len() / 10).to_u32() }
 
 /// The picture of a texture, if the file has it inside
-pub fn Scene.picture(f: Scene, t: gltf.TextureInfo) -> Option<Picture> {
-    let .Some(open) = f.open_picture else { return .None }
+pub fn Scene.decode_texture(f: Scene, t: gltf.TextureInfo) -> Option<Picture> {
+    let .Some(open) = f.decode_image else { return .None }
     if t.index.at >= f.g.textures.len() { return .None }
     let .Some(i) = f.g.textures[t.index.at].image() else { return .None }
     if i.at >= f.g.images.len() { return .None }

@@ -1,4 +1,4 @@
-blood-3d-formats is a workspace of Blood packages, one folder for each format or glTF extension. Folders of extensions have exactly the name of the extension, except that Draco and meshopt are named after their format. `cabi/` in a folder is a package with its exports for C and WebAssembly.
+blood-3d-formats is a workspace of Blood packages, one folder for each format. Packages for glTF extensions are in `extensions/`, in a folder with exactly the name of the extension. Draco and meshopt are formats of their own. `mesh-effects/` holds what the `NEEDLE_` packages share. This repository never refers to the ones that use it. `cabi/` in a folder is a package with its exports for C and WebAssembly.
 
 - Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 - Run `blood check` and `blood test --release` after edits, and `./build.sh` to see that WebAssembly still builds. `wasm/` isn't committed.
@@ -10,3 +10,4 @@ blood-3d-formats is a workspace of Blood packages, one folder for each format or
 - Name functions after what they do or return: `decode_f32`, `accessor_u32`, `encode_triangles`. Follow `blood guide naming`: errors are `Error`, choices are `Options`. Only make public what other packages need, with a comment that says what goes in and what comes out.
 - Exported C functions start with the name of their format, like `ktx2_transcode`. They're also listed in `ffi.symbols` of the package.
 - Files are untrusted. A damaged one gives an error, never a trap or an endless loop.
+- Commit titles follow the same rules as the changelog: exact terms, what changed for users, imperative ("Add AVIF encoder").

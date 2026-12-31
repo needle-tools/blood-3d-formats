@@ -77,7 +77,7 @@ priv struct Sort { planes: bool, blend: bool, shown: u32, smooth: u32, steps: u6
 priv const CUTOUT: u32 = 0
 priv const DITHERED: u32 = 1
 priv const BLENDED: u32 = 2
-priv fn Sort.text(s: Sort) -> needle_look.Shader {
+priv fn Sort.text(s: Sort) -> mesh_effects.Shader {
     let density = if s.blend && s.shown == BLENDED && s.steps < 32 { "select(${s.steps.to_f64() / 32.0},${s.steps.to_f64() / 16.0},v==0u)" } else if s.facing && s.steps == 16 { "select(2.,1.,z.ok>.5)" } else { "${s.steps.to_f64() / 8.0}" }
     // the picture that looks at the surface most directly shows it best. Another one only takes over where it has something nearer
     let keep = if s.facing && s.smooth == 0u32 { "let un=min(texel,(e.z+2./65535.)/max(abs(x.y),1e-10));if(z.ok<.5||t+un<close){close=t-un;z.uv=e.xy;z.f=f;}" } else { "z.uv=e.xy;z.f=f;" }
@@ -89,21 +89,21 @@ priv fn Sort.text(s: Sort) -> needle_look.Shader {
     let mix = if s.smooth == 0u32 { "" } else { MIX.replace("WHERE", (if s.planes { WHERE_FLAT } else { WHERE_DEEP }).replace("ANGLE", if s.smooth == 2u32 { "l*l" } else { "abs(l)" })) }
     let open = "var a=saturate(s.c.a);${if s.fresnel { "a+=(1.-a)*pow(1.-saturate(abs(dot(w300,normalize(F.eye.xyz-w302)))),5.);" } else { "" }}"
     if s.shown == CUTOUT { open = "" } else if s.shown == BLENDED { open.push("w3=a;") } else { open.push("w3=select(0.,1.,fract(52.9829189*fract(dot(floor(i.pos.xy),vec2f(.06711056,.00583715))))<a);") }
-    needle_look.Shader {
-        vertex: needle_look.CUBE.replace("STRIDE", "57"), helpers: needle_look.NODE.clone(), reads: "$SIDES$find$look$mix",
+    mesh_effects.Shader {
+        vertex: mesh_effects.CUBE.replace("STRIDE", "57"), helpers: mesh_effects.NODE.clone(), reads: "$SIDES$find$look$mix",
         pixel: FOUND.replace("fb_find", name).replace("SHOWN", if s.smooth == 0u32 { "fb_look(z.uv,z.f,p)" } else { "fb_mix(z,o,r,h,q,p)" }).replace("OPEN", open).replace("TURN", if s.planes { "" } else { "*select(1.,-1.,dot(n,ray)>0.)" }),
         sets: [(0, 3), (3, 1), (4, 3), (8, 1), (9, 1), (11, 1), (materialx.NORMAL_WORD, 3), (materialx.PLACE_WORD, 3)], moves: false
     }
 }
 
 /// The same colours on the surface itself. i.uv: the place in the pictures, the box and the side
-priv fn Sort.surface(s: Sort) -> needle_look.Shader {
+priv fn Sort.surface(s: Sort) -> mesh_effects.Shader {
     let look = LOOK.replace("COVER", if s.planes || s.blend { "o.a" } else { "min(o.a,b.a)" }).replace("NORMAL", if s.planes { "textureLoad(t1,vec2i(uv*num(p)),0).rg" } else { "textureSampleLevel(t1,s1,uv,0.).rg/c" }).replace("ALPHA", if s.planes { "b.a" } else { "b.a/c" })
     let open = "var a=saturate(s.c.a);${if s.fresnel { "a+=(1.-a)*pow(1.-saturate(abs(dot(w300,normalize(F.eye.xyz-i.world)))),5.);" } else { "" }}w3=a;"
     if s.shown == CUTOUT { open = if s.planes { "w3=select(0.,1.,s.c.a>=num(p+2u)&&textureSampleLevel(t2,s2,i.uv.xy,0.).a>0.);" } else { "w3=1.;" } }
     let turn = if s.planes { "" } else { "*select(1.,-1.,dot(s.n,fb_side(f).n)<0.)" }
-    needle_look.Shader {
-        helpers: needle_look.NODE.clone(), reads: "$SIDES$look",
+    mesh_effects.Shader {
+        helpers: mesh_effects.NODE.clone(), reads: "$SIDES$look",
         pixel: "let f=u32(i.uv.w+.5);let q=p+24u+u32(i.uv.z+.5)*57u;let s=fb_look(i.uv.xy,f,p);let A=mat3x3f(num3(q+6u),num3(q+9u),num3(q+12u));w300=fc_out(fc_node(i.id.z),A*s.n)$turn;w0=s.c.rgb;w4=s.e*num(p+3u);w11=s.o.x;w9=s.o.y;w8=s.o.z;$open\n",
         sets: [(0, 3), (3, 1), (4, 3), (8, 1), (9, 1), (11, 1), (materialx.NORMAL_WORD, 3)], moves: false
     }
@@ -117,54 +117,54 @@ priv fn boxes_of(e: gltf.NeedleBoxImpostor) -> Option<(Vec<f32>, Sort)> {
     let shown = match e.transparency { "cutout" => CUTOUT, "dithered" => DITHERED, "blended" => BLENDED, _ => if blend { BLENDED } else { CUTOUT } }
     let smooth: u32 = match e.interpolation { "linear" => 1, "smooth" => 2, _ => 0 }
     let v: Vec<f32> = [size.to_f32(), steps.to_f32(), if shown == CUTOUT { cut.to_f32() } else { 1.0 / 255.0 }, (e.emissive_strength ?? 1.0).max(1.0).to_f32()]
-    while v.len() < needle_look.HEAD { v.push(0.0) }
+    while v.len() < mesh_effects.HEAD { v.push(0.0) }
     let flat = true
     for b in e.boxes {
         let (.Some(center), .Some(half)) = (b.center, b.half_size) else { return .None }
         if !(half[0] > 0.0 && half[1] > 0.0 && half[2] > 0.0) || b.axes.len() != 3 || b.views.len() != 6 { return .None }
-        for x in [center, half, b.axes[0], b.axes[1], b.axes[2]] { needle_look.push_f32(mut v, needle_look.to_f32(x)) }
+        for x in [center, half, b.axes[0], b.axes[1], b.axes[2]] { mesh_effects.push_f32(mut v, mesh_effects.to_f32(x)) }
         for x in b.views {
-            let (r, s, d) = (needle_look.to_f32(x), size.to_f32(), padding.to_f32())
+            let (r, s, d) = (mesh_effects.to_f32(x), size.to_f32(), padding.to_f32())
             if !(r[0] >= 0.0 && r[1] >= 0.0 && r[2] > d * 2.0 && r[3] > d * 2.0 && r[0] + r[2] <= s && r[1] + r[3] <= s) { return .None }
-            needle_look.push_f32(mut v, [(r[0] + d) / s, (r[1] + d) / s, (r[2] - d * 2.0) / s, (r[3] - d * 2.0) / s])
+            mesh_effects.push_f32(mut v, [(r[0] + d) / s, (r[1] + d) / s, (r[2] - d * 2.0) / s, (r[3] - d * 2.0) / s])
         }
         for x in b.plane_errors ?? [1.0; 6] { if x > 2.0 / 255.0 { flat = false } }
         if b.planes is .None { flat = false }
-        needle_look.push_f32(mut v, needle_look.to_f32(b.planes ?? [0.5; 6]))
-        match b.depth_bounds { .Some(x) => { for k in x { v.push(k.to_f32() / 65535.0) } }, .None => { for _k in 0..6u64 { needle_look.push_f32(mut v, [0.0f32, 1.0]) } } }
+        mesh_effects.push_f32(mut v, mesh_effects.to_f32(b.planes ?? [0.5; 6]))
+        match b.depth_bounds { .Some(x) => { for k in x { v.push(k.to_f32() / 65535.0) } }, .None => { for _k in 0..6u64 { mesh_effects.push_f32(mut v, [0.0f32, 1.0]) } } }
     }
     let planes = match e.depth_mode { "projection" => true, "depth" => false, _ => flat }
     .Some((move v, Sort { planes, blend, shown, smooth, steps, fresnel: (e.fresnel_opacity ?? false) && shown != CUTOUT, facing: !blend && e.alpha_mode != "mask" }))
 }
 
 /// Replaces box impostors with the meshes and materials that draw them. Damaged ones stay as they are, with a note
-pub fn expand(mut f: needle_look.Scene) {
+pub fn expand(mut f: mesh_effects.Scene) {
     for i in 0..f.g.meshes.len() {
         let (parts, surfaces, mine): (Vec<gltf.Primitive>, Vec<gltf.Primitive>, bool) = (std.mem.take(mut f.g.meshes[i].primitives), [], false)
         for k in 0..parts.len() {
-            let .Some(e) = parts[k].needle_box_impostor else { if needle_look.is_unreadable(parts[k].untyped, EXTENSION) { f.g.notes.push("$EXTENSION: a version or a mode that isn't known, so its plain mesh is shown") }; continue }
+            let .Some(e) = parts[k].needle_box_impostor else { if mesh_effects.is_unreadable(parts[k].untyped, EXTENSION) { f.g.notes.push("$EXTENSION: a version or a mode that isn't known, so its plain mesh is shown") }; continue }
             let maps: Vec<gltf.TextureInfo> = []
-            for n in ["baseColor", "normalDepth", "orm", "emissive"] { for (name, t) in e.textures { if name == n { if f.exact(.Some(t.clone())) is .Some(x) { maps.push(move x) } } } }
+            for n in ["baseColor", "normalDepth", "orm", "emissive"] { for (name, t) in e.textures { if name == n { if f.add_data_texture(.Some(t.clone())) is .Some(x) { maps.push(move x) } } } }
             let known = boxes_of(e)
             if maps.len() != 4 { known = .None }
             let .Some((numbers, how)) = move known else { f.g.notes.push("$EXTENSION: a version or a mode that isn't known, so its plain mesh is shown"); continue }
             let surface = boxes_surface(f, maps, numbers, STRIDE, how.planes, how.shown != CUTOUT)
             // light can be compressed
             maps[3].untyped = []
-            let look = gltf.NeedleLook { stands: if surface.is_some() { needle_look.WITHOUT_RAYS } else { 0 }, numbers: needle_look.to_f64(numbers), texture0: .Some(maps[0].clone()), texture1: .Some(maps[1].clone()), texture2: .Some(maps[2].clone()), texture4: .Some(maps[3].clone()) }
+            let look = gltf.EffectShader { stands: if surface.is_some() { mesh_effects.WITHOUT_RAYS } else { 0 }, numbers: mesh_effects.to_f64(numbers), texture0: .Some(maps[0].clone()), texture1: .Some(maps[1].clone()), texture2: .Some(maps[2].clone()), texture4: .Some(maps[3].clone()) }
             let base = gltf.Material { name: "box impostor", alpha_mode: if how.shown == BLENDED { .Blend } else { .Mask }, pbr_metallic_roughness: .Some(gltf.PbrMetallicRoughness {}), emissive_factor: [1.0; 3] }
-            let material = f.dressed(base.clone(), how.text(), look.clone())
+            let material = f.add_material(base.clone(), how.text(), look.clone())
             parts[k] = f.cubes(numbers, STRIDE, material)
             if surface is .Some(s) {
                 base.name = "surface of a box impostor"
                 base.alpha_mode = if how.shown != CUTOUT { .Blend } else if how.planes { .Mask } else { .Opaque }
-                look.stands = needle_look.WITH_RAYS
-                let more = f.dressed(move base, how.surface(), move look)
+                look.stands = mesh_effects.WITH_RAYS
+                let more = f.add_material(move base, how.surface(), move look)
                 surfaces.push(s.write(mut f, more))
             }
             mine = true
         }
         parts.append_move(move surfaces)
-        if mine { f.replace(i, move parts) } else { f.g.meshes[i].primitives = move parts }
+        if mine { f.replace_primitives(i, move parts) } else { f.g.meshes[i].primitives = move parts }
     }
 }

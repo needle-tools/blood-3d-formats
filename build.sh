@@ -18,8 +18,8 @@ for n in "$@"; do
     jpeg|png|webp|hdr|exr|avif|deflate|ktx2|etc2) one $n $n blood_$n.cabi 2 ;;
     avif_write) one $n avif blood_avif.cabi_write 2 ;;
     draco|meshopt) one $n $n blood_$n.cabi 3 ;;
-    KHR_gaussian_splatting) one $n $n blood_splats.cabi 3 ;;
-    EXT_lights_image_based) one $n $n blood_image_light.cabi 3 ;;
+    KHR_gaussian_splatting) one $n extensions/$n blood_splats.cabi 3 ;;
+    EXT_lights_image_based) one $n extensions/$n blood_image_light.cabi 3 ;;
     *) echo "there is no $n" >&2; exit 2 ;;
   esac & jobs+=($!)
 done

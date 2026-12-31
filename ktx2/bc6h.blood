@@ -1,7 +1,6 @@
 namespace blood_ktx2
 
-// BC6H blocks: their pixels, and blocks from ASTC HDR or from pixels. Written from the Khronos Data Format Specification 1.4, section 21. The encoder is the one of src/hdr.js in texopt, for the
-// processor. It works on the numbers that the GPU interpolates, in units of 1/1024 of their range: (bits of the half float + 0.5) / 31
+// BC6H blocks: their pixels, and blocks from ASTC HDR or from pixels. Written from the Khronos Data Format Specification 1.4, section 21. The encoder works on the numbers that the GPU interpolates, in units of 1/1024 of their range: (bits of the half float + 0.5) / 31
 
 /// A mode of the format: its number in the block and how long that is, bits of the first end, bits of the differences to it for each channel. Those of the first ten have two regions
 @derive(Copy)

@@ -1,4 +1,4 @@
-//! Packs Gaussian splats (KHR_gaussian_splatting) for the renderers.
+//! Packs Gaussian splats (KHR_gaussian_splatting) for renderers.
 //!
 //! 8 words each: the centre as three floats, then the rotation (the three small ones of its four numbers with 15 bits each and which one is left out; that one is positive),
 //! opacity with 16 bits, three scales with 16 bits (see f32_to_small()), and the colour that all directions share as three half floats.

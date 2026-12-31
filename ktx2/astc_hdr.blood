@@ -1,6 +1,6 @@
 namespace blood_ktx2
 
-// ASTC blocks with HDR colors from pixels, for GPUs that have no BC6H. The encoder is the one of src/hdr.js in texopt, for the processor: all pixels on one line (12 weights, two colors), or
+// ASTC blocks with HDR colors from pixels, for GPUs that have no BC6H. The encoder: all pixels on one line (12 weights, two colors), or
 // two regions with one color each that gets darker (4 weights). It works on the numbers that the GPU interpolates, in units of 1/1024 of their range
 
 @inline(always)

@@ -1,0 +1,8 @@
+/// `mesh_effects`: what the packages for Needle's effects share: materials with shaders of their own, cubes that pixels look into, and the surfaces that rays meet instead.
+Package {
+    name: "mesh_effects"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "gltf" }, Dep { name: "materialx" }]
+}

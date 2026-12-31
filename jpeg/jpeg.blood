@@ -346,7 +346,7 @@ priv fn block(src: [u8], n: u64, mut b: Bits, clean: bool, s: Scan, tab: [u32], 
     true
 }
 
-/// Compact form of the coefficients, about a byte each, expanded again by a shader (`EXPAND` in src/jpeg.js of texopt). A block is its DC value in two
+/// Compact form of the coefficients, about a byte each, expanded again by a shader. A block is its DC value in two
 /// bytes, then for every other coefficient zeros before it << 4 | value + 8. Beyond -7..7 the low half is 0 and the value follows: one
 /// byte, or -128 and two bytes. 0xf8 skips 16 zeros. A block takes at most 255 bytes. Returns the new end.
 @inline(always)

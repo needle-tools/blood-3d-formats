@@ -131,7 +131,7 @@ const KINDS: [Kind; 110] = [
     Kind { name: "NeedlePixelImpostor", from: 348, to: 366, place: 67, places: 67 },
     Kind { name: "NeedlePixelImpostorDisplay", from: 366, to: 372, place: 67, places: 67 },
     Kind { name: "NeedleHullEffect", from: 372, to: 375, place: 67, places: 67 },
-    Kind { name: "NeedleLook", from: 375, to: 384, place: 67, places: 67 },
+    Kind { name: "EffectShader", from: 375, to: 384, place: 67, places: 67 },
 ]
 const FIELDS: [Field; 384] = [
     Field { key: "accessors", shape: 1, need: false },
@@ -509,7 +509,7 @@ const FIELDS: [Field; 384] = [
     Field { key: "version", shape: 31, need: false },
     Field { key: "mode", shape: 11, need: false },
     Field { key: "values", shape: 174, need: false },
-    Field { key: "look", shape: 31, need: false },
+    Field { key: "shader", shape: 31, need: false },
     Field { key: "stands", shape: 31, need: false },
     Field { key: "across", shape: 34, need: false },
     Field { key: "numbers", shape: 162, need: false },
@@ -556,7 +556,7 @@ const PLACES: [Place; 67] = [
     Place { name: "MSFT_packing_occlusionRoughnessMetallic", kind: 96 },
     Place { name: "KHR_materials_pbrSpecularGlossiness", kind: 98 },
     Place { name: "KHR_materials_volume_scatter", kind: 100 },
-    Place { name: "NEEDLE_look", kind: 109 },
+    Place { name: "effect_shader", kind: 109 },
     Place { name: "KHR_texture_transform", kind: 70 },
     Place { name: "KHR_texture_transform", kind: 70 },
     Place { name: "KHR_texture_transform", kind: 70 },

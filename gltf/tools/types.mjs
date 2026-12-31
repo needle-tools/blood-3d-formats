@@ -26,8 +26,9 @@ p(`pub const KINDS: [Kind; ${KINDS.length}] = [${KINDS.map(k => 'Kind.' + k).joi
 p(`pub fn Kind.at(k: Kind) -> u64 { match k { ${KINDS.map((k, i) => `.${k} => ${i}`).join(', ')} } }`)
 p('/// How a JSON pointer to something of this kind begins', `pub fn Kind.path(k: Kind) -> str { match k { ${m.lists.map(l => `.${l[0]} => ${q(l[2] ? `/extensions/${l[2]}/${l[1]}/` : `/${l[1]}/`)}`).join(', ')} } }`, '')
 for (const k of KINDS) p(`@derive(Copy, Eq) pub struct ${k}Id { at: u64 }`)
+const KNOWN = m.extensions.map(e => e.ext ?? e).filter(e => e !== 'effect_shader')
 p('', '/// Extensions that this package has types for')
-p(`pub const EXTENSIONS: [str; ${m.extensions.length}] = [${m.extensions.map(q).join(', ')}]`)
+p(`pub const EXTENSIONS: [str; ${KNOWN.length}] = [${KNOWN.map(q).join(', ')}]`)
 p('/// Extensions without anything that points to other parts of the file', `pub const EXTENSIONS_WITHOUT_REFERENCES: [str; ${m.plain.length}] = [${m.plain.map(q).join(', ')}]`)
 p('/// Extensions that point to parts of the file in ways of their own', `pub const EXTENSIONS_WITH_OTHER_REFERENCES: [str; ${m.opaque.length}] = [${m.opaque.map(q).join(', ')}]`, '')
 
@@ -49,8 +50,8 @@ for (const t of m.types) {
 p('')
 
 // What Needle's effects read, and what they only make. A build with ALL = false (see all.blood) has readers and writers for these alone, and everything else stays the JSON that it is
-const READ = new Set([...m.extensions.map(e => e.ext ?? e).filter(k => k.startsWith('NEEDLE_') && k !== 'NEEDLE_look'), 'KHR_texture_basisu', 'EXT_texture_webp', 'EXT_texture_avif'])
-const MADE = new Set([...READ, 'NEEDLE_look', ...['transmission', 'ior', 'volume', 'clearcoat', 'dispersion', 'specular', 'unlit'].map(k => `KHR_materials_${k}`)])
+const READ = new Set([...m.extensions.map(e => e.ext ?? e).filter(k => k.startsWith('NEEDLE_') && k !== 'effect_shader'), 'KHR_texture_basisu', 'EXT_texture_webp', 'EXT_texture_avif'])
+const MADE = new Set([...READ, 'effect_shader', ...['transmission', 'ior', 'volume', 'clearcoat', 'dispersion', 'specular', 'unlit'].map(k => `KHR_materials_${k}`)])
 const rare = (t, k) => t.name === 'Gltf' && ['animations', 'cameras', 'images', 'skins'].includes(k)
 
 // ---- reading. A reader answers a value, and `why` says what's wrong with it. All of them have the same form, so that few functions do the work for all fields: this has to be small as WebAssembly

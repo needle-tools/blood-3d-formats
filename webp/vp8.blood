@@ -2,7 +2,7 @@ namespace blood_webp
 
 /// VP8 key frames (lossy WebP): bitstream to prediction modes and coefficients.
 /// Follows RFC 6386, which the tables are from. libwebp's decoder (BSD) was the reference while writing it: see NOTICE.md for its license.
-/// Everything after that, prediction, inverse DCT and loop filter, runs on the GPU (src/webp.js of texopt) or in vp8_paint.blood.
+/// Everything after that, prediction, inverse DCT and loop filter, runs on a GPU or in vp8_paint.blood.
 priv const FAILED: u32 = 0xffffffff
 priv const VP8_UPDATE_PROB: [u8; 1056] = [
     255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,

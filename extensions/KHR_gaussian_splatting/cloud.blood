@@ -1,4 +1,4 @@
-//! What the renderers in Blood have in common: the clouds of a file, and which of them are where in a picture. splats.js does the same in browsers.
+//! The splat clouds of a file, and which of them are where in a picture.
 namespace blood_splats
 
 /// The splats of one primitive. first: its first splat in base, more: the first word of its spherical harmonics. low, high: the box around what can be seen of it

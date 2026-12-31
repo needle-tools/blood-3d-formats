@@ -7,7 +7,7 @@ priv const MOST: u64 = 150000
 priv fn inner(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
 
 /// The pictures of boxes that say where something is
-priv struct Boxes { color: needle_look.Picture, deep: needle_look.Picture, rest: needle_look.Picture, size: f32, cut: f32 }
+priv struct Boxes { color: mesh_effects.Picture, deep: mesh_effects.Picture, rest: mesh_effects.Picture, size: f32, cut: f32 }
 /// How deep a picture is at a texel, from 0 to 1. Less than 0: nothing is there
 @inline(always)
 priv fn Boxes.depth(b: Boxes, x: u64, y: u64) -> f32 {
@@ -36,7 +36,7 @@ priv fn half_of(a: [f32; 3], h: [f32; 3]) -> f32 { (a[0] * h[0]).abs() + (a[1] *
 /// How far off a picture may be and still show the same place, as fb_fits() has it
 priv fn width_of(v: [f32], q: u64, f: u64, many: [u64; 2]) -> f32 {
     let h = [v[q + 3], v[q + 4], v[q + 5]]
-    let s = needle_look.SIDE[f]
+    let s = mesh_effects.SIDE[f]
     (half_of(s[1], h) / many[0].to_f32()).max(half_of(s[2], h) / many[1].to_f32()) / half_of(s[0], h) * 4.0 + 4.0 / 65535.0
 }
 
@@ -44,27 +44,27 @@ priv fn texel_of(x: u64, y: u64, step: u64, many: [u64; 2]) -> [u64; 2] { [std.n
 /// Higher than anything in a box
 priv const NOTHING: f32 = 99.0
 /// Each picture is a landscape of depths. Where several show the same surface, only the one that looks at it most directly gives it
-priv fn Boxes.surface(b: Boxes, v: [f32], stride: u64, flat: bool, clear: bool) -> needle_look.Surface {
-    let s = needle_look.Surface.new()
+priv fn Boxes.surface(b: Boxes, v: [f32], stride: u64, flat: bool, clear: bool) -> mesh_effects.Surface {
+    let s = mesh_effects.Surface.new()
     // what lies under other pictures comes last
     let late: Vec<u32> = []
-    let boxes = (v.len() - needle_look.HEAD) / stride
+    let boxes = (v.len() - mesh_effects.HEAD) / stride
     if flat {
         for i in 0..boxes { for f in 0..6u64 {
-            let q = needle_look.HEAD + i * stride
+            let q = mesh_effects.HEAD + i * stride
             let r = v[q + 15 + f * 4..q + 19 + f * 4]
             let first = s.count()
-            for (x, y) in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] { place(mut s, v, q, f, [x * 2.0 - 1.0, y * 2.0 - 1.0], 1.0 - 2.0 * v[q + 39 + f], needle_look.SIDE[f][0], [r[0] + x * r[2], r[1] + y * r[3], i.to_f32(), f.to_f32()]) }
+            for (x, y) in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] { place(mut s, v, q, f, [x * 2.0 - 1.0, y * 2.0 - 1.0], 1.0 - 2.0 * v[q + 39 + f], mesh_effects.SIDE[f][0], [r[0] + x * r[2], r[1] + y * r[3], i.to_f32(), f.to_f32()]) }
             sides(mut s, v, q, first, [[0u32, 1, 2], [0, 2, 3]])
         } }
         return s
     }
     let all: u64 = 0
-    for i in 0..boxes { for f in 0..6u64 { let (from, many) = view_of(v, needle_look.HEAD + i * stride, f, b.size); for y in 0..many[1] { for x in 0..many[0] { if b.depth(from[0].to_u64() + x, from[1].to_u64() + y) >= 0.0 { all = all + 1 } } } } }
+    for i in 0..boxes { for f in 0..6u64 { let (from, many) = view_of(v, mesh_effects.HEAD + i * stride, f, b.size); for y in 0..many[1] { for x in 0..many[0] { if b.depth(from[0].to_u64() + x, from[1].to_u64() + y) >= 0.0 { all = all + 1 } } } } }
     let step: u64 = 1
     while all / (step * step) > MOST { step = step + 1 }
     for i in 0..boxes {
-        let q = needle_look.HEAD + i * stride
+        let q = mesh_effects.HEAD + i * stride
         for f in 0..6u64 {
             if v[q + 45 + f * 2] > v[q + 46 + f * 2] { continue }
             let (from, many) = view_of(v, q, f, b.size)
@@ -82,8 +82,8 @@ priv fn Boxes.surface(b: Boxes, v: [f32], stride: u64, flat: bool, clear: bool) 
                 high[g] = 1.0 - 2.0 * d
                 let xy = [(t[0].to_f32() + 0.5) / many[0].to_f32() * 2.0 - 1.0, (t[1].to_f32() + 0.5) / many[1].to_f32() * 2.0 - 1.0]
                 let at = [0.0f32; 3]
-                for k in 0..3u64 { at[k] = needle_look.SIDE[f][1][k] * xy[0] + needle_look.SIDE[f][2][k] * xy[1] + needle_look.SIDE[f][0][k] * high[g] }
-                mine[g] = b.best(v, q, f, at, b.normal(from[0].to_u64() + t[0], from[1].to_u64() + t[1], needle_look.SIDE[f]))
+                for k in 0..3u64 { at[k] = mesh_effects.SIDE[f][1][k] * xy[0] + mesh_effects.SIDE[f][2][k] * xy[1] + mesh_effects.SIDE[f][0][k] * high[g] }
+                mine[g] = b.best(v, q, f, at, b.normal(from[0].to_u64() + t[0], from[1].to_u64() + t[1], mesh_effects.SIDE[f]))
             } }
             for y in 0..h { for x in 0..w {
                 let g = y * w + x
@@ -103,7 +103,7 @@ priv fn Boxes.surface(b: Boxes, v: [f32], stride: u64, flat: bool, clear: bool) 
                 // one more around those, a little lower, so that nothing is open where another picture goes on. It would show if one can see through
                 if high[g] == NOTHING || !(mine[g] || !clear && (x > 0 && mine[g - 1] || x + 1 < w && mine[g + 1] || y > 0 && mine[g - w] || y + 1 < h && mine[g + w])) { continue }
                 let t = texel_of(x, y, step, many)
-                let n = b.normal(from[0].to_u64() + t[0], from[1].to_u64() + t[1], needle_look.SIDE[f])
+                let n = b.normal(from[0].to_u64() + t[0], from[1].to_u64() + t[1], mesh_effects.SIDE[f])
                 let own = [0u32; 4]
                 for k in 0..4u64 {
                     let (cx, cy) = (x + (if k == 1 || k == 2 { 1u64 } else { 0u64 }), y + k / 2)
@@ -136,37 +136,37 @@ priv fn Boxes.surface(b: Boxes, v: [f32], stride: u64, flat: bool, clear: bool) 
 priv fn touches(mine: [bool], w: u64, h: u64, cx: u64, cy: u64) -> bool { for j in 0..4u64 { let (x, y) = (cx + (j & 1), cy + j / 2); if x != 0 && y != 0 && x <= w && y <= h && mine[(y - 1) * w + x - 1] { return true } }; false }
 /// Whether no other picture shows this place more directly. at: in the box, which goes from -1 to 1
 priv fn Boxes.best(b: Boxes, v: [f32], q: u64, f: u64, at: [f32; 3], n: [f32; 3]) -> bool {
-    let own = inner(n, needle_look.SIDE[f][0])
+    let own = inner(n, mesh_effects.SIDE[f][0])
     for g in 0..6u64 {
-        let l = inner(n, needle_look.SIDE[g][0])
+        let l = inner(n, mesh_effects.SIDE[g][0])
         if g == f || l < own || l == own && g > f || v[q + 45 + g * 2] > v[q + 46 + g * 2] { continue }
         let (from, many) = view_of(v, q, g, b.size)
-        let x = ((inner(at, needle_look.SIDE[g][1]) * 0.5 + 0.5).clamp(0.0, 0.999999) * many[0].to_f32()).to_u64()
-        let y = ((inner(at, needle_look.SIDE[g][2]) * 0.5 + 0.5).clamp(0.0, 0.999999) * many[1].to_f32()).to_u64()
+        let x = ((inner(at, mesh_effects.SIDE[g][1]) * 0.5 + 0.5).clamp(0.0, 0.999999) * many[0].to_f32()).to_u64()
+        let y = ((inner(at, mesh_effects.SIDE[g][2]) * 0.5 + 0.5).clamp(0.0, 0.999999) * many[1].to_f32()).to_u64()
         let d = b.depth(from[0].to_u64() + x, from[1].to_u64() + y)
-        if d >= 0.0 && (inner(at, needle_look.SIDE[g][0]) - 1.0 + 2.0 * d).abs() <= width_of(v, q, g, many) { return false }
+        if d >= 0.0 && (inner(at, mesh_effects.SIDE[g][0]) - 1.0 + 2.0 * d).abs() <= width_of(v, q, g, many) { return false }
     }
     true
 }
 /// A corner at a place of a side. high: along its axis
-priv fn place(mut s: needle_look.Surface, v: [f32], q: u64, f: u64, xy: [f32; 2], high: f32, n: [f32; 3], more: [f32; 4]) {
+priv fn place(mut s: mesh_effects.Surface, v: [f32], q: u64, f: u64, xy: [f32; 2], high: f32, n: [f32; 3], more: [f32; 4]) {
     let (at, m) = ([v[q], v[q + 1], v[q + 2]], [0.0f32; 3])
     for a in 0..3u64 {
-        let along = (needle_look.SIDE[f][1][a] * xy[0] + needle_look.SIDE[f][2][a] * xy[1] + needle_look.SIDE[f][0][a] * high) * v[q + 3 + a]
+        let along = (mesh_effects.SIDE[f][1][a] * xy[0] + mesh_effects.SIDE[f][2][a] * xy[1] + mesh_effects.SIDE[f][0][a] * high) * v[q + 3 + a]
         for k in 0..3u64 { at[k] = at[k] + v[q + 6 + a * 3 + k] * along; m[k] = m[k] + v[q + 6 + a * 3 + k] * n[a] }
     }
     s.corner(at, m, more)
 }
 /// Triangles that face away from the box, also if its axes are a mirror image
-priv fn sides(mut s: needle_look.Surface, v: [f32], q: u64, first: u32, all: [[u32; 3]]) {
+priv fn sides(mut s: mesh_effects.Surface, v: [f32], q: u64, first: u32, all: [[u32; 3]]) {
     let (a, b, c) = ([v[q + 6], v[q + 7], v[q + 8]], [v[q + 9], v[q + 10], v[q + 11]], [v[q + 12], v[q + 13], v[q + 14]])
     let turned = inner(a, [b[1] * c[2] - b[2] * c[1], b[2] * c[0] - b[0] * c[2], b[0] * c[1] - b[1] * c[0]]) < 0.0
     for t in all { for k in (if turned { [0u64, 2, 1] } else { [0u64, 1, 2] }) { s.indices.push(first + t[k]) } }
 }
 
 /// The surface of boxes, or None if the file doesn't have their pictures inside. maps: the textures of an impostor
-fn boxes_surface(f: needle_look.Scene, maps: [gltf.TextureInfo], v: [f32], stride: u64, flat: bool, clear: bool) -> Option<needle_look.Surface> {
-    let (.Some(color), .Some(deep), .Some(rest)) = (f.picture(maps[0]), f.picture(maps[1]), f.picture(maps[2])) else { return .None }
+fn boxes_surface(f: mesh_effects.Scene, maps: [gltf.TextureInfo], v: [f32], stride: u64, flat: bool, clear: bool) -> Option<mesh_effects.Surface> {
+    let (.Some(color), .Some(deep), .Some(rest)) = (f.decode_texture(maps[0]), f.decode_texture(maps[1]), f.decode_texture(maps[2])) else { return .None }
     let s = Boxes { color: move color, deep: move deep, rest: move rest, size: v[0], cut: v[2] }.surface(v, stride, flat, clear)
     if s.indices.len() == 0 { .None } else { .Some(move s) }
 }

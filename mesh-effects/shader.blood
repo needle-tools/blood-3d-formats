@@ -1,5 +1,5 @@
-/// What Needle's effects have in common: materials with shaders of their own, which name them in the extension NEEDLE_look. After three-mesh-effects 0.4.0 by Needle (MIT, see NOTICE.md)
-namespace needle_look
+/// Materials with WGSL shaders of their own, for the packages that expand NEEDLE_ extensions. A material refers to its shader through effect_shader, an extension that only exists in memory: files never have it. After three-mesh-effects 0.4.0 by Needle (MIT, see NOTICE.md)
+namespace mesh_effects
 
 /// The WGSL of a material. helpers: functions for the vertex and pixel shader. reads: functions that read textures, for the pixel shader only. noise: names of functions in materialx/noise.blood
 pub struct Shader { vertex: str = "", pixel: str = "", ray: str = "", helpers: str = "", reads: str = "", noise: Vec<str> = [], sets: Vec<(u32, u32)> = [], uses: u32 = 0, moves: bool = true }
@@ -7,30 +7,30 @@ pub struct Shader { vertex: str = "", pixel: str = "", ray: str = "", helpers: s
 /// The shader as renderers take it
 pub fn Shader.graph(t: Shader) -> materialx.Graph { materialx.Graph { ray: if t.ray != "" { t.ray.clone() } else { t.pixel.clone() }, pixel: t.pixel.clone(), vertex: t.vertex.clone(), helpers: "${materialx.noise(t.noise)}${t.helpers}", reads: t.reads.clone(), sets: t.sets.clone(), data: [], uses: t.uses, moves: t.moves } }
 
-/// A glTF file while its effects are expanded into meshes and materials. looks: the shaders of its materials, counted from 1. open_picture: a decoder for images. Renderers with ray tracing pass one, so that impostors get real surfaces. clear: a sampler for textures that hold data. Whatever can't be shown exactly gets a note in g.notes
-pub struct Scene { g: gltf.Gltf, looks: Vec<materialx.Graph> = [], open_picture: Option<fn([u8], mut Picture) -> bool> = .None, clear: Option<gltf.SamplerId> = .None }
+/// A glTF file while its effects are expanded into meshes and materials. shaders: those of its materials, counted from 1. decode_image: a decoder for images. Renderers with ray tracing pass one, so that impostors get real surfaces. clear: a sampler for textures that hold data. Whatever can't be shown exactly gets a note in g.notes
+pub struct Scene { g: gltf.Gltf, shaders: Vec<materialx.Graph> = [], decode_image: Option<fn([u8], mut Picture) -> bool> = .None, clear: Option<gltf.SamplerId> = .None }
 
 /// A material is drawn as always, or only with rays, or never with them
 pub const WITH_RAYS: u64 = 1
 pub const WITHOUT_RAYS: u64 = 2
 
 /// The number of a shader, from 1 on
-pub fn Scene.look(mut f: Scene, move g: materialx.Graph) -> u64 {
-    for i in 0..f.looks.len() { if f.looks[i].like(g) { return i + 1 } }
-    f.looks.push(move g)
-    f.looks.len()
+pub fn Scene.add_shader(mut f: Scene, move g: materialx.Graph) -> u64 {
+    for i in 0..f.shaders.len() { if f.shaders[i].like(g) { return i + 1 } }
+    f.shaders.push(move g)
+    f.shaders.len()
 }
 /// Adds a material with this shader. how: what the shader reads
-pub fn Scene.dressed(mut f: Scene, move m: gltf.Material, t: Shader, move how: gltf.NeedleLook) -> gltf.MaterialId {
-    how.look = f.look(t.graph())
-    m.needle_look = .Some(move how)
+pub fn Scene.add_material(mut f: Scene, move m: gltf.Material, t: Shader, move how: gltf.EffectShader) -> gltf.MaterialId {
+    how.shader = f.add_shader(t.graph())
+    m.effect_shader = .Some(move how)
     f.g.materials.push(move m)
     gltf.MaterialId { at: f.g.materials.len() - 1 }
 }
 /// A texture as a material names it. exact: depth and the like is packed into several channels, which blocks or a smaller size would mix
 pub fn texture_info(t: gltf.TextureId, exact: bool) -> gltf.TextureInfo { gltf.TextureInfo { index: t, untyped: if exact { [gltf.Untyped { place: .Key, name: "exact", value: .Bool { value: true } }] } else { [] } } }
 /// A texture of the file, but read without smaller versions of it and without repeating. None: the file doesn't have it
-pub fn Scene.exact(mut f: Scene, of: Option<gltf.TextureInfo>) -> Option<gltf.TextureInfo> {
+pub fn Scene.add_data_texture(mut f: Scene, of: Option<gltf.TextureInfo>) -> Option<gltf.TextureInfo> {
     let .Some(x) = of else { return .None }
     if x.index.at >= f.g.textures.len() { return .None }
     let t = f.g.textures[x.index.at].clone()
@@ -41,7 +41,7 @@ pub fn Scene.exact(mut f: Scene, of: Option<gltf.TextureInfo>) -> Option<gltf.Te
     .Some(texture_info(gltf.TextureId { at: f.g.textures.len() - 1 }, true))
 }
 /// The mesh gets other parts. Its extensions go: better levels of it would take their place
-pub fn Scene.replace(mut f: Scene, mesh: u64, move parts: Vec<gltf.Primitive>) {
+pub fn Scene.replace_primitives(mut f: Scene, mesh: u64, move parts: Vec<gltf.Primitive>) {
     let gltf.Mesh { name, weights, untyped, .. } = std.mem.replace(mut f.g.meshes[mesh], gltf.Mesh {})
     f.g.meshes[mesh] = gltf.Mesh { name, weights, primitives: move parts, untyped: [x.clone() for x in untyped if x.place == .Key] }
 }
@@ -50,7 +50,7 @@ pub fn Scene.replace(mut f: Scene, mesh: u64, move parts: Vec<gltf.Primitive>) {
 pub fn is_unreadable(more: Vec<gltf.Untyped>, name: str) -> bool { gltf.find_untyped(more, .Extension, name).is_some() }
 
 /// The numbers of an accessor, if it has `parts` for each entry
-pub fn Scene.numbers(f: Scene, i: Option<gltf.AccessorId>, parts: u64) -> Option<Vec<f32>> {
+pub fn Scene.accessor_values(f: Scene, i: Option<gltf.AccessorId>, parts: u64) -> Option<Vec<f32>> {
     let .Some(a) = i else { return .None }
     if a.at >= f.g.accessors.len() || f.g.accessors[a.at].kind.component_count() != parts { .None } else { f.g.accessor_f32(a) }
 }

@@ -90,8 +90,8 @@ pub fn known_extensions() -> Vec<Extension> {
         Extension { name: "KHR_animation_pointer", target: .Some(pointer) },
         Extension { name: "EXT_lights_image_based", finish: .Some(own_light) },
         Extension { name: "NEEDLE_progressive", keeps_source_indices: true },
-        // not in files: openers write it, see File.look()
-        Extension { name: LOOK_EXTENSION, material: .Some(look), flags: 16, textures: [MaterialTexture { key: "texture0", slot: 0, alpha: true }, MaterialTexture { key: "texture1", slot: 1, alpha: true }, MaterialTexture { key: "texture2", slot: 2, alpha: true }, MaterialTexture { key: "texture3", slot: 3, alpha: true }, MaterialTexture { key: "texture4", slot: 4, alpha: true }] },
+        // never in a file: the packages that expand effects set it, see mesh_effects.Scene.add_material()
+        Extension { name: SHADER_EXTENSION, material: .Some(look), flags: 16, textures: [MaterialTexture { key: "texture0", slot: 0, alpha: true }, MaterialTexture { key: "texture1", slot: 1, alpha: true }, MaterialTexture { key: "texture2", slot: 2, alpha: true }, MaterialTexture { key: "texture3", slot: 3, alpha: true }, MaterialTexture { key: "texture4", slot: 4, alpha: true }] },
         // they don't change what one sees
         Extension { name: "KHR_xmp_json_ld" },
         Extension { name: "KHR_node_selectability" },
@@ -140,17 +140,17 @@ fn Builder.take(mut b: Builder, all: [Extension], doc: std.json.Value, x: Extens
     for t in x.textures { if b.texture(all, doc, e, t.key, t.slot, mut m, t.alpha || alpha && t.slot == 0) is .Some(i) { if t.scale != 0 { m[t.scale] = bits(json_f32(i, "scale", 1.0)) } } }
 }
 
-/// A material with a shader of its own: `look` says which one, from 1 on, `numbers` is what it reads. texture0 and texture4 are colours, the others data. A texture with `exact` keeps its numbers, without compression.
+/// A material with a shader of its own: `shader` says which one, from 1 on, `numbers` is what it reads. texture0 and texture4 are colours, the others data. A texture with `exact` keeps its numbers, without compression.
 /// across: how many times a texture goes over the object, for NEEDLE_progressive. With atlases that's how many pictures it has in a row
-pub const LOOK_EXTENSION: str = "NEEDLE_look"
+pub const SHADER_EXTENSION: str = "effect_shader"
 priv fn look(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> MaterialValues {
-    let which = json_f32(e, "look", 0.0)
+    let which = json_f32(e, "shader", 0.0)
     if !(which >= 1.0 && which < 65536.0) { return .Ignore }
-    m[LOOK_OFFSET] = which.to_u32()
-    m[LOOK_OFFSET + 1] = b.numbers.len().to_u32()
+    m[SHADER_OFFSET] = which.to_u32()
+    m[SHADER_OFFSET + 1] = b.numbers.len().to_u32()
     if e.get_view("numbers") is .Some(l) { for i in 0..l.len() { b.numbers.push(bits(json_f32_at(e, "numbers", i, 0.0))) } }
-    m[LOOK_OFFSET + 2] = b.numbers.len().to_u32() - m[LOOK_OFFSET + 1]
-    m[LOOK_OFFSET + 3] = bits(json_f32(e, "across", 4.0))
+    m[SHADER_OFFSET + 2] = b.numbers.len().to_u32() - m[SHADER_OFFSET + 1]
+    m[SHADER_OFFSET + 3] = bits(json_f32(e, "across", 4.0))
     m[STANDS_OFFSET] = json_f32(e, "stands", 0.0).clamp(0.0, 2.0).to_u32()
     .Read
 }

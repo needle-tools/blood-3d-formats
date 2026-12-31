@@ -114,6 +114,3 @@ This one reads four numbers from `MY_colors.color` into the base color of a mate
 
 `gltf-load.wasm` exports `gltf_build_gpu_scene` and `gltf_known_extensions`, and `blood build gltf_load.cabi --emit cdylib` makes a native library with the same functions. [cabi.blood](../gltf-load/cabi/cabi.blood) describes their parameters.
 
-## Who uses it
-
-blood-3d-renderer draws from this list on the GPU and on the CPU, and in browsers.

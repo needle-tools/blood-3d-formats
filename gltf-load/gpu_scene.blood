@@ -1,7 +1,7 @@
 namespace gltf_load
 
 // A GPU scene is one list of 32-bit words. Nothing in it needs the binary data: the host copies the byte ranges it lists into one GPU buffer, and
-// everything else refers to words of that buffer. web/gltf.js and web/shader.js of blood-3d-renderer read the same layout.
+// everything else refers to words of that buffer. docs/gpu-scene.md has the layout.
 
 /// Version of the layout, and word 0 of every GPU scene
 pub const VERSION: u32 = 2
@@ -16,7 +16,7 @@ pub const TEXTURE_SLOTS: u64 = 20
 /// Word of a material where the textures of its slots start.
 pub const TEXTURES_OFFSET: u64 = 224
 /// Word of a material that says which shader of its own it has, from 1 on. After it: where the numbers of that start in the GPU scene, and how many there are
-pub const LOOK_OFFSET: u64 = 244
+pub const SHADER_OFFSET: u64 = 244
 /// Word of a material that says when it is drawn: always (0), only with rays (1), or only without them (2). Impostors have one of each kind
 pub const STANDS_OFFSET: u64 = 248
 /// In place of a buffer: bytes that the host puts together, from sparse accessors.
@@ -264,7 +264,7 @@ pub fn Builder.texture(mut b: Builder, all: [Extension], doc: std.json.Value, of
     if alpha { b.uses[use_].alpha = true }
     if more { b.uses[use_].more = true }
     // of a look: numbers in several channels, which compression would mix
-    if m[LOOK_OFFSET] != 0 { if t.get_view("exact") is .Some(_) { b.uses[use_].exact = true } }
+    if m[SHADER_OFFSET] != 0 { if t.get_view("exact") is .Some(_) { b.uses[use_].exact = true } }
     // wrap: 0 repeat, 1 clamp, 2 mirror. filters: bit 4 magnify nearest, 5 minify nearest, 6 mips nearest, 7 no mips
     let mode: u32 = 0
     if number(x, "sampler") is .Some(n) { if item(doc, "samplers", n) is .Some(s) {
@@ -345,7 +345,7 @@ priv fn Builder.material(mut b: Builder, all: [Extension], doc: std.json.Value, 
         for k in 0..3u64 { m[4 + k] = bits(json_f32_at(x, "emissiveFactor", k, 0.0)) }
         b.extend(all, doc, x, mut m, at)
         // a shader of its own reads its textures by itself
-        if m[LOOK_OFFSET] != 0 { m[13] = 0 }
+        if m[SHADER_OFFSET] != 0 { m[13] = 0 }
     }
     for k in 0..MATERIAL_WORDS { out.push(m[k]) }
     b.sets.push(if b.coords.a != NONE { b.coords.a } else if b.coords.b != 0 { 0u32 } else { 1u32 })
@@ -1005,7 +1005,7 @@ pub fn build_gpu_scene(json: [u8], variant: Option<u64> = .None, scene: Option<u
     out.append_copy(b.clouds)
     // 0, or the first word of a list, if an extension replaces parts of the file later: mesh and part of it for each draw, then the texture for each image
     if sourced { out[54] = out.len().to_u32(); out.append_copy(b.sources); for u in b.uses { out.push(u.texture) } }
-    for i in 0..kinds { let q = out[6].to_u64() + i * MATERIAL_WORDS + LOOK_OFFSET; if out[q] != 0 { out[q + 1] += out.len().to_u32() } }
+    for i in 0..kinds { let q = out[6].to_u64() + i * MATERIAL_WORDS + SHADER_OFFSET; if out[q] != 0 { out[q + 1] += out.len().to_u32() } }
     out.append_copy(b.numbers)
     let _ = update_visibility(mut out)
     out[30] = b.notes
