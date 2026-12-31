@@ -1,17 +1,17 @@
 namespace gltf_compress
 
-/// Unpacks everything that is compressed with Draco or meshopt, so that all accessors point to plain data. Damaged data is an error.
+/// Decodes all Draco and meshopt data, so that every accessor points to plain data and any glTF program can read the file. Damaged data is an error
 @overflow(wrap)
-pub fn decompress(mut g: gltf.Gltf) needs { std.tasks.Tasks } fails { Bad } {
+pub fn decompress(mut g: gltf.Gltf) needs { std.tasks.Tasks } fails { Error } {
     let file: view gltf.Gltf = g
     let ids = [i for i in 0..g.buffer_views.len()]
     let streams = std.tasks.par_map_dynamic(ids, 1) { i => stream_of(file, i) }
     let packed = parts_of(g)
-    let opened = std.tasks.par_map_dynamic(packed, 1) { p => match packed_bytes(file, p.at) { .Some(d) => blood_draco.undraco(d, p.most), .None => Option<blood_draco.Opened>.None } }
+    let opened = std.tasks.par_map_dynamic(packed, 1) { p => match packed_bytes(file, p.at) { .Some(d) => blood_draco.decode(d, p.most), .None => Option<blood_draco.DecodedMesh>.None } }
     for i in ids {
         if meshopt_of(g.buffer_views[i]) is .None { continue }
-        let .Some(data) = streams[i] else { fail Bad { why: "buffer view $i has damaged meshopt data" } }
-        if data.len() < g.buffer_views[i].byte_length { fail Bad { why: "buffer view $i is longer than its meshopt data" } }
+        let .Some(data) = streams[i] else { fail Error { why: "buffer view $i has damaged meshopt data" } }
+        if data.len() < g.buffer_views[i].byte_length { fail Error { why: "buffer view $i is longer than its meshopt data" } }
         while g.bin.len() & 3 != 0 { g.bin.push(0u8) }
         g.buffer_views[i].byte_offset = g.bin.len()
         g.buffer_views[i].ext_meshopt_compression = .None
@@ -25,16 +25,16 @@ pub fn decompress(mut g: gltf.Gltf) needs { std.tasks.Tasks } fails { Bad } {
         let .Some(x) = prim.khr_draco_mesh_compression else { continue }
         let j: u64 = 0
         while packed[j].at != x.buffer_view.at { j += 1 }
-        let .Some(o) = opened[j] else { fail Bad { why: "mesh $a, part $b has damaged Draco data" } }
+        let .Some(o) = opened[j] else { fail Error { why: "mesh $a, part $b has damaged Draco data" } }
         let single = true
         for (n, _) in prim.attributes { if n == "WEIGHTS_1" { single = false } }
         if prim.indices is .Some(old) {
-            if old.at >= g.accessors.len() { fail Bad { why: "mesh $a, part $b names an accessor that isn't there" } }
+            if old.at >= g.accessors.len() { fail Error { why: "mesh $a, part $b names an accessor that isn't there" } }
             let key = (old.at, j, GONE)
             if made.get_view(key) is .None {
                 let r = g.accessors[old.at].clone()
                 if o.points > 65535 || o.points > 255 && r.component_type is .U8 { r.component_type = .U32 }
-                let wide = r.component_type.size()
+                let wide = r.component_type.byte_len()
                 let data: Vec<u8> = Vec.with_capacity<u8>(o.indices.len() * wide)
                 for v in o.indices { for k in 0..wide { data.push(((v >> (k * 8).to_u32()) & 255).to_u8()) } }
                 r.count = o.indices.len()
@@ -47,16 +47,16 @@ pub fn decompress(mut g: gltf.Gltf) needs { std.tasks.Tasks } fails { Bad } {
             while f < o.fields.len() && o.fields[f].id != id { f += 1 }
             let k: u64 = 0
             while k < prim.attributes.len() && prim.attributes[k].0 != n { k += 1 }
-            if f == o.fields.len() || k == prim.attributes.len() { fail Bad { why: "the Draco data of mesh $a, part $b doesn't have what the model says" } }
+            if f == o.fields.len() || k == prim.attributes.len() { fail Error { why: "the Draco data of mesh $a, part $b doesn't have what the model says" } }
             let old = prim.attributes[k].1
-            if old.at >= g.accessors.len() { fail Bad { why: "mesh $a, part $b names an accessor that isn't there" } }
+            if old.at >= g.accessors.len() { fail Error { why: "mesh $a, part $b names an accessor that isn't there" } }
             let key = (old.at, j, f)
             if made.get_view(key) is .None {
                 let r = g.accessors[old.at].clone()
-                let (size, wide) = (o.fields[f].size, r.component_type.size())
+                let (size, wide) = (o.fields[f].size, r.component_type.byte_len())
                 let stride = (size * wide + 3) / 4 * 4
                 let data = Vec.filled(o.points * stride, 0u8)
-                if size > 4 || wide == 0 || r.kind != shape_of(size) || !o.write(f, r.component_type.number().to_u32(), size, stride, mut data) { fail Bad { why: "the Draco data of mesh $a, part $b doesn't have what the model says" } }
+                if size > 4 || wide == 0 || r.kind != shape_of(size) || !o.write(f, r.component_type.number().to_u32(), size, stride, mut data) { fail Error { why: "the Draco data of mesh $a, part $b doesn't have what the model says" } }
                 // Rounding has moved the limits a little, and weights should still add up to one
                 if r.component_type is .F32 {
                     r.min = []
@@ -71,12 +71,12 @@ pub fn decompress(mut g: gltf.Gltf) needs { std.tasks.Tasks } fails { Bad } {
         }
         g.meshes[a].primitives[b].khr_draco_mesh_compression = .None
     } }
-    if packed.len() > 0 { try { g.prune([.Accessor], [])? } catch { gltf.Unknown { .. } => {} } }
-    for n in ["KHR_draco_mesh_compression", "EXT_meshopt_compression", "KHR_meshopt_compression"] { g.forget(n) }
+    if packed.len() > 0 { try { g.prune([.Accessor], [])? } catch { gltf.UnknownExtensions { .. } => {} } }
+    for n in ["KHR_draco_mesh_compression", "EXT_meshopt_compression", "KHR_meshopt_compression"] { g.undeclare_extension(n) }
 }
 priv const GONE: u64 = 0xffffffffffffffff
 priv fn put(mut g: gltf.Gltf, move a: gltf.Accessor, data: Vec<u8>, target: gltf.Target, stride: u64) -> gltf.AccessorId {
-    let v = g.add_view(data, .Some(target))
+    let v = g.add_buffer_view(data, .Some(target))
     if stride > 0 { g.buffer_views[v.at].byte_stride = .Some(stride) }
     add_accessor(mut g, gltf.Accessor { buffer_view: .Some(v), byte_offset: 0, sparse: .None, ..a })
 }
@@ -112,7 +112,7 @@ priv fn parts_of(g: gltf.Gltf) -> Vec<Wrapped> {
     r
 }
 /// Draco data can be compressed with meshopt as well, but nobody does that
-priv fn packed_bytes(g: gltf.Gltf, i: u64) -> Option<[u8]> from { g } { g.view(gltf.BufferViewId { at: i }) }
+priv fn packed_bytes(g: gltf.Gltf, i: u64) -> Option<[u8]> from { g } { g.buffer_view_bytes(gltf.BufferViewId { at: i }) }
 priv const MODES: [str; 3] = ["ATTRIBUTES", "TRIANGLES", "INDICES"]
 priv const FILTERS: [str; 5] = ["NONE", "OCTAHEDRAL", "QUATERNION", "EXPONENTIAL", "COLOR"]
 priv fn named(s: str, names: [str]) -> u32 { if s.len() == 0 { return 0 }; for i in 0..names.len() { if names[i] == s { return i.to_u32() } }; 99 }
@@ -126,5 +126,5 @@ priv fn meshopt_of(v: gltf.BufferView) -> Option<gltf.ExtMeshoptCompressionBuffe
 priv fn stream_of(g: gltf.Gltf, i: u64) -> Option<Vec<u8>> {
     let .Some(x) = meshopt_of(g.buffer_views[i]) else { return .None }
     if x.byte_offset > g.bin.len() || x.byte_length > g.bin.len() - x.byte_offset || x.count > 0xffffffff || x.byte_stride > 0xffffffff { return .None }
-    blood_meshopt.unpacked(g.bin.view_of()[x.byte_offset..x.byte_offset + x.byte_length], named(x.mode, MODES), named(x.filter, FILTERS), x.count.to_u32(), x.byte_stride.to_u32())
+    blood_meshopt.decode(g.bin.view_of()[x.byte_offset..x.byte_offset + x.byte_length], named(x.mode, MODES), named(x.filter, FILTERS), x.count.to_u32(), x.byte_stride.to_u32())
 }

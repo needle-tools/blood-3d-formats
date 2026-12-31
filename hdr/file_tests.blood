@@ -33,7 +33,7 @@ priv fn file(size: str, w: u64, lines: u64, how: How) -> Vec<u8> {
     b
 }
 
-priv fn why(b: [u8]) -> str needs { std.tasks.Tasks } { try { let _ = blood_hdr.File.open(b)?.floats()?; "" } catch { blood_hdr.Bad { why } => why } }
+priv fn why(b: [u8]) -> str needs { std.tasks.Tasks } { try { let _ = blood_hdr.File.open(b)?.decode_f32()?; "" } catch { blood_hdr.Error { why } => why } }
 
 test "all orders of scan lines, plain and with runs" {
     provide { std.tasks.PoolTasks } {
@@ -44,7 +44,7 @@ test "all orders of scan lines, plain and with runs" {
                 let f = blood_hdr.File.open(b)?
                 let (w, h) = if columns { (20u64, 12u64) } else { (12u64, 20u64) }
                 assert f.width == w && f.height == h && !f.alpha
-                let (p, q) = (f.floats()?, f.halves()?)
+                let (p, q) = (f.decode_f32()?, f.decode_f16()?)
                 for y in 0..h { for x in 0..w {
                     let (a, d) = (if left { w - 1 - x } else { x }, if up { h - 1 - y } else { y })
                     let from = if columns { pixel(d, a) } else { pixel(a, d) }
@@ -62,7 +62,7 @@ test "all orders of scan lines, plain and with runs" {
 test "the older run lengths" {
     provide { std.tasks.PoolTasks } {
         for w in [12u64, 600u64] {
-            let p = blood_hdr.File.open(file("-Y 3 +X $w", w, 3, .Old))?.floats()?
+            let p = blood_hdr.File.open(file("-Y 3 +X $w", w, 3, .Old))?.decode_f32()?
             for i in 0..p.len() { assert p[i] == light(pixel(0, i / 4 / w), i % 4) }
         }
     }

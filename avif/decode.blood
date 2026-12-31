@@ -3,7 +3,7 @@ namespace blood_avif
 // From a coded picture to its planes
 
 /// Decodes a picture: up to three planes, with grain if the file asks for it
-fn Coded.decode(x: Coded, data: [u8], grain: bool) -> [Plane; 3] needs { std.tasks.Tasks } fails { Bad } {
+fn Coded.decode(x: Coded, data: [u8], grain: bool) -> [Plane; 3] needs { std.tasks.Tasks } fails { Error } {
     let g = Shared.new(x.sequence, x.frame)
     let n = (g.f.tile_rows.len() - 1) * (g.f.tile_cols.len() - 1)
     if x.tiles.len() != n { fail broken("tiles") }
@@ -46,8 +46,8 @@ fn Coded.decode(x: Coded, data: [u8], grain: bool) -> [Plane; 3] needs { std.tas
     clean
 }
 
-/// What a program that compares with others needs: the coded data of the main picture, and its planes one after the other
-pub fn raw_planes(file: [u8], grain: bool) -> (Vec<u8>, Vec<u8>, u32) needs { std.tasks.Tasks } fails { Bad } {
+/// The AV1 data of the main image and its decoded planes, to compare with other decoders
+pub fn decode_raw_planes(file: [u8], grain: bool) -> (Vec<u8>, Vec<u8>, u32) needs { std.tasks.Tasks } fails { Error } {
     let b = Boxes.open(file)?
     let at = b.find(b.primary) ?? 0
     let data = b.data(file, b.items[at])?

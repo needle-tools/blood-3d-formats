@@ -286,7 +286,7 @@ priv fn piz(src: [u8], A: u64, N: u64, W: u64, H: u64, ch: [u32], size: u64, mut
 /// kind: 0 not compressed, 1 RLE, 2 ZIP or ZIPS, 4 PIZ. `ch`: per channel in file order its type (0 uint, 1 half, 2 float) and target (0, 1, 2, or 3: none).
 /// `raw` and `tmp` (or `vals`, for PIZ) hold the uncompressed bytes and 64 more, `tab` 65537 + 2^13 words, `len` 65537 bytes. 0 if it worked.
 @overflow(wrap)
-pub fn exr(src: [u8], at: u32, n: u32, kind: u32, w: u32, rows: u32, ch: [u32], mut raw: [u8], mut tmp: [u8], mut vals: [u16], mut tab: [u32], mut len: [u8], mut out: [u16]) -> u32 {
+pub fn decode_chunk(src: [u8], at: u32, n: u32, kind: u32, w: u32, rows: u32, ch: [u32], mut raw: [u8], mut tmp: [u8], mut vals: [u16], mut tab: [u32], mut len: [u8], mut out: [u16]) -> u32 {
     let A = at.to_u64()
     let N = n.to_u64()
     let W = w.to_u64()
@@ -326,12 +326,12 @@ pub fn exr(src: [u8], at: u32, n: u32, kind: u32, w: u32, rows: u32, ch: [u32], 
         if kind == 1 { if !runs(src, A, N, mut tmp, size) { return FAILED } }
         else if kind == 2 {
             if N < 6 || (src[A] & 15u8) != 8u8 || (src[A + 1] & 32u8) != 0u8 { return FAILED }
-            let a = blood_deflate.at_bit(src, (A + 2) * 8)
+            let a = blood_deflate.seek_bit(src, (A + 2) * 8)
             let ended = false
             let lit = [0u32; 6400]
             let dist = [0u32; 2048]
             let inside: u32 = 0
-            if blood_deflate.bytes(src, A + N, mut a, mut tmp, 0, size, mut ended, mut lit, mut dist, blood_deflate.NONE, mut inside) != size || !ended { return FAILED }
+            if blood_deflate.inflate_step(src, A + N, mut a, mut tmp, 0, size, mut ended, mut lit, mut dist, blood_deflate.NONE, mut inside) != size || !ended { return FAILED }
         } else { return FAILED }
         undo(mut tmp, size, mut raw)
     }

@@ -22,7 +22,7 @@ fn main() -> u8 needs { std.sys.Host } {
                 if text { for w in m.words { std.sys.Stdio.eprintln("  ${w.0} ${f32.from_bits(w.1)}") }; if m.graph is .Some(g) { std.sys.Stdio.eprintln("${g.helpers}${g.pixel}--- ray\n${g.ray}") } }
                 t = std.perf.now_ns()
             }
-        } catch { materialx.Bad.Text { at, what } => { std.sys.Stdio.eprintln("$a: $what (byte $at)"); bad = 1 }, materialx.Bad.Material(n) => { std.sys.Stdio.eprintln("$a: no material \"$n\""); bad = 1 } }
+        } catch { materialx.Error.Text { at, what } => { std.sys.Stdio.eprintln("$a: $what (byte $at)"); bad = 1 }, materialx.Error.Material(n) => { std.sys.Stdio.eprintln("$a: no material \"$n\""); bad = 1 } }
     }
     bad
 }

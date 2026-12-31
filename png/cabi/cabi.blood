@@ -1,7 +1,7 @@
 namespace blood_png.cabi
 
-@export("unfilter")
+@export("png_unfilter")
 pub fn unfilter(src: [u8], w: u32, h: u32, n: u32, mut out: [u8]) -> u32 { blood_png.unfilter(src, w, h, n, mut out) }
 
-@export("png_rows")
-pub fn png_rows(src: [u8], used_bytes: u32, w: u32, h: u32, n: u32, mut win: [u8], mut rows: [u8], mut state: [u32], mut lit: [u32], mut dist: [u32]) -> u32 { blood_png.png_rows(src, used_bytes, w, h, n, mut win, mut rows, mut state, mut lit, mut dist) }
+@export("png_decode_rows")
+pub fn decode_rows(src: [u8], used_bytes: u32, w: u32, h: u32, n: u32, mut win: [u8], mut rows: [u8], mut state: [u32], mut lit: [u32], mut dist: [u32]) -> u32 { blood_png.decode_rows(src, used_bytes, w, h, n, mut win, mut rows, mut state, mut lit, mut dist) }

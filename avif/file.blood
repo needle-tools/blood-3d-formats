@@ -2,13 +2,13 @@ namespace blood_avif
 
 // Whole AVIF files: what is in them, and their pictures as planes, as bytes or as linear half floats.
 
-/// An open file. It borrows the bytes
+/// An open AVIF file. It borrows the bytes
 pub struct File {
     /// the size of the picture when it's shown: cropped and turned
     width: u64, height: u64
     /// 8, 10 or 12 bits for each number
     depth: u32, alpha: bool
-    /// the colours in the file are multiplied with alpha. `pixels` and `halves` undo that
+    /// the colours in the file are multiplied with alpha. `decode_rgba8` and `decode_f16` undo that
     multiplied: bool
     /// numbers of CICP: 1 are the primaries of sRGB, 9 of BT.2020, 12 of Display P3; the curve is 13 for sRGB, 16 for PQ, 18 for HLG, 8 for linear
     primaries: u32, transfer: u32, matrix: u32, full: bool
@@ -34,10 +34,10 @@ pub struct Planes {
     y: Vec<u8>, u: Vec<u8>, v: Vec<u8>, a: Vec<u8>
     alpha_depth: u32, alpha_full: bool
 }
-/// More pixels than this are refused
-pub const MOST_PIXELS: u64 = 0x10000000
+/// Larger images are refused
+pub const MAX_PIXELS: u64 = 0x10000000
 
-/// Whether these are the first bytes of an AVIF file
+/// Whether a file starts like an AVIF file
 pub fn is_avif(x: [u8]) -> bool {
     if x.len() < 16 || std.bytes.load_u32_be(x, 4) != name4("ftyp") { return false }
     let end = least(std.bytes.load_u32_be(x, 0).to_u64(), x.len())
@@ -46,14 +46,14 @@ pub fn is_avif(x: [u8]) -> bool {
     false
 }
 
-/// Opens a file: reads what it says about the picture, but no pixels. The start of the file is enough for this, up to where the pictures begin.
-pub fn File.open(x: [u8]) -> File from { x } fails { Bad } {
+/// Reads the size, format and colors of an AVIF file, but no pixels. The start of the file is enough, up to where the image data begins
+pub fn File.open(x: [u8]) -> File from { x } fails { Error } {
     let b = Boxes.open(x)?
     let film = b.items.len() == 0 || b.find(b.primary) is .None
     if film && b.film.len() == 0 { fail broken("no picture") }
     let main = if film { b.film[0].clone() } else { b.items[b.find(b.primary) ?? 0].clone() }
     if film { for t in b.film { if !t.alpha { main = t.clone(); break } } }
-    if main.strange { fail Bad { why: "the AVIF file needs something that isn't known here" } }
+    if main.strange { fail Error { why: "the AVIF file needs something that isn't known here" } }
     // alpha is another picture that says which one it belongs to
     let cover: Option<Item> = .None
     for l in b.links {
@@ -65,10 +65,10 @@ pub fn File.open(x: [u8]) -> File from { x } fails { Bad } {
     // size and depth come from the first coded picture
     let first = main.clone()
     if main.kind == name4("grid") { let parts = b.parts_of(main); if parts.len() == 0 { fail broken("a grid without pictures") }; first = b.items[b.find(parts[0]) ?? 0].clone() }
-    else if main.kind != name4("av01") { fail Bad { why: "the picture in this AVIF file is put together in a way that can't be read" } }
+    else if main.kind != name4("av01") { fail Error { why: "the picture in this AVIF file is put together in a way that can't be read" } }
     let (w, h) = (main.width.to_u64(), main.height.to_u64())
     if w == 0 || h == 0 { fail broken("no size") }
-    if w > 65536 || h > 65536 || w * h > MOST_PIXELS { fail broken("too many pixels") }
+    if w > 65536 || h > 65536 || w * h > MAX_PIXELS { fail broken("too many pixels") }
     let f = File { width: w, height: h, depth: 8, alpha: cover is .Some(_), multiplied, primaries: 1, transfer: 13, matrix: 6, full: true, light: main.light, profile: main.icc, turn: main.turn, mirror: main.mirror, crop: [0, 0, w, h], full_width: w, full_height: h, bytes: x, boxes: b, main, cover }
     if first.config is .Some(c) { f.depth = if (c >> 14) & 1 == 0 { 8 } else if (c >> 13) & 1 == 1 { 12 } else { 10 } }
     if f.main.nclx is .None && first.nclx is .Some(_) { f.main.nclx = first.nclx }
@@ -86,7 +86,7 @@ pub fn File.open(x: [u8]) -> File from { x } fails { Bad } {
     f
 }
 /// The header in the data of a picture
-fn sequence_of(x: [u8]) -> Sequence fails { Bad } {
+fn sequence_of(x: [u8]) -> Sequence fails { Error } {
     let at: u64 = 0
     while at < x.len() {
         let head = x[at].to_u32()
@@ -100,7 +100,7 @@ fn sequence_of(x: [u8]) -> Sequence fails { Bad } {
     fail broken("no header")
 }
 /// Width, height and the place of the middle are fractions
-fn crop_of(c: [u32; 8], w: u64, h: u64) -> [u64; 4] fails { Bad } {
+fn crop_of(c: [u32; 8], w: u64, h: u64) -> [u64; 4] fails { Error } {
     let r = [0u64; 4]
     for i in 0..2u64 {
         let whole = if i == 0 { w } else { h }
@@ -122,10 +122,10 @@ fn crop_of(c: [u32; 8], w: u64, h: u64) -> [u64; 4] fails { Bad } {
 fn Boxes.parts_of(b: Boxes, t: Item) -> Vec<u32> { for l in b.links { if l.0 == name4("dimg") && l.1 == t.id { return l.2.clone() } }; [] }
 
 /// Decodes a picture
-fn Boxes.picture(b: Boxes, x: [u8], t: Item) -> (Raw, Sequence) needs { std.tasks.Tasks } fails { Bad } {
+fn Boxes.picture(b: Boxes, x: [u8], t: Item) -> (Raw, Sequence) needs { std.tasks.Tasks } fails { Error } {
     let data = b.data(x, t)?
     let (w, h) = (t.width.to_u64(), t.height.to_u64())
-    if w * h > MOST_PIXELS { fail broken("too many pixels") }
+    if w * h > MAX_PIXELS { fail broken("too many pixels") }
     let c = Coded.open(data[..], t.point.to_u64(), t.layer, w * h)?
     // before anything is allocated for it
     if c.frame.up_width.to_u64() != w || c.frame.height.to_u64() != h { fail broken("a picture with another size than it says") }
@@ -134,7 +134,7 @@ fn Boxes.picture(b: Boxes, x: [u8], t: Item) -> (Raw, Sequence) needs { std.task
     (Raw { p, w, h, sx: if s.half_x { 1 } else { 0 }, sy: if s.half_y { 1 } else { 0 }, mono: s.mono, depth: s.depth, full: s.full }, s)
 }
 /// Decodes an image, which can be a grid of pictures
-fn Boxes.image(b: Boxes, x: [u8], t: Item, w: u64, h: u64) -> (Raw, Sequence) needs { std.tasks.Tasks } fails { Bad } {
+fn Boxes.image(b: Boxes, x: [u8], t: Item, w: u64, h: u64) -> (Raw, Sequence) needs { std.tasks.Tasks } fails { Error } {
     if t.kind != name4("grid") {
         if t.width.to_u64() != w || t.height.to_u64() != h { fail broken("alpha of another size than the picture") }
         return b.picture(x, t)?
@@ -188,7 +188,7 @@ fn Boxes.image(b: Boxes, x: [u8], t: Item, w: u64, h: u64) -> (Raw, Sequence) ne
     (move all, move s)
 }
 /// Everything that is decoded, before colours are made of it
-fn File.raw(f: File) -> (Raw, Option<Raw>, Sequence) needs { std.tasks.Tasks } fails { Bad } {
+fn File.raw(f: File) -> (Raw, Option<Raw>, Sequence) needs { std.tasks.Tasks } fails { Error } {
     let (r, s) = f.boxes.image(f.bytes, f.main, f.full_width, f.full_height)?
     if f.main.nclx is .Some(_) { r.full = f.full }
     let a: Option<Raw> = .None
@@ -231,7 +231,7 @@ fn pack_line(from: [i16], depth: u32, mut out: [u8]) {
     while x < w { out[x] = (from[x] & 255).to_u8(); x += 1 }
 }
 /// The planes as they are coded, so that a GPU can make colours of them
-pub fn File.planes(f: File) -> Planes needs { std.tasks.Tasks } fails { Bad } {
+pub fn File.decode_planes(f: File) -> Planes needs { std.tasks.Tasks } fails { Error } {
     let (r, a, _) = f.raw()?
     let (uw, uh) = if r.mono { (0u64, 0u64) } else { ((r.w + r.sx.to_u64()) >> r.sx, (r.h + r.sy.to_u64()) >> r.sy) }
     let o = Planes { width: r.w, height: r.h, depth: r.depth, half_x: r.sx == 1, half_y: r.sy == 1, y: pack(r.p[0], r.w, r.h, r.depth), u: pack(r.p[1], uw, uh, r.depth), v: pack(r.p[2], uw, uh, r.depth), a: [], alpha_depth: 0, alpha_full: true }
@@ -252,7 +252,7 @@ fn File.plain(f: File) -> bool { let (start, right, _) = f.way(); start == 0 && 
 @inline(always) @overflow(wrap)
 fn from_there(way: (i64, i64, i64), x: u64, y: u64) -> u64 { (way.0 + way.2 * y.to_i64() + way.1 * x.to_i64()).to_u64() * 4 }
 /// The picture as bytes, R G B A, the top row first. Colours stay as they are in the file: HDR has its curve and its primaries.
-pub fn File.pixels(f: File) -> Vec<u8> needs { std.tasks.Tasks } fails { Bad } {
+pub fn File.decode_rgba8(f: File) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     let (r, a, _) = f.raw()?
     let m = Mix.new(r, f.matrix, f.primaries)?
     let line = r.w * 4
@@ -283,7 +283,7 @@ fn Row.bytes(o: Row, mut out: [u8], w: u64) {
 }
 /// The picture as half floats, R G B A, the top row first: linear light with the primaries of sRGB. 1 is the white of a normal picture, HDR goes beyond that,
 /// and colours that sRGB doesn't have are below 0.
-pub fn File.halves(f: File) -> Vec<u16> needs { std.tasks.Tasks } fails { Bad } {
+pub fn File.decode_f16(f: File) -> Vec<u16> needs { std.tasks.Tasks } fails { Error } {
     let (r, a, _) = f.raw()?
     let m = Mix.new(r, f.matrix, f.primaries)?
     let l = Light.new(f.transfer, f.primaries)

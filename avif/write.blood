@@ -2,9 +2,9 @@ namespace blood_avif
 
 // Makes AVIF files: colours become planes, and the coded pictures are put into boxes.
 
-/// How a picture is written. Start with `How.new()`
+/// How a picture is written. Start with `Options.new()`
 @derive(Copy)
-pub struct How {
+pub struct Options {
     /// 1 to 100. 100 is close to the original, but not the same
     quality: u32
     /// how long to look for a small file: 0 to 6
@@ -14,48 +14,48 @@ pub struct How {
     /// 8, 10 or 12 bits. HDR needs 10 or more
     depth: u32
     /// colour with the full resolution, not half of it in both directions
-    full_colour: bool
+    full_chroma: bool
     /// numbers of CICP. The primaries: 1 for sRGB, 9 for BT.2020, 12 for Display P3; the curve: 13 for sRGB, 16 for PQ, 18 for HLG, 8 for linear; and the system of colour differences: 6 or 9
     primaries: u32, transfer: u32, matrix: u32
     /// the brightest pixel and the brightest mean of a picture, in candela per square metre
     light: Option<(u32, u32)>
 }
-pub fn How.new() -> How { How { quality: 60, effort: 3, lossless: false, depth: 8, full_colour: false, primaries: 1, transfer: 13, matrix: 6, light: .None } }
-/// For HDR: PQ with the primaries of BT.2020
-pub fn How.hdr() -> How { let h = How.new(); h.depth = 10; h.primaries = 9; h.transfer = 16; h.matrix = 9; h }
+/// For ordinary sRGB images
+pub fn Options.new() -> Options { Options { quality: 60, effort: 3, lossless: false, depth: 8, full_chroma: false, primaries: 1, transfer: 13, matrix: 6, light: .None } }
+/// For HDR: 10 bits, PQ and the primaries of BT.2020
+pub fn Options.hdr() -> Options { let h = Options.new(); h.depth = 10; h.primaries = 9; h.transfer = 16; h.matrix = 9; h }
 
-/// Makes an AVIF file of bytes, R G B A, the top row first. They have the curve and the primaries that `how` says; nothing is converted.
-/// Alpha is only written if a pixel isn't opaque
-pub fn write(px: [u8], width: u32, height: u32, how: How) -> Vec<u8> needs { std.tasks.Tasks } fails { Bad } {
-    let (w, h) = how.check(width, height, px.len())?
+/// Encodes RGBA bytes, the top row first. They must have the transfer curve and primaries that `options` names; nothing is converted. Alpha is only stored if a pixel isn't opaque
+pub fn encode_rgba8(px: [u8], width: u32, height: u32, options: Options) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let (w, h) = options.check(width, height, px.len())?
     let clear = false
     for i in 0..w * h { if px[i * 4 + 3] != 255u8 { clear = true; break } }
     let no: Vec<u16> = []
-    how.make(Input { bytes: px, deep: no[..], wide: false, w, h, by: 1.0 / 255.0, curve: .None }, clear)
+    options.make(Input { bytes: px, deep: no[..], wide: false, w, h, by: 1.0 / 255.0, curve: .None }, clear)
 }
-/// The same for 16 bits per number, 0 to 65535. For lossless pictures they are 0 to the largest number of `depth` bits
-pub fn write_deep(px: [u16], width: u32, height: u32, how: How) -> Vec<u8> needs { std.tasks.Tasks } fails { Bad } {
-    let (w, h) = how.check(width, height, px.len())?
-    let by = 1.0 / (if how.lossless { (1u32 << how.depth).to_f32() - 1.0 } else { 65535.0 })
-    let top = if how.lossless { ((1u32 << how.depth) - 1).to_u16() } else { 65535u16 }
+/// Like `encode_rgba8`, for 16 bits per channel, 0 to 65535. For lossless images, 0 to the largest value of `depth` bits
+pub fn encode_rgba16(px: [u16], width: u32, height: u32, options: Options) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let (w, h) = options.check(width, height, px.len())?
+    let by = 1.0 / (if options.lossless { (1u32 << options.depth).to_f32() - 1.0 } else { 65535.0 })
+    let top = if options.lossless { ((1u32 << options.depth) - 1).to_u16() } else { 65535u16 }
     let clear = false
     for i in 0..w * h { if px[i * 4 + 3] != top { clear = true; break } }
     let no: Vec<u8> = []
-    how.make(Input { bytes: no[..], deep: px, wide: true, w, h, by, curve: .None }, clear)
+    options.make(Input { bytes: no[..], deep: px, wide: true, w, h, by, curve: .None }, clear)
 }
-/// Makes an AVIF file of linear half floats with the primaries of sRGB, as `halves` gives them: 1 is the white of a normal picture, 203 candela per square metre.
-/// They are converted to the curve and the primaries of `how`. What those can't hold becomes the closest that they can
-pub fn write_halves(px: [u16], width: u32, height: u32, how: How) -> Vec<u8> needs { std.tasks.Tasks } fails { Bad } {
-    let (w, h) = how.check(width, height, px.len())?
-    if how.lossless { fail Bad { why: "half floats can't be written without loss" } }
+/// Encodes linear RGBA half floats with sRGB primaries, as `decode_f16` returns them: 1 is SDR white, 203 candela per square metre.
+/// They are converted to the curve and primaries of `options`, and values outside of their range are clamped
+pub fn encode_f16(px: [u16], width: u32, height: u32, options: Options) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let (w, h) = options.check(width, height, px.len())?
+    if options.lossless { fail Error { why: "half floats can't be written without loss" } }
     let clear = false
     for i in 0..w * h { if f16.to_f32(f16.from_bits(px[i * 4 + 3])) < 1.0 { clear = true; break } }
     let no: Vec<u8> = []
-    how.make(Input { bytes: no[..], deep: px, wide: true, w, h, by: 0.0, curve: .Some(Curve.new(how)) }, clear)
+    options.make(Input { bytes: no[..], deep: px, wide: true, w, h, by: 0.0, curve: .Some(Curve.new(options)) }, clear)
 }
 /// From linear light to numbers between 0 and 1, the way back of `Light`
 struct Curve { m: [f32; 9], same: bool, transfer: u32, weights: [f32; 3] }
-fn Curve.new(how: How) -> Curve { let xyz = to_xyz(how.primaries); Curve { m: times(invert(xyz), to_xyz(1)), same: how.primaries == 1 || how.primaries == 2, transfer: how.transfer, weights: [xyz[3], xyz[4], xyz[5]] } }
+fn Curve.new(options: Options) -> Curve { let xyz = to_xyz(options.primaries); Curve { m: times(invert(xyz), to_xyz(1)), same: options.primaries == 1 || options.primaries == 2, transfer: options.transfer, weights: [xyz[3], xyz[4], xyz[5]] } }
 fn Curve.apply(c: Curve, mut o: Row, w: u64) {
     for x in 0..w {
         let (r, g, b): (f32, f32, f32) = (o.r[x], o.g[x], o.b[x])
@@ -88,13 +88,13 @@ fn curved(transfer: u32, v: f32) -> f32 {
     else if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f32.pow(v, 0.41666666) - 0.055 }
 }
 
-fn How.check(h: How, width: u32, height: u32, numbers: u64) -> (u64, u64) fails { Bad } {
+fn Options.check(h: Options, width: u32, height: u32, numbers: u64) -> (u64, u64) fails { Error } {
     let (wide_, high) = (width.to_u64(), height.to_u64())
-    if width == 0 || height == 0 || width > 65536 || height > 65536 || wide_ * high > MOST_PIXELS { fail Bad { why: "a picture of this size can't be written" } }
-    if numbers != wide_ * high * 4 { fail Bad { why: "the picture has another size than it says" } }
-    if h.depth != 8 && h.depth != 10 && h.depth != 12 { fail Bad { why: "only 8, 10 and 12 bits can be written" } }
-    if !h.lossless { if h.matrix == 2 || h.matrix == 0 { fail Bad { why: "this system of colour differences can't be written" } }; weights_of(h.matrix, h.primaries)? }
-    if h.transfer == 7 || h.transfer == 17 { fail Bad { why: "this curve can't be written" } }
+    if width == 0 || height == 0 || width > 65536 || height > 65536 || wide_ * high > MAX_PIXELS { fail Error { why: "a picture of this size can't be written" } }
+    if numbers != wide_ * high * 4 { fail Error { why: "the picture has another size than it says" } }
+    if h.depth != 8 && h.depth != 10 && h.depth != 12 { fail Error { why: "only 8, 10 and 12 bits can be written" } }
+    if !h.lossless { if h.matrix == 2 || h.matrix == 0 { fail Error { why: "this system of colour differences can't be written" } }; weights_of(h.matrix, h.primaries)? }
+    if h.transfer == 7 || h.transfer == 17 { fail Error { why: "this curve can't be written" } }
     (wide_, high)
 }
 /// The pixels to write, in one of the two lists. With a curve they are half floats
@@ -114,13 +114,13 @@ fn Input.row(n: Input, y: u64, mut o: Row) {
     }
 }
 /// The three planes of a picture, or its alpha. They go on to whole blocks of 8 pixels
-fn Input.planes(n: Input, how: How, alpha: bool, mono: bool, sx: u32, sy: u32) -> [Plane; 3] needs { std.tasks.Tasks } {
+fn Input.planes(n: Input, options: Options, alpha: bool, mono: bool, sx: u32, sy: u32) -> [Plane; 3] needs { std.tasks.Tasks } {
     let (cw, ch) = ((n.w + 7) & ~7u64, (n.h + 7) & ~7u64)
     let (uw, uh) = if mono { (0u64, 0u64) } else { (cw >> sx, ch >> sy) }
     let p: [Plane; 3] = [Plane.new(cw, ch), Plane.new(uw, uh), Plane.new(uw, uh)]
-    let top = (1u32 << how.depth).to_f32() - 1.0
-    let mid = (1u32 << (how.depth - 1)).to_f32()
-    let (kr, kb) = if how.lossless { (0.0f32, 0.0f32) } else { try { weights_of(how.matrix, how.primaries)? } catch { _ => (0.299f32, 0.114f32) } }
+    let top = (1u32 << options.depth).to_f32() - 1.0
+    let mid = (1u32 << (options.depth - 1)).to_f32()
+    let (kr, kb) = if options.lossless { (0.0f32, 0.0f32) } else { try { weights_of(options.matrix, options.primaries)? } catch { _ => (0.299f32, 0.114f32) } }
     let kg = 1.0 - kr - kb
     // 16 rows at a time
     let parts = Vec.with_capacity(ch / 16 + 1)
@@ -135,7 +135,7 @@ fn Input.planes(n: Input, how: How, alpha: bool, mono: bool, sx: u32, sy: u32) -
             for x in n.w..cw { o.r[x] = o.r[n.w - 1]; o.g[x] = o.g[n.w - 1]; o.b[x] = o.b[n.w - 1]; o.a[x] = o.a[n.w - 1] }
             let to = y * cw
             if alpha { for x in 0..cw { a[to + x] = (o.a[x] * top + 0.5).to_i16() }; continue }
-            if how.lossless { for x in 0..cw { a[to + x] = (o.g[x] * top + 0.5).to_i16(); if !mono { u[to + x] = (o.b[x] * top + 0.5).to_i16(); v[to + x] = (o.r[x] * top + 0.5).to_i16() } }; continue }
+            if options.lossless { for x in 0..cw { a[to + x] = (o.g[x] * top + 0.5).to_i16(); if !mono { u[to + x] = (o.b[x] * top + 0.5).to_i16(); v[to + x] = (o.r[x] * top + 0.5).to_i16() } }; continue }
             for x in 0..cw {
                 let l = kr * o.r[x] + kg * o.g[x] + kb * o.b[x]
                 a[to + x] = (l * top + 0.5).to_i16()
@@ -188,19 +188,19 @@ fn step_for(quality: u32) -> i32 {
     let (a, b) = (at[q / 10], at[q / 10 + 1])
     a + (b - a) * (q % 10).to_i32() / 10
 }
-fn How.make(how: How, n: Input, clear: bool) -> Vec<u8> needs { std.tasks.Tasks } {
-    let how = how
-    if how.lossless { how.matrix = 0; how.full_colour = true }
-    let half: u32 = if how.full_colour { 0 } else { 1 }
-    let p = n.planes(how, false, false, half, half)
+fn Options.make(options: Options, n: Input, clear: bool) -> Vec<u8> needs { std.tasks.Tasks } {
+    let options = options
+    if options.lossless { options.matrix = 0; options.full_chroma = true }
+    let half: u32 = if options.full_chroma { 0 } else { 1 }
+    let p = n.planes(options, false, false, half, half)
     let (uw, uh) = ((n.w + half.to_u64()) >> half, (n.h + half.to_u64()) >> half)
     // a grey picture needs no colour
-    let mid = (1u32 << (how.depth - 1)).to_i16()
-    let mono = !how.lossless && flat(p[1], uw, uh, mid) && flat(p[2], uw, uh, mid)
-    let (care, filters) = care_for(how.effort)
-    let q = if how.lossless { 0i32 } else { step_for(how.quality) }
+    let mid = (1u32 << (options.depth - 1)).to_i16()
+    let mono = !options.lossless && flat(p[1], uw, uh, mid) && flat(p[2], uw, uh, mid)
+    let (care, filters) = care_for(options.effort)
+    let q = if options.lossless { 0i32 } else { step_for(options.quality) }
     let plan = Plan { q, care, filters, tile_pixels: 1u64 << 19 }
-    let s = Sequence { profile: if how.depth == 12 { 2 } else if how.full_colour && !mono { 1 } else { 0 }, width: n.w.to_u32(), height: n.h.to_u32(), short: true, width_bits: 0, height_bits: 0, frame_ids: false, id_step_bits: 0, id_bits: 0, order: false, order_bits: 0, screen: 2, whole_vectors: 2, clock: false, even: false, time_bits: 0, removal_bits: 0, points: [], timed: [], big_blocks: false, filter_intra: true, edge_filter: true, superres: false, cdef: !how.lossless, restoration: false, grain: false, separate: false, depth: how.depth, mono, primaries: how.primaries, transfer: how.transfer, matrix: how.matrix, full: true, half_x: !how.full_colour, half_y: !how.full_colour, position: 0 }
+    let s = Sequence { profile: if options.depth == 12 { 2 } else if options.full_chroma && !mono { 1 } else { 0 }, width: n.w.to_u32(), height: n.h.to_u32(), short: true, width_bits: 0, height_bits: 0, frame_ids: false, id_step_bits: 0, id_bits: 0, order: false, order_bits: 0, screen: 2, whole_vectors: 2, clock: false, even: false, time_bits: 0, removal_bits: 0, points: [], timed: [], big_blocks: false, filter_intra: true, edge_filter: true, superres: false, cdef: !options.lossless, restoration: false, grain: false, separate: false, depth: options.depth, mono, primaries: options.primaries, transfer: options.transfer, matrix: options.matrix, full: true, half_x: !options.full_chroma, half_y: !options.full_chroma, position: 0 }
     let main = code(p, s, plan)
     let cover: Vec<u8> = []
     let sa = s.clone()
@@ -208,13 +208,13 @@ fn How.make(how: How, n: Input, clear: bool) -> Vec<u8> needs { std.tasks.Tasks 
         sa.mono = true
         sa.half_x = true
         sa.half_y = true
-        sa.profile = if how.depth == 12 { 2 } else { 0 }
+        sa.profile = if options.depth == 12 { 2 } else { 0 }
         sa.primaries = 2
         sa.transfer = 2
         sa.matrix = 2
-        cover = code(n.planes(how, true, true, 0, 0), sa, plan)
+        cover = code(n.planes(options, true, true, 0, 0), sa, plan)
     }
-    how.box_up(n.w.to_u32(), n.h.to_u32(), s, main, sa, cover)
+    options.box_up(n.w.to_u32(), n.h.to_u32(), s, main, sa, cover)
 }
 
 /// Boxes: a size, a name and what is in it. The size is filled in at the end
@@ -243,7 +243,7 @@ fn Crate.settings(mut c: Crate, s: Sequence) {
     c.b.push(0)
     c.end()
 }
-fn How.box_up(how: How, w: u32, h: u32, s: Sequence, main: Vec<u8>, sa: Sequence, cover: Vec<u8>) -> Vec<u8> {
+fn Options.box_up(options: Options, w: u32, h: u32, s: Sequence, main: Vec<u8>, sa: Sequence, cover: Vec<u8>) -> Vec<u8> {
     let c = Crate { b: [], open: [] }
     let clear = cover.len() > 0
     let level = level_for(w, h)
@@ -315,21 +315,21 @@ fn How.box_up(how: How, w: u32, h: u32, s: Sequence, main: Vec<u8>, sa: Sequence
     c.start("pixi")
     c.word(0)
     c.b.push(if s.mono { 1 } else { 3 })
-    for _ in 0..if s.mono { 1u32 } else { 3u32 } { c.b.push(how.depth.to_u8()) }
+    for _ in 0..if s.mono { 1u32 } else { 3u32 } { c.b.push(options.depth.to_u8()) }
     c.end()
     own.push(2)
     c.settings(s)
     own.push(3 | 128)
     c.start("colr")
     c.bytes(std.bytes.of_str("nclx")[..])
-    c.half(how.primaries)
-    c.half(how.transfer)
-    c.half(how.matrix)
+    c.half(options.primaries)
+    c.half(options.transfer)
+    c.half(options.matrix)
     c.b.push(128)
     c.end()
     own.push(4)
     let n = 5u8
-    if how.light is .Some(l) {
+    if options.light is .Some(l) {
         c.start("clli")
         c.half(l.0)
         c.half(l.1)
@@ -341,7 +341,7 @@ fn How.box_up(how: How, w: u32, h: u32, s: Sequence, main: Vec<u8>, sa: Sequence
         c.start("pixi")
         c.word(0)
         c.b.push(1)
-        c.b.push(how.depth.to_u8())
+        c.b.push(options.depth.to_u8())
         c.end()
         own_alpha.push(n)
         c.settings(sa)

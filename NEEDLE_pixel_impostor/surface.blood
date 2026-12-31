@@ -29,7 +29,7 @@ fn cells_surface(v: [f32], all: [[f32; 5]]) -> Option<needle_look.Surface> {
     if s.indices.len() == 0 { .None } else { .Some(move s) }
 }
 /// All full cells from the pictures of a grid, as listed_cells() gives them. None: the file doesn't have them inside
-fn full_cells(f: needle_look.File, e: gltf.NeedlePixelImpostor, sparse: bool, v: [f32]) -> Option<Vec<[f32; 5]>> {
+fn full_cells(f: needle_look.Scene, e: gltf.NeedlePixelImpostor, sparse: bool, v: [f32]) -> Option<Vec<[f32; 5]>> {
     let .Some(t) = (if sparse { e.index_atlas } else { e.atlas }) else { return .None }
     let .Some(p) = f.picture(t) else { return .None }
     let r: Vec<[f32; 5]> = []

@@ -12,7 +12,7 @@ priv const ONE_BITS: u32 = 0x3f800000
 priv const LESS_BITS: u32 = 0xbf800000
 priv const ALL: u32 = 0xffffffff
 
-priv fn shape_of(k: Ktx2) -> Option<Shape> {
+priv fn shape_of(k: Header) -> Option<Shape> {
     let rgba: Vec<[u32; 4]> = []
     // Alpha is linear even where colors are sRGB
     for c in 0..4u32 { rgba.push(sample(c * 8, 8, if c == 3 { if k.srgb { 31 } else { 15 } } else { c }, 0, 255)) }
@@ -36,18 +36,18 @@ priv fn shape_of(k: Ktx2) -> Option<Shape> {
     .Some(move s)
 }
 
-/// A KTX2 file. k: what it holds, as `ktx2_info` describes it. levels: the blocks or pixels of each level, the largest first, with all faces of a cube map one after the other.
+/// A KTX2 file. k: what it holds, as `read_header` describes it. levels: the blocks or pixels of each level, the largest first, with all faces of a cube map one after the other.
 /// k.scheme: 0 stores them as they are, 2 packs them with Zstandard. 1 is for ETC1S, whose levels are ready for the file.
 /// shared: the data that all levels of ETC1S share, otherwise nothing. A single picture of ETC1S holds colors
 /// None if a level doesn't have the size that it should have, or the format can't be written
 @overflow(wrap)
-pub fn ktx2_write(k: Ktx2, levels: [Vec<u8>], shared: [u8]) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+pub fn write(k: Header, levels: [Vec<u8>], shared: [u8]) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
     let .Some(s) = shape_of(k) else { return .None }
     if levels.len() == 0 || levels.len() != k.levels || k.width == 0 || k.height == 0 || std.num.max(k.width, k.height) >> (k.levels - 1) == 0 { return .None }
     if (k.scheme == 1) != (k.kind == ETC1S) || k.scheme > 2 || (k.faces != 1 && k.faces != 6) || (k.faces == 6 && k.width != k.height) || (k.srgb && s.vulkan[0] != 0 && s.vulkan[1] == 0) { return .None }
-    if k.kind != ETC1S { for l in 0..k.levels { if levels[l].len() != ktx2_level_size(k, l, k.kind) { return .None } } }
+    if k.kind != ETC1S { for l in 0..k.levels { if levels[l].len() != level_len(k, l, k.kind) { return .None } } }
     let packed: Vec<Vec<u8>> = []
-    if k.scheme == 2 { for l in levels { packed.push(blood_zstd.zstd(l)) } }
+    if k.scheme == 2 { for l in levels { packed.push(blood_zstd.compress(l)) } }
 
     let out = std.bytes.Bytes.with_capacity(1024)
     out.push_bytes([0xabu8, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a])

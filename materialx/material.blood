@@ -1,11 +1,11 @@
 namespace materialx
 
-/// A material of a document, in the numbers that gltf-load/plan.blood has for materials.
+/// A material of a document, in the numbers that gltf-load/gpu_scene.blood has for materials.
 /// words: which word, and its bits. All others keep their usual values. flags: word 12
 /// solid: light goes through a body with a volume, and word 18 needs its thickness. notes: what isn't as the document wants it. lift: how it moves the surface
-pub struct Material { pub name: str, pub words: Vec<(u32, u32)>, pub flags: u32, pub solid: bool, pub graph: Option<Graph>, pub images: Vec<Image>, pub notes: Vec<str>, pub lift: Option<Lift> = .None }
+pub struct Material { pub name: str, pub words: Vec<(u32, u32)>, pub flags: u32, pub solid: bool, pub graph: Option<Graph>, pub images: Vec<Image>, pub notes: Vec<str>, pub lift: Option<Displacement> = .None }
 /// How far every place of the surface moves, see Reader.lift(). ray: as in Graph, but it only sets w0, a direction: along the tangent, the bitangent and the normal. flat: it is the same everywhere
-pub struct Lift { pub ray: str, pub helpers: str, pub data: Vec<f32>, pub images: Vec<Image>, pub flat: bool }
+pub struct Displacement { pub ray: str, pub helpers: str, pub data: Vec<f32>, pub images: Vec<Image>, pub flat: bool }
 /// What changes over the surface. pixel, ray: the same as WGSL, once with neighbouring pixels and once with the vertices ix and iy next to i. Both set w0, w8 and so on, see `sets`, and read numbers from word p on
 /// sets: words of the material that it calculates, and how many values from there. NORMAL_WORD and COAT_NORMAL_WORD stand for directions. data: the numbers it reads. Graphs with the same text are the same
 /// uses: which of wn_, wt_, view_ and i.rest it needs, see USES_. vertex: changes the vertex `o` before it's in the picture: its place in the world, its normal, and what goes to the pixels
@@ -41,28 +41,28 @@ pub fn Document.files(d: Document) -> Vec<str> {
 priv const WORDS: [(u64, u32, u32, f32); 24] = [(BASE, 0, 3, 0.8), (ALPHA, 3, 1, 1.0), (GLOW, 4, 3, 1.0), (METAL, 8, 1, 0.5), (ROUGH, 9, 1, 0.5), (SHADE, 11, 1, 1.0), (IOR, 16, 1, 1.5), (CLEAR, 17, 1, 1.0), (TINT, 20, 3, 0.8), (FAR, 19, 1, 1.0), (SHINE, 23, 1, 1.0), (HEAD_ON, 24, 3, 1.0), (COAT, 27, 1, 1.0), (COAT_ROUGH, 32, 1, 0.1), (SHEEN, 28, 3, 0.5), (SHEEN_ROUGH, 31, 1, 0.5), (FILM, 209, 1, 1.0), (FILM_IOR, 210, 1, 1.3), (FILM_THICK, 212, 1, 400.0), (THROUGH, 213, 1, 0.5), (THROUGH_COLOR, 214, 3, 0.8), (INSIDE, 218, 3, 0.8), (AHEAD, 221, 1, 0.0), (SPREAD, 217, 1, 0.0)]
 
 /// A material by its name, or the first one with "". missing: files of the document that can't be read. An image without a file shows its usual value
-pub fn Document.material(move d: Document, name: str, missing: [str]) -> Material fails { Bad } {
+pub fn Document.material(move d: Document, name: str, missing: [str]) -> Material fails { Error } {
     let at = NONE
     let list = d.materials()
     if name != "" { at = d.named(name) } else if list.len() > 0 { at = d.named(list[0]) }
     // some files only have the surface
     if at == NONE && name == "" { for k in 0..d.all.len() { if at == NONE && d.all[k].get("type") == "surfaceshader" && d.outer(k.to_u32()) && d.all[k].name != "output" { at = k.to_u32() } } }
-    if at == NONE { fail Bad.Material(name.clone()) }
+    if at == NONE { fail Error.Material(name.clone()) }
     let r = Reader.new(move d, missing)
     r.notes = r.d.notes.clone()
     let own = r.d.all[at.to_u64()].get("name")
     let s: Option<Surface> = if r.d.all[at.to_u64()].name == "surfacematerial" { r.surface_in(0u32, at, "surfaceshader", 0) } else { r.surface(0u32, at, 0) }
     if r.d.port(at, "input", "backsurfaceshader") != NONE { r.note("backsurface isn't supported") }
-    if r.over() { fail Bad.Text { at: 0, what: "the graph is too large" } }
+    if r.over() { fail Error.Text { at: 0, what: "the graph is too large" } }
     if move s is .Some(x) {
         let m = r.finish(own, move x)
         m.lift = r.lift(at)
         m.notes = r.notes.clone()
         m
-    } else { fail Bad.Material(own) }
+    } else { fail Error.Material(own) }
 }
 /// at: the material. None: the surface stays where it is
-priv fn Reader.lift(mut r: Reader, at: u32) -> Option<Lift> {
+priv fn Reader.lift(mut r: Reader, at: u32) -> Option<Displacement> {
     let p = r.d.port(at, "input", "displacementshader")
     if p == NONE { return .None }
     // these images don't need a place in the shader of the material
@@ -74,7 +74,7 @@ priv fn Reader.lift(mut r: Reader, at: u32) -> Option<Lift> {
     if w.text.contains("view_") { r.note("displacement: it can't depend on the camera") }
     let images: Vec<Image> = []
     for x in r.images { if w.text.contains("(t${x.slot},") { images.push(x.clone()) } }
-    .Some(Lift { ray: move w.text, helpers: helpers(w.helpers), data: move w.data, images: move images, flat: r.g.known(i) })
+    .Some(Displacement { ray: move w.text, helpers: helpers(w.helpers), data: move w.data, images: move images, flat: r.g.known(i) })
 }
 /// The direction that a node of the type displacementshader gives, or NONE
 priv fn Reader.raised(mut r: Reader, s: u32, at: u32, deep: u64) -> u32 {

@@ -17,7 +17,7 @@ fn Role.name(r: Role) -> str { match r { .Free => "nothing", .Attribute => "a ve
 @derive(Copy) struct Acc { view: u64, from: u64, component: gltf.ComponentType, normalized: bool, count: u64, parts: u64, rows: u64, columns: u64, sparse: Option<Sparse>, low: bool = false, high: bool = false, good: bool = true, vertices: bool = false, role: Role = Role.Free }
 /// How many bytes an element has without the padding after its last column, and with it
 fn Acc.size(a: Acc) -> (u64, u64) {
-    let column = a.rows * a.component.size()
+    let column = a.rows * a.component.byte_len()
     if a.columns < 2 { return (column, column) }
     let wide = (column + 3) / 4 * 4
     (wide * (a.columns - 1) + column, wide * a.columns)
@@ -28,7 +28,7 @@ fn Acc.of(v: Option<view std.json.Value>) -> Acc {
     let s = get(v, "sparse")
     let (i, x) = (get(s, "indices"), get(s, "values"))
     let sparse: Option<Sparse> = if has(s, "count") { .Some(Sparse { count: whole(s, "count"), indices: Part { view: whole(i, "bufferView"), from: begins(i) }, component: component_of(i), values: Part { view: whole(x, "bufferView"), from: begins(x) } }) } else { .None }
-    Acc { view: whole(v, "bufferView"), from: begins(v), component: component_of(v), normalized: truth(v, "normalized"), count: whole(v, "count"), parts: kind.parts(), rows: kind.parts() / columns, columns, sparse }
+    Acc { view: whole(v, "bufferView"), from: begins(v), component: component_of(v), normalized: truth(v, "normalized"), count: whole(v, "count"), parts: kind.component_count(), rows: kind.component_count() / columns, columns, sparse }
 }
 priv fn component_of(v: Option<view std.json.Value>) -> gltf.ComponentType { let n = whole(v, "componentType"); gltf.ComponentType.from_number(if n == NONE { 0 } else { n }) }
 /// NONE if the offset is wrong

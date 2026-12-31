@@ -1,5 +1,5 @@
 namespace blood_meshopt.cabi
 
-/// blood_meshopt.unpack
-@export("meshopt_unpack")
-pub fn unpack(data: [u8], mode: u32, filter: u32, count: u32, stride: u32, mut out: [u8]) -> u32 { blood_meshopt.unpack(data, mode, filter, count, stride, mut out) }
+/// blood_meshopt.decode_into
+@export("meshopt_decode")
+pub fn decode_into(data: [u8], mode: u32, filter: u32, count: u32, stride: u32, mut out: [u8]) -> u32 { blood_meshopt.decode_into(data, mode, filter, count, stride, mut out) }

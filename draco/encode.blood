@@ -2,39 +2,40 @@ namespace blood_draco
 
 // Parts follow Draco (Apache 2.0, Copyright The Draco Authors). Rewritten in Blood and changed by Needle Tools GmbH, 2026.
 
-/// What a vertex attribute is to Draco. The numbers are the format's.
+/// What an attribute is for. The numbers are those of the format
 @derive(Copy, Eq)
 pub enum Role { Position, Normal, Color, TexCoord, Generic }
 
-/// How an attribute's integers become its values again.
+/// How the integers of an attribute become its values again
 @derive(Copy, Eq)
 pub enum Coding { Plain, Quantized, Octahedral }
 
-/// One vertex attribute as the integers that get stored.
-pub struct Stream { role: Role, coding: Coding, stored: u32, size: u64, wide: u64, values: Vec<i32>, low: [f32; 4], range: f32, bits: u32 }
+/// A vertex attribute, ready to encode. Make one with `quantized_attribute`, `octahedral_attribute` or `integer_attribute`
+pub struct Attribute { role: Role, coding: Coding, stored: u32, size: u64, wide: u64, values: Vec<i32>, low: [f32; 4], range: f32, bits: u32 }
 
-pub struct Packed { data: Vec<u8>, vertices: u64, faces: u64 }
+/// A Draco file, and how many vertices and triangles it has. Equal vertices are merged
+pub struct EncodedMesh { data: Vec<u8>, vertices: u64, faces: u64 }
 
 /// Component types as Draco numbers them.
-pub fn stored_as(component: u32) -> u32 {
+fn stored_as(component: u32) -> u32 {
     if component == 5120 { 1 } else if component == 5121 { 2 } else if component == 5122 { 3 } else if component == 5123 { 4 } else if component == 5125 { 6 } else { 9 }
 }
 
-/// Integers as they are.
-pub fn plain(role: Role, component: u32, size: u64, move values: Vec<i32>) -> Stream {
-    Stream { role, coding: .Plain, stored: stored_as(component), size, wide: size, values: move values, low: [0.0f32; 4], range: 0.0, bits: 0 }
+/// An attribute with integers, stored without loss, such as joints. `component` as in glTF
+pub fn integer_attribute(role: Role, component: u32, size: u64, move values: Vec<i32>) -> Attribute {
+    Attribute { role, coding: .Plain, stored: stored_as(component), size, wide: size, values: move values, low: [0.0f32; 4], range: 0.0, bits: 0 }
 }
 
-/// Floats on a grid of `bits` bits over the longest side of their box, up to 4 a vertex. None if some are not finite.
+/// An attribute with floats, rounded to `bits` bits along the longest side of its bounding box. None if a value isn't finite
 @overflow(wrap)
-pub fn quantized(role: Role, size: u64, bits: u32, v: [f32]) -> Option<Stream> {
-    let .Some(b) = extent(size, v) else { return .None }
-    .Some(on_grid(role, size, bits, v, b.0, b.1))
+pub fn quantized_attribute(role: Role, size: u64, bits: u32, v: [f32]) -> Option<Attribute> {
+    let .Some(b) = bounds(size, v) else { return .None }
+    .Some(grid_attribute(role, size, bits, v, b.0, b.1))
 }
 
-/// The low corner and the longest side of the box around `v`. None if some values are not finite.
+/// The lowest corner and the longest side of the bounding box. None if a value isn't finite
 @overflow(wrap)
-pub fn extent(size: u64, v: [f32]) -> Option<([f32; 4], f32)> {
+pub fn bounds(size: u64, v: [f32]) -> Option<([f32; 4], f32)> {
     let low = [0.0f32; 4]
     let range: f32 = 0.0
     for c in 0..size {
@@ -55,9 +56,9 @@ pub fn extent(size: u64, v: [f32]) -> Option<([f32; 4], f32)> {
     .Some((low, if range == 0.0 { 1.0 } else { range }))
 }
 
-/// Floats on a grid of `bits` bits that starts at `low` and is `range` wide.
+/// Like `quantized_attribute`, with a grid that starts at `low` and is `range` wide. Meshes that share a grid fit together without gaps
 @overflow(wrap)
-pub fn on_grid(role: Role, size: u64, bits: u32, v: [f32], low: [f32; 4], range: f32) -> Stream {
+pub fn grid_attribute(role: Role, size: u64, bits: u32, v: [f32], low: [f32; 4], range: f32) -> Attribute {
     let scale = ((1u32 << bits) - 1).to_f32() / range
     let values: Vec<i32> = Vec.filled(v.len(), 0i32)
     let c: u64 = 0
@@ -66,12 +67,12 @@ pub fn on_grid(role: Role, size: u64, bits: u32, v: [f32], low: [f32; 4], range:
         c += 1
         if c == size { c = 0 }
     }
-    Stream { role, coding: .Quantized, stored: 9, size, wide: size, values: move values, low, range, bits }
+    Attribute { role, coding: .Quantized, stored: 9, size, wide: size, values: move values, low, range, bits }
 }
 
-/// Unit vectors folded onto a square, `bits` bits a side.
+/// Normals as directions on an octahedron, with `bits` bits for each of two numbers
 @overflow(wrap)
-pub fn octahedral(bits: u32, v: [f32]) -> Option<Stream> {
+pub fn octahedral_attribute(bits: u32, v: [f32]) -> Option<Attribute> {
     let n = v.len() / 3
     let most = (1u32 << bits).to_i32() - 2
     let half = most / 2
@@ -103,7 +104,7 @@ pub fn octahedral(bits: u32, v: [f32]) -> Option<Stream> {
         values[i * 2] = s
         values[i * 2 + 1] = t
     }
-    .Some(Stream { role: .Normal, coding: .Octahedral, stored: 9, size: 2, wide: 3, values: move values, low: [0.0f32; 4], range: 0.0, bits })
+    .Some(Attribute { role: .Normal, coding: .Octahedral, stored: 9, size: 2, wide: 3, values: move values, low: [0.0f32; 4], range: 0.0, bits })
 }
 
 /// Which corner faces each corner across its edge, and the vertex at each corner.
@@ -111,7 +112,7 @@ priv struct Surface { vertex: Vec<u32>, across: Vec<u32>, faces: u64, vertices: 
 
 /// One number for each different vertex among those `indices` name, and for each of these a vertex that has it.
 @overflow(wrap)
-priv fn welded(streams: Vec<Stream>, indices: [u32], count: u64, mut at: Vec<u32>) -> Vec<u32> {
+priv fn welded(streams: Vec<Attribute>, indices: [u32], count: u64, mut at: Vec<u32>) -> Vec<u32> {
     let slots: u64 = 16
     while slots < count * 2 { slots *= 2 }
     let table: Vec<u32> = Vec.filled(slots, NONE)
@@ -137,7 +138,7 @@ priv fn welded(streams: Vec<Stream>, indices: [u32], count: u64, mut at: Vec<u32
 
 @inline(always)
 @overflow(wrap)
-priv fn same_vertex(streams: Vec<Stream>, a: u64, b: u64) -> bool {
+priv fn same_vertex(streams: Vec<Attribute>, a: u64, b: u64) -> bool {
     for s in streams { for c in 0..s.size { if s.values[a * s.size + c] != s.values[b * s.size + c] { return false } } }
     true
 }
@@ -622,7 +623,7 @@ priv fn guesses_of(n: Surface, order: [u32]) -> Vec<u32> {
 /// Steps from a guess to each vertex, wrapped into the range that the values span. The guess is the vertex before or the one that the triangles next to it suggest,
 /// whatever takes less.
 @overflow(wrap)
-priv fn put_steps(mut out: std.bytes.Bytes, s: Stream, order: [u32], guesses: [u32]) {
+priv fn put_steps(mut out: std.bytes.Bytes, s: Attribute, order: [u32], guesses: [u32]) {
     let n = order.len()
     let v: Vec<i32> = Vec.with_capacity<i32>(n * s.size)
     for o in order { for c in 0..s.size { v.push(s.values[o.to_u64() * s.size + c]) } }
@@ -660,7 +661,7 @@ priv fn put_steps(mut out: std.bytes.Bytes, s: Stream, order: [u32], guesses: [u
 
 /// Steps between directions, turned so that the one before is always near the same corner.
 @overflow(wrap)
-priv fn put_turns(mut out: std.bytes.Bytes, s: Stream, order: [u32]) {
+priv fn put_turns(mut out: std.bytes.Bytes, s: Attribute, order: [u32]) {
     let full = (1u32 << s.bits).to_i32() - 1
     let half = (full - 1) / 2
     let symbols: Vec<u32> = Vec.filled(order.len() * 2, 0u32)
@@ -702,9 +703,9 @@ priv fn put_turns(mut out: std.bytes.Bytes, s: Stream, order: [u32]) {
     out.push_u32_le(half.to_u32())
 }
 
-/// Triangles and their vertex attributes as a Draco file. None if no triangle has three different corners.
+/// Encodes triangles and their attributes as a Draco file. `count` is the number of vertices. None if no triangle has three different corners
 @overflow(wrap)
-pub fn pack(streams: Vec<Stream>, indices: [u32], count: u64) -> Option<Packed> {
+pub fn encode(streams: Vec<Attribute>, indices: [u32], count: u64) -> Option<EncodedMesh> {
     let at: Vec<u32> = Vec.with_capacity<u32>(indices.len())
     let origin = welded(streams, indices, count, mut at)
     let n = surface_of(at, origin.len(), mut origin)
@@ -753,7 +754,7 @@ pub fn pack(streams: Vec<Stream>, indices: [u32], count: u64) -> Option<Packed> 
         }
         if !(s.coding is .Plain) { out.push_byte(s.bits.to_u8()) }
     }
-    .Some(Packed { data: std.bytes.Bytes.into_vec(move out), vertices: order.len(), faces: n.faces })
+    .Some(EncodedMesh { data: std.bytes.Bytes.into_vec(move out), vertices: order.len(), faces: n.faces })
 }
 
 /// Bits, lowest first

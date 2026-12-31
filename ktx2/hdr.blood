@@ -9,7 +9,7 @@ priv fn save_two(mut d: [u8], at: u64, b: Two) { std.bytes.store_u64_le_slice(mu
 
 /// `n` blocks of ASTC HDR as BC6H
 @overflow(wrap)
-pub fn astc_to_bc6h(src: [u8], n: u64, mut out: [u8], at: u64) { for i in 0..n { save_two(mut out, at + i * 16, astc_to_bc6h_block(load_two(src, i * 16))) } }
+fn astc_to_bc6h(src: [u8], n: u64, mut out: [u8], at: u64) { for i in 0..n { save_two(mut out, at + i * 16, astc_to_bc6h_block(load_two(src, i * 16))) } }
 
 /// The bits of half floats of all pixels of a block, by channel. kind: ASTC_HDR, BC6H or BC6H_SIGNED
 @inline(always)

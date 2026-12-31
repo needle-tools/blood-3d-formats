@@ -1,20 +1,20 @@
 namespace gltf_validate.validate_tests
 
 /// All issues of a file as "CODE /pointer", one behind the other
-priv fn found(file: [u8], sides: [gltf.Side]) -> str {
+priv fn found(file: [u8], sides: [gltf.ExternalFile]) -> str {
     let o = ""
-    for x in gltf_validate.validate(file, sides, gltf_validate.How {}).issues { let at = if x.offset is .Some(n) { "@$n" } else { x.pointer.clone() }; o = if o.is_empty() { "${x.code} $at" } else { "$o, ${x.code} $at" } }
+    for x in gltf_validate.validate(file, sides, gltf_validate.Options {}).issues { let at = if x.offset is .Some(n) { "@$n" } else { x.pointer.clone() }; o = if o.is_empty() { "${x.code} $at" } else { "$o, ${x.code} $at" } }
     o
 }
 /// The same for what comes after the asset in the JSON
 priv fn json(rest: str) -> str { found(std.bytes.of_str("{\"asset\":{\"version\":\"2.0\"}$rest}"), []) }
-/// A GLB with a triangle: positions, then three indices. `last` is the third index, `more` goes to the end of the JSON
+/// A GLB with a triangle: positions, then three indices. `last` is the third index, `untyped` goes to the end of the JSON
 priv fn triangle(last: u8, more: str) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] { b.push_u32_le(f.to_bits()) }
     b.push_bytes([0u8, 1, last, 0])
     let text = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":40}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36,\"target\":34962},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":4,\"target\":34963}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},{\"bufferView\":1,\"componentType\":5121,\"count\":3,\"type\":\"SCALAR\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}],\"nodes\":[{\"mesh\":0}],\"scenes\":[{\"nodes\":[0]}]$more}"
-    gltf.joined(text, b.view_of())
+    gltf.join_glb(text, b.view_of())
 }
 
 test "a good file has no issues" {
@@ -56,19 +56,19 @@ test "files next to a .gltf" {
     let rest = ",\"buffers\":[{\"byteLength\":4,\"uri\":\"a.bin\"}]"
     assert json(rest) == "UNUSED_OBJECT /buffers/0, IO_ERROR /buffers/0/uri"
     let file = std.bytes.of_str("{\"asset\":{\"version\":\"2.0\"}$rest}")
-    assert found(file, [gltf.Side { uri: "a.bin", data: [1, 2, 3, 4] }]) == "UNUSED_OBJECT /buffers/0"
-    assert found(file, [gltf.Side { uri: "a.bin", data: [1, 2] }]) == "UNUSED_OBJECT /buffers/0, BUFFER_BYTE_LENGTH_MISMATCH /buffers/0"
-    assert gltf_validate.validate(file, [], gltf_validate.How { missing: false, ignore: ["UNUSED_OBJECT"] }).total() == 0
+    assert found(file, [gltf.ExternalFile { uri: "a.bin", data: [1, 2, 3, 4] }]) == "UNUSED_OBJECT /buffers/0"
+    assert found(file, [gltf.ExternalFile { uri: "a.bin", data: [1, 2] }]) == "UNUSED_OBJECT /buffers/0, BUFFER_BYTE_LENGTH_MISMATCH /buffers/0"
+    assert gltf_validate.validate(file, [], gltf_validate.Options { report_missing: false, ignore: ["UNUSED_OBJECT"] }).total() == 0
 }
 test "a GLB that ends anywhere" {
     let all = triangle(2, "")
-    for n in 1..all.len() { assert gltf_validate.validate(all.view_of()[..n], [], gltf_validate.How {}).total() > 0 }
+    for n in 1..all.len() { assert gltf_validate.validate(all.view_of()[..n], [], gltf_validate.Options {}).total() > 0 }
     all.push(0)
     assert found(all, []) == "GLB_EXTRA_DATA @${all.len() - 1}"
 }
 test "the list has a limit, the numbers don't" {
-    let r = gltf_validate.validate(std.bytes.of_str("{\"a\":1,\"b\":1,\"c\":1}"), [], gltf_validate.How { most: 2 })
-    assert r.issues.len() == 2 && r.errors == 1 && r.warnings == 3 && r.cut()
+    let r = gltf_validate.validate(std.bytes.of_str("{\"a\":1,\"b\":1,\"c\":1}"), [], gltf_validate.Options { max_issues: 2 })
+    assert r.issues.len() == 2 && r.errors == 1 && r.warnings == 3 && r.is_truncated()
     assert r.issues[0].severity.name() == "error" && r.issues[1].severity.name() == "warning"
 }
 priv fn aimed(p: str) -> str { json(",\"extensionsUsed\":[\"KHR_animation_pointer\"],\"materials\":[{}],\"nodes\":[{\"extras\":{}}],\"accessors\":[{\"componentType\":5126,\"count\":1,\"type\":\"SCALAR\",\"min\":[0],\"max\":[0]},{\"componentType\":5126,\"count\":1,\"type\":\"VEC3\"}],\"animations\":[{\"samplers\":[{\"input\":0,\"output\":1}],\"channels\":[{\"sampler\":0,\"target\":{\"path\":\"pointer\",\"extensions\":{\"KHR_animation_pointer\":{\"pointer\":\"$p\"}}}}]}]") }

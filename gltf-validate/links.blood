@@ -151,7 +151,7 @@ priv fn accessors(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
     for i in 0..m.accessors.len() {
         let (v, a) = (item(all, i), m.accessors[i])
         let was = c.enter_at(i)
-        let size = a.component.size()
+        let size = a.component.byte_len()
         if a.normalized && !(a.component is .I8 | .U8 | .I16 | .U16 | .Other { .. }) { let at = c.enter("normalized"); c.note("ACCESSOR_NORMALIZED_INVALID", "Only numbers with 1 or 2 bytes can be normalized"); c.leave(at) }
         aligned(mut c, a.from, size)
         if a.columns > 1 && a.from != NONE && a.from % 4 != 0 { let at = c.enter("byteOffset"); c.note("ACCESSOR_MATRIX_ALIGNMENT", "Matrices have to begin at a multiple of 4"); c.leave(at) }
@@ -168,7 +168,7 @@ priv fn accessors(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
             let at = c.enter("sparse")
             if a.count != NONE && s.count > a.count { let _ = c.enter("count"); c.note("ACCESSOR_SPARSE_COUNT_OUT_OF_RANGE", "There are ${s.count} new elements, but only ${a.count} in the accessor"); c.leave(at); let _ = c.enter("sparse"); a.good = false }
             for k in 0..2u64 {
-                let (p, one) = if k == 0 { (s.indices, s.component.size()) } else { (s.values, size) }
+                let (p, one) = if k == 0 { (s.indices, s.component.byte_len()) } else { (s.values, size) }
                 let (long, wide) = if k == 0 { (one, one) } else { (last, each) }
                 let here = c.enter(if k == 0 { "indices" } else { "values" })
                 aligned(mut c, p.from, one)

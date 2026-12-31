@@ -25,10 +25,10 @@ priv fn sample(kind: u64, n: u64, seed: u64) -> Vec<u8> {
 test "what is packed comes back, here and in Blood's own decoder" { provide { std.tasks.PoolTasks } {
     for kind in 0..8u64 { for n in [0u64, 1, 2, 3, 4, 7, 31, 32, 33, 64, 300, 1023, 1024, 5000, 16384, 70000, 131072, 131073, 600000] {
         let d = sample(kind, n, kind * 100 + n)
-        let packed = blood_zstd.zstd(d)
+        let packed = blood_zstd.compress(d)
         let out: Vec<u8> = Vec.filled(n + 64, 0u8)
-        let z = blood_zstd.new_zstd()
-        assert blood_zstd.unzstd(mut z, packed, mut out, n)
+        let z = blood_zstd.new_decoder()
+        assert blood_zstd.decompress_into(mut z, packed, mut out, n)
         out.truncate(n)
         assert out == d
         assert std.compress.zstd.decompress(packed, n)? == d
@@ -37,13 +37,13 @@ test "what is packed comes back, here and in Blood's own decoder" { provide { st
 
 test "blocks of 16 bytes take less than with a simple encoder" { provide { std.tasks.PoolTasks } {
     let d = sample(3, 300000, 5)
-    assert blood_zstd.zstd(d).len() < std.compress.zstd.compress(d).len()
+    assert blood_zstd.compress(d).len() < std.compress.zstd.compress(d).len()
 } }
 
 test "damaged data is refused or gives something of the right size" { provide { std.tasks.PoolTasks } {
-    let packed = blood_zstd.zstd(sample(5, 5000, 1))
+    let packed = blood_zstd.compress(sample(5, 5000, 1))
     let out: Vec<u8> = Vec.filled(5064, 0u8)
-    let z = blood_zstd.new_zstd()
-    for n in 0..packed.len() { assert !blood_zstd.unzstd(mut z, packed[0..n], mut out, 5000) }
-    for i in 0..packed.len() { packed[i] = packed[i] ^ 0x55u8; let _ = blood_zstd.unzstd(mut z, packed, mut out, 5000); packed[i] = packed[i] ^ 0x55u8 }
+    let z = blood_zstd.new_decoder()
+    for n in 0..packed.len() { assert !blood_zstd.decompress_into(mut z, packed[0..n], mut out, 5000) }
+    for i in 0..packed.len() { packed[i] = packed[i] ^ 0x55u8; let _ = blood_zstd.decompress_into(mut z, packed, mut out, 5000); packed[i] = packed[i] ^ 0x55u8 }
 } }

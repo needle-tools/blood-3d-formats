@@ -4,21 +4,21 @@ namespace blood_splats
 /// The splats of one primitive. first: its first splat in base, more: the first word of its spherical harmonics. low, high: the box around what can be seen of it
 @derive(Copy)
 pub struct Cloud { first: u64, more: u64, count: u64, degree: u32, low: [f32; 3], high: [f32; 3] }
-/// All splats of a file, see pack.blood. clouds: one for each row of the plan; those with the same data share it
+/// All splats of a file, see pack.blood. clouds: one for each splat primitive of the GPU scene; those with the same data share it
 pub struct Splats { base: Vec<u32>, more: Vec<u32>, clouds: Vec<Cloud> }
 
 /// Which clouds a picture has. words: the table for the shaders, see splats-shader.js. linear: all colours are, mixed: some are. near, far: between which distances everything lies
-pub struct Table { words: Vec<u32>, places: u64, blocks: u64, eye: Eye, linear: bool, mixed: bool, priv near: f32, priv far: f32, priv plain: bool }
+pub struct Table { words: Vec<u32>, places: u64, blocks: u64, eye: View, linear: bool, mixed: bool, priv near: f32, priv far: f32, priv plain: bool }
 
-/// Not more splats than this in a picture, because a shader has 24 bits for one
-pub const MOST: u64 = 16777216
-/// Words of a cloud in the plan, see CLOUD in plan.blood
+/// The most splats in one picture: a shader has 24 bits for their index
+pub const MAX_SPLATS: u64 = 16777216
+/// Words of a cloud in the GPU scene, see SPLATS_WORDS in gpu_scene.blood
 priv const ROW: u64 = 88
 
 /// An empty table for a picture. clip: from the world to the picture, at: where the camera is
-pub fn Table.new(clip: [f32; 16], at: [f32; 3]) -> Table { Table { words: [], places: 0, blocks: 0, eye: Eye { clip, at, nearest: 0, shift: 0 }, linear: false, mixed: false, near: f32.INFINITY, far: 0.0, plain: false } }
+pub fn Table.new(clip: [f32; 16], at: [f32; 3]) -> Table { Table { words: [], places: 0, blocks: 0, eye: View { clip, at, nearest: 0, shift: 0 }, linear: false, mixed: false, near: f32.INFINITY, far: 0.0, plain: false } }
 
-/// Adds the clouds of a model. p: its plan, at: the same with the places to use. first, more: where its splats start among those of all models
+/// Adds the clouds of a model. p: its GPU scene, at: the same with the places to use. first, more: where its splats start among those of all models
 @overflow(wrap)
 pub fn Table.add(mut t: Table, p: [u32], at: [u32], clouds: [Cloud], first: u64, more: u64) {
     for i in 0..clouds.len() {
@@ -32,18 +32,18 @@ pub fn Table.add(mut t: Table, p: [u32], at: [u32], clouds: [Cloud], first: u64,
             for q in 0..16u64 { m[q] = f32.from_bits(at[a + q]) }
             let size = [long(m[0], m[1], m[2]), long(m[4], m[5], m[6]), long(m[8], m[9], m[10])]
             let all = long(size[0], size[1], size[2])
-            let n = (c.count + BLOCK - 1) / BLOCK
-            if !(all > 0.0 && all < f32.INFINITY) || (t.blocks + n) * BLOCK > MOST { continue }
+            let n = (c.count + SPLATS_PER_BLOCK - 1) / SPLATS_PER_BLOCK
+            if !(all > 0.0 && all < f32.INFINITY) || (t.blocks + n) * SPLATS_PER_BLOCK > MAX_SPLATS { continue }
             let row = [0u32; 32]
             for y in 0..3u64 { for x in 0..4u64 { row[y * 4 + x] = m[x * 4 + y].to_bits() } }
             for x in 0..3u64 { for y in 0..3u64 { row[12 + x * 3 + y] = (if size[x] > 0.0 { m[x * 4 + y] / size[x] } else { 0.0f32 }).to_bits() } }
             row[21] = (first + c.first).to_u32()
             row[22] = (more + c.more).to_u32()
             row[23] = p[r + 2] & 7
-            row[24] = (t.blocks * BLOCK).to_u32()
+            row[24] = (t.blocks * SPLATS_PER_BLOCK).to_u32()
             row[25] = c.count.to_u32()
             row[26] = all.to_bits()
-            for q in 0..PLACE { t.words.push(row[q]) }
+            for q in 0..TABLE_WORDS { t.words.push(row[q]) }
             t.places += 1
             t.blocks += n
             if (p[r + 2] & 1) != 0 { t.linear = true } else { t.plain = true }
@@ -65,7 +65,7 @@ pub fn Table.add(mut t: Table, p: [u32], at: [u32], clouds: [Cloud], first: u64,
 pub fn Table.done(mut t: Table) {
     t.mixed = t.linear && t.plain
     t.linear = t.linear && !t.plain
-    for i in 0..t.places { for _ in 0..(t.words[i * PLACE + 25].to_u64() + BLOCK - 1) / BLOCK { t.words.push(i.to_u32()) } }
+    for i in 0..t.places { for _ in 0..(t.words[i * TABLE_WORDS + 25].to_u64() + SPLATS_PER_BLOCK - 1) / SPLATS_PER_BLOCK { t.words.push(i.to_u32()) } }
     let least = if t.near > t.far * 0.000001 { t.near } else { t.far * 0.000001 }
     t.eye.nearest = least.to_bits()
     let range = t.far.to_bits() - t.eye.nearest
@@ -73,14 +73,14 @@ pub fn Table.done(mut t: Table) {
     while t.eye.shift < 31 && (range >> t.eye.shift) > 65535 { t.eye.shift += 1 }
 }
 
-/// A linear colour as sRGB
-pub fn coded(x: f32) -> f32 { if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.pow(1.0 / 2.4) - 0.055 } }
-/// An sRGB colour as linear light
-pub fn plain(x: f32) -> f32 { if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) } }
+/// One channel from linear light to sRGB
+pub fn linear_to_srgb(x: f32) -> f32 { if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.pow(1.0 / 2.4) - 0.055 } }
+/// One channel from sRGB to linear light
+pub fn srgb_to_linear(x: f32) -> f32 { if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) } }
 
-/// What the spherical harmonics add to a colour in direction v, which is one of the cloud
+/// What the spherical harmonics add to the color of a splat, seen in direction `v` of its cloud
 @overflow(wrap)
-pub fn harmonics(w: [u32], degree: u32, v: [f32; 3]) -> [f32; 3] {
+pub fn evaluate_harmonics(w: [u32], degree: u32, v: [f32; 3]) -> [f32; 3] {
     let (x, y, z) = (v[0], v[1], v[2])
     let (xx, yy, zz) = (x * x, y * y, z * z)
     let f = [0.0f32; 16]
@@ -117,6 +117,6 @@ pub fn harmonics(w: [u32], degree: u32, v: [f32; 3]) -> [f32; 3] {
         green = std.simd.f32x4.fma(part[1], g, green)
         blue = std.simd.f32x4.fma(part[2], g, blue)
     }
-    let scale = from_half(w[w.len() - 1] >> 16) * (1.0 / 127.0 / 16777216.0)
+    let scale = half_to_f32(w[w.len() - 1] >> 16) * (1.0 / 127.0 / 16777216.0)
     [std.simd.f32x4.reduce_add(red) * scale, std.simd.f32x4.reduce_add(green) * scale, std.simd.f32x4.reduce_add(blue) * scale]
 }

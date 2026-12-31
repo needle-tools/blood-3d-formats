@@ -1,18 +1,18 @@
 /// glTF files as typed data: `open` one, change it, and get a file again from `glb`. The types come from the JSON schemas of Khronos, see tools/types.mjs
 namespace gltf
 
-/// why: what's wrong, after a JSON pointer to where it is
-pub struct Bad { why: str }
+/// Why a file can't be read. `why` starts with a JSON pointer to the place, such as /meshes/0
+pub struct Error { why: str }
 
-/// Something that no type here covers: a key of an object, such as "extras", or an extension
-@derive(Copy, Eq) pub enum Place { Key, Extension }
-pub struct Extra { place: Place, name: str, value: std.json.Value }
+/// Something that no type here covers. It keeps its JSON and is written again unchanged
+@derive(Copy, Eq) pub enum UntypedKind { Key, Extension }
+pub struct Untyped { place: UntypedKind, name: str, value: std.json.Value }
 
-/// A file that the model refers to, with its address as the model has it
-pub struct Side { uri: str, data: Vec<u8> }
+/// A buffer or image that a .gltf refers to. `uri` as the .gltf spells it
+pub struct ExternalFile { uri: str, data: Vec<u8> }
 
-/// The value of `name` among what the types don't cover
-pub fn extra(more: Vec<Extra>, place: Place, name: str) -> Option<view std.json.Value> from { more } {
+/// The JSON of an unknown key or extension with this name
+pub fn find_untyped(more: Vec<Untyped>, place: UntypedKind, name: str) -> Option<view std.json.Value> from { more } {
     for i in 0..more.len() { if more[i].place == place && more[i].name == name { return .Some(more[i].value) } }
     .None
 }
@@ -53,7 +53,7 @@ priv fn read_map<T>(v: std.json.Value, mut why: str, read: fn(std.json.Value, mu
 @inline(never) priv fn quoted(mut o: std.bytes.Bytes, s: str) { o.push_str(std.json.encode(s)) }
 @inline(never) priv fn put(mut o: std.bytes.Bytes, s: str) { o.push_str(s) }
 @inline(never) priv fn put_whole(mut o: std.bytes.Bytes, x: u64) { o.push_str("$x") }
-@inline(never) priv fn kept(place: Place, v: std.json.Value, i: u64) -> Extra { if v is .Object { keys, values } { Extra { place, name: keys[i].clone(), value: values[i].clone() } } else { Extra { place, name: "", value: .Null } } }
+@inline(never) priv fn kept(place: UntypedKind, v: std.json.Value, i: u64) -> Untyped { if v is .Object { keys, values } { Untyped { place, name: keys[i].clone(), value: values[i].clone() } } else { Untyped { place, name: "", value: .Null } } }
 /// JSON has no NaN and no infinity. They become 0
 @inline(never) priv fn put_real(mut o: std.bytes.Bytes, x: f64) {
     if !(x.abs() < f64.INFINITY) { o.push_str("0") } else if x == x.floor() && x.abs() < 1e15 { let n = x.to_i64(); o.push_str("$n") } else { o.push_str("$x") }
@@ -62,7 +62,7 @@ priv fn read_map<T>(v: std.json.Value, mut why: str, read: fn(std.json.Value, mu
 /// The next key of an object that began at `n`
 @inline(never) priv fn key(mut o: std.bytes.Bytes, n: u64, name: str) { if o.len() != n { o.push_str(",") }; o.push_str("\""); o.push_str(name); o.push_str("\":") }
 /// Writes the extensions that have no type. Answers where the inside of "extensions" begins, or 0 if there are none
-@inline(never) priv fn open_extensions(mut o: std.bytes.Bytes, n: u64, more: Vec<Extra>) -> u64 {
+@inline(never) priv fn open_extensions(mut o: std.bytes.Bytes, n: u64, more: Vec<Untyped>) -> u64 {
     let at = 0u64
     for e in more { if e.place == .Extension { extension_key(mut o, n, mut at, e.name); o.push_str(e.value.encode()) } }
     at
@@ -72,12 +72,12 @@ priv fn read_map<T>(v: std.json.Value, mut why: str, read: fn(std.json.Value, mu
     quoted(mut o, name)
     o.push_str(":")
 }
-@inline(never) priv fn put_rest(mut o: std.bytes.Bytes, n: u64, more: Vec<Extra>) { for e in more { if e.place == .Key { if o.len() != n { o.push_str(",") }; quoted(mut o, e.name); o.push_str(":"); o.push_str(e.value.encode()) } } }
+@inline(never) priv fn put_rest(mut o: std.bytes.Bytes, n: u64, more: Vec<Untyped>) { for e in more { if e.place == .Key { if o.len() != n { o.push_str(",") }; quoted(mut o, e.name); o.push_str(":"); o.push_str(e.value.encode()) } } }
 
 // ---- files
 
-/// A GLB from its JSON and its binary chunk
-pub fn joined(json: str, bin: [u8]) -> Vec<u8> {
+/// Makes a GLB from its JSON and its binary chunk
+pub fn join_glb(json: str, bin: [u8]) -> Vec<u8> {
     let (a, b) = ((json.len() + 3) / 4 * 4, (bin.len() + 3) / 4 * 4)
     let out = std.bytes.Bytes.with_capacity(a + b + 28)
     out.push_str("glTF")
@@ -94,40 +94,40 @@ pub fn joined(json: str, bin: [u8]) -> Vec<u8> {
 }
 priv fn pad4(mut out: std.bytes.Bytes, fill: u8) { while out.len() & 3 != 0 { out.push_byte(fill) } }
 
-/// The JSON and the binary chunk of a GLB, or all of a .gltf as JSON
+/// Splits a GLB into its JSON and its binary chunk. A .gltf is returned whole, with an empty chunk
 @overflow(wrap)
-pub fn chunks(file: [u8]) -> ([u8], [u8]) fails { Bad } {
+pub fn split_glb(file: [u8]) -> ([u8], [u8]) fails { Error } {
     if file.len() < 4 || std.bytes.load_u32_le(file, 0) != 0x46546c67 {
         // Some programs put a byte order mark first
         if file.len() > 3 { if file[0] == 0xefu8 && file[1] == 0xbbu8 && file[2] == 0xbfu8 { return (file[3..], file[0..0]) } }
         return (file, file[0..0])
     }
-    if file.len() < 20 { fail Bad { why: "the GLB is cut short" } }
-    if std.bytes.load_u32_le(file, 4) != 2 { fail Bad { why: "only version 2 of GLB can be read" } }
+    if file.len() < 20 { fail Error { why: "the GLB is cut short" } }
+    if std.bytes.load_u32_le(file, 4) != 2 { fail Error { why: "only version 2 of GLB can be read" } }
     let size = std.bytes.load_u32_le(file, 12).to_u64()
-    if size > file.len() - 20 || std.bytes.load_u32_le(file, 16) != 0x4e4f534a { fail Bad { why: "the GLB has no JSON where it should be" } }
+    if size > file.len() - 20 || std.bytes.load_u32_le(file, 16) != 0x4e4f534a { fail Error { why: "the GLB has no JSON where it should be" } }
     let next = 20 + (size + 3) / 4 * 4
     if next + 8 > file.len() || std.bytes.load_u32_le(file, next + 4) != 0x004e4942 { return (file[20..20 + size], file[0..0]) }
     let more = std.bytes.load_u32_le(file, next).to_u64()
-    if more > file.len() - next - 8 { fail Bad { why: "the GLB is cut short" } }
+    if more > file.len() - next - 8 { fail Error { why: "the GLB is cut short" } }
     (file[20..20 + size], file[next + 8..next + 8 + more])
 }
 
 priv fn small(b: [u8]) -> str { let o: Vec<u8> = [if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x } for x in b]; str.from_utf8_lossy(o) }
-/// Does the address itself hold the data?
-pub fn is_inline(uri: str) -> bool { let b = std.bytes.of_str(uri); b.len() > 4 && small(b[..5]) == "data:" }
-/// What a data: address holds
-pub fn inline_data(uri: str) -> Option<Vec<u8>> {
+/// Whether this is a `data:` URI, which holds the data itself
+pub fn is_data_uri(uri: str) -> bool { let b = std.bytes.of_str(uri); b.len() > 4 && small(b[..5]) == "data:" }
+/// Decodes the content of a `data:` URI. None if it is something else, or damaged
+pub fn decode_data_uri(uri: str) -> Option<Vec<u8>> {
     let b = std.bytes.of_str(uri)
     let comma: u64 = 0
     while comma < b.len() && b[comma] != 44u8 { comma += 1 }
-    if !is_inline(uri) || comma == b.len() { return .None }
+    if !is_data_uri(uri) || comma == b.len() { return .None }
     let coded = small(b[..comma]).ends_with(";base64")
     try { .Some(if coded { std.enc.base64_decode_vec_with(b[comma + 1..], .Standard, .Lenient)? } else { std.enc.percent_decode_bytes(b[comma + 1..])? }) } catch { _ => .None }
 }
-priv fn put_side(mut to: std.bytes.Bytes, uri: str, sides: [Side]) -> Option<u64> {
-    if inline_data(uri) is .Some(d) { let n = d.len(); to.push_bytes(d); return .Some(n) }
-    for s in sides { if s.uri == uri { to.push_bytes(s.data); return .Some(s.data.len()) } }
+priv fn put_side(mut to: std.bytes.Bytes, uri: str, external: [ExternalFile]) -> Option<u64> {
+    if decode_data_uri(uri) is .Some(d) { let n = d.len(); to.push_bytes(d); return .Some(n) }
+    for s in external { if s.uri == uri { to.push_bytes(s.data); return .Some(s.data.len()) } }
     .None
 }
 /// Whether one of the brands in `ftyp` is AVIF's
@@ -137,23 +137,23 @@ priv fn avif(d: [u8]) -> bool {
     while at + 4 <= end { let k = std.bytes.load_u32_le(d, at); if at != 12 && (k == 0x66697661 || k == 0x73697661) { return true }; at += 4 }
     false
 }
-/// What kind of picture this is, by its first bytes. Empty if it's none that glTF has
-pub fn mime_of(d: [u8]) -> str {
+/// The MIME type of an image, by its first bytes. Empty if glTF doesn't support the format
+pub fn image_mime_type(d: [u8]) -> str {
     if d.len() < 12 { return "" }
     let first = std.bytes.load_u32_le(d, 0)
     if first == 0x474e5089 { "image/png" } else if first & 0xffffff == 0xffd8ff { "image/jpeg" } else if first == 0x46464952 && std.bytes.load_u32_le(d, 8) == 0x50424557 { "image/webp" } else if first == 0x58544bab { "image/ktx2" } else if std.bytes.load_u32_le(d, 4) == 0x70797466 && avif(d) { "image/avif" } else { "" }
 }
 
-/// The document of a file alone, without its data: buffers and buffer views stay as the file has them
-pub fn read(json: [u8]) -> Gltf fails { Bad } {
-    let doc = try { std.json.Value.parse_bytes(json)? } catch { std.json.Bad { .. } => { fail Bad { why: "the JSON can't be read" } } }
+/// Parses the JSON of a glTF file. `bin` stays empty, and buffers and buffer views stay as they are in the JSON. For whole files, see `open`
+pub fn parse(json: [u8]) -> Gltf fails { Error } {
+    let doc = try { std.json.Value.parse_bytes(json)? } catch { std.json.Bad { .. } => { fail Error { why: "the JSON can't be read" } } }
     let why = ""
     let g = read_gltf(doc, mut why)
-    if why.len() > 0 { fail Bad { why } }
+    if why.len() > 0 { fail Error { why } }
     g
 }
-/// The document as JSON
-pub fn Gltf.json(g: Gltf) -> str { let o = std.bytes.Bytes.with_capacity(65536); put_gltf(mut o, g); str.from_utf8_lossy(o.view_of()) }
+/// The model as JSON, without its binary data
+pub fn Gltf.to_json(g: Gltf) -> str { let o = std.bytes.Bytes.with_capacity(65536); put_gltf(mut o, g); str.from_utf8_lossy(o.view_of()) }
 
 /// The two meshopt extensions say the same
 @derive(Copy) priv struct Packed { buffer: u64, from: u64, size: u64 }
@@ -167,12 +167,11 @@ priv fn repack(mut v: BufferView, buffer: u64, from: u64) {
     if move std.mem.take(mut v.khr_meshopt_compression) is .Some(e) { let x = move e; x.buffer = BufferId { at: buffer }; x.byte_offset = from; v.khr_meshopt_compression = .Some(move x) }
 }
 
-/// Opens a .glb or a .gltf. `sides` has the files that it refers to. All data goes into `bin`, and buffer views have their place there. Buffers have to be there. Pictures that
-/// aren't there keep their address.
+/// Opens a .glb or .gltf with its binary data. `external` has the buffers and images that a .gltf refers to. All data moves into `bin`, and buffer views point there. A missing buffer is an error; a missing image keeps its URI, with a note in `notes`.
 @overflow(wrap)
-pub fn open(file: [u8], sides: [Side]) -> Gltf fails { Bad } {
-    let (text, chunk) = chunks(file)?
-    let g = read(text)?
+pub fn open(file: [u8], external: [ExternalFile]) -> Gltf fails { Error } {
+    let (text, chunk) = split_glb(file)?
+    let g = parse(text)?
     let bin = std.bytes.Bytes.with_capacity(chunk.len() + 1024)
     // Where each buffer begins, and how long it is. Those that only say how large compressed streams get have nothing
     let starts: Vec<(u64, u64)> = []
@@ -180,18 +179,18 @@ pub fn open(file: [u8], sides: [Side]) -> Gltf fails { Bad } {
         pad4(mut bin, 0u8)
         let (from, size, have) = (bin.len(), g.buffers[i].byte_length, 0u64)
         if g.buffers[i].uri.len() > 0 {
-            let .Some(n) = put_side(mut bin, g.buffers[i].uri, sides) else { fail Bad { why: "/buffers/$i: its file isn't there" } }
+            let .Some(n) = put_side(mut bin, g.buffers[i].uri, external) else { fail Error { why: "/buffers/$i: its file isn't there" } }
             have = n
         } else if i == 0 && chunk.len() > 0 { bin.push_bytes(chunk); have = chunk.len() }
         else if g.buffers[i].ext_meshopt_compression is .Some(_) || g.buffers[i].khr_meshopt_compression is .Some(_) { starts.push((from, 0)); continue }
-        if have < size { fail Bad { why: "/buffers/$i: its file is shorter than it says" } }
+        if have < size { fail Error { why: "/buffers/$i: its file is shorter than it says" } }
         starts.push((from, size))
     }
     for i in 0..g.buffer_views.len() {
         let packed = packed_of(g.buffer_views[i])
         let p = packed ?? Packed { buffer: g.buffer_views[i].buffer.at, from: g.buffer_views[i].byte_offset, size: g.buffer_views[i].byte_length }
-        if p.buffer >= starts.len() { fail Bad { why: "/bufferViews/$i/buffer: there's no such buffer" } }
-        if p.from > starts[p.buffer].1 || p.size > starts[p.buffer].1 - p.from { fail Bad { why: "/bufferViews/$i: lies outside of its buffer" } }
+        if p.buffer >= starts.len() { fail Error { why: "/bufferViews/$i/buffer: there's no such buffer" } }
+        if p.from > starts[p.buffer].1 || p.size > starts[p.buffer].1 - p.from { fail Error { why: "/bufferViews/$i: lies outside of its buffer" } }
         let to = starts[p.buffer].0 + p.from
         if packed is .Some(_) { repack(mut g.buffer_views[i], 0, to) } else { g.buffer_views[i].buffer = BufferId { at: 0 }; g.buffer_views[i].byte_offset = to }
     }
@@ -199,8 +198,8 @@ pub fn open(file: [u8], sides: [Side]) -> Gltf fails { Bad } {
         if g.images[i].uri.len() == 0 { continue }
         pad4(mut bin, 0u8)
         let from = bin.len()
-        let .Some(size) = put_side(mut bin, g.images[i].uri, sides) else { g.notes.push("/images/$i keeps its address: its file isn't there"); continue }
-        let mime = mime_of(bin.view_of()[from..])
+        let .Some(size) = put_side(mut bin, g.images[i].uri, external) else { g.notes.push("/images/$i keeps its address: its file isn't there"); continue }
+        let mime = image_mime_type(bin.view_of()[from..])
         if mime.len() > 0 { g.images[i].mime_type = mime }
         g.images[i].uri = ""
         g.images[i].buffer_view = .Some(BufferViewId { at: g.buffer_views.len() })
@@ -211,15 +210,15 @@ pub fn open(file: [u8], sides: [Side]) -> Gltf fails { Bad } {
     g
 }
 
-/// The document as JSON, and its data. What nothing refers to is left out of the data
+/// The model as JSON and one binary buffer. Buffer views that nothing refers to are left out
 @overflow(wrap)
-pub fn Gltf.parts(g: Gltf) -> (str, Vec<u8>) {
+pub fn Gltf.to_json_and_bin(g: Gltf) -> (str, Vec<u8>) {
     let d = g.document()
-    let m = Marks.of(g)
+    let m = References.of(g)
     see_all(g, mut m, [.BufferView])
     let whole = m.odd.len() > 0
     let body = std.bytes.Bytes.with_capacity(g.bin.len())
-    let to = Moves.of(g)
+    let to = Renumbering.of(g)
     let (next, later) = (0u64, 0u64)
     for i in 0..d.buffer_views.len() {
         if !whole && !m.used[Kind.BufferView.at()][i] { drop(mut to, .BufferView, i); continue }
@@ -248,67 +247,67 @@ pub fn Gltf.parts(g: Gltf) -> (str, Vec<u8>) {
         let old = d.extensions_used.contains("EXT_meshopt_compression")
         d.buffers.push(if old { Buffer { byte_length: later, ext_meshopt_compression: .Some(ExtMeshoptCompressionBuffer { fallback: true }) } } else { Buffer { byte_length: later, khr_meshopt_compression: .Some(KhrMeshoptCompressionBuffer { fallback: true }) } })
     }
-    (d.json(), std.bytes.Bytes.into_vec(move body))
+    (d.to_json(), std.bytes.Bytes.into_vec(move body))
 }
-/// Puts an extension into the lists of those that the file uses and, if `required`, needs
-pub fn Gltf.declare(mut g: Gltf, name: str, required: bool) {
+/// Adds an extension to `extensionsUsed`, and to `extensionsRequired` if `required`
+pub fn Gltf.declare_extension(mut g: Gltf, name: str, required: bool) {
     if !g.extensions_used.contains(name) { g.extensions_used.push(name.clone()) }
     if required && !g.extensions_required.contains(name) { g.extensions_required.push(name.clone()) }
 }
-/// Takes an extension out of these lists
-pub fn Gltf.forget(mut g: Gltf, name: str) {
+/// Removes an extension from `extensionsUsed` and `extensionsRequired`
+pub fn Gltf.undeclare_extension(mut g: Gltf, name: str) {
     g.extensions_used = [x.clone() for x in g.extensions_used if x != name]
     g.extensions_required = [x.clone() for x in g.extensions_required if x != name]
 }
-/// The model as a GLB
-pub fn Gltf.glb(g: Gltf) -> Vec<u8> { let (json, bin) = g.parts(); joined(json, bin) }
-/// The model as a .gltf and the file with its data, whose address will be `uri`
-pub fn Gltf.gltf(g: Gltf, uri: str) -> (str, Vec<u8>) {
-    let (json, bin) = g.parts()
+/// Writes a GLB
+pub fn Gltf.to_glb(g: Gltf) -> Vec<u8> { let (json, bin) = g.to_json_and_bin(); join_glb(json, bin) }
+/// Writes a .gltf and its buffer. `uri` is the file name of the buffer
+pub fn Gltf.to_gltf(g: Gltf, uri: str) -> (str, Vec<u8>) {
+    let (json, bin) = g.to_json_and_bin()
     if bin.len() == 0 { return (json, bin) }
-    let d = try { read(std.bytes.of_str(json))? } catch { Bad { .. } => { return (json, bin) } }
+    let d = try { parse(std.bytes.of_str(json))? } catch { Error { .. } => { return (json, bin) } }
     d.buffers[0].uri = uri.clone()
-    (d.json(), bin)
+    (d.to_json(), bin)
 }
 
 // ---- what is used, and new numbers
 
-/// No number any more
-pub const GONE: u64 = 0xffffffffffffffff
+/// Stands for an index that no longer exists
+pub const REMOVED: u64 = 0xffffffffffffffff
 
 priv fn among(list: [str], s: str) -> bool { for x in list { if x == s { return true } }; false }
 priv fn asked(list: [Kind], k: Kind) -> bool { for x in list { if x == k { return true } }; false }
 
 /// used: for each kind, whether something refers to it. odd: extensions that aren't known, so nobody can say what they refer to
-pub struct Marks { used: Vec<Vec<bool>>, odd: Vec<str> = [], todo: Vec<(u64, u64)> = [], pointed: Vec<(u64, u64)> = [] }
-pub fn Marks.of(g: Gltf) -> Marks { let used: Vec<Vec<bool>> = []; for k in KINDS { used.push(Vec.filled(g.count(k), false)) }; Marks { used } }
-priv fn see(mut m: Marks, kind: u64, i: u64) { if i < m.used[kind].len() { if !m.used[kind][i] { m.used[kind][i] = true; m.todo.push((kind, i)) } } }
-priv fn strange(mut m: Marks, name: str) { if !m.odd.contains(name) { m.odd.push(name.clone()) } }
-priv fn see_rest(mut m: Marks, more: Vec<Extra>) { for e in more { if e.place == .Extension && !among(PLAIN, e.name) { strange(mut m, e.name) } } }
+struct References { used: Vec<Vec<bool>>, odd: Vec<str> = [], todo: Vec<(u64, u64)> = [], pointed: Vec<(u64, u64)> = [] }
+fn References.of(g: Gltf) -> References { let used: Vec<Vec<bool>> = []; for k in KINDS { used.push(Vec.filled(g.count(k), false)) }; References { used } }
+priv fn see(mut m: References, kind: u64, i: u64) { if i < m.used[kind].len() { if !m.used[kind][i] { m.used[kind][i] = true; m.todo.push((kind, i)) } } }
+priv fn strange(mut m: References, name: str) { if !m.odd.contains(name) { m.odd.push(name.clone()) } }
+priv fn see_rest(mut m: References, more: Vec<Untyped>) { for e in more { if e.place == .Extension && !among(EXTENSIONS_WITHOUT_REFERENCES, e.name) { strange(mut m, e.name) } } }
 
 /// Marks everything that is used. Things of the kinds in `maybe` are if something else refers to them, all others always
-priv fn see_all(g: Gltf, mut m: Marks, maybe: [Kind]) {
+priv fn see_all(g: Gltf, mut m: References, maybe: [Kind]) {
     see_gltf(g, mut m)
     for k in KINDS { if !asked(maybe, k) { for i in 0..g.count(k) { see(mut m, k.at(), i) } } }
     while m.todo.len() > 0 { let (k, i) = m.todo.pop() ?? (0, 0); see_item(g, KINDS[k], i, mut m) }
-    for x in g.extensions_used { if among(OPAQUE, x) || !among(PLAIN, x) && !among(EXTENSIONS, x) { strange(mut m, x) } }
+    for x in g.extensions_used { if among(EXTENSIONS_WITH_OTHER_REFERENCES, x) || !among(EXTENSIONS_WITHOUT_REFERENCES, x) && !among(EXTENSIONS, x) { strange(mut m, x) } }
 }
 
 /// to: the new number of everything, by kind. gone: what leaves its list. Something can leave and still have a new number, if another one takes its place
-pub struct Moves { to: Vec<Vec<u64>>, gone: Vec<Vec<bool>> }
-pub fn Moves.of(g: Gltf) -> Moves {
-    let r = Moves { to: [], gone: [] }
+struct Renumbering { to: Vec<Vec<u64>>, gone: Vec<Vec<bool>> }
+fn Renumbering.of(g: Gltf) -> Renumbering {
+    let r = Renumbering { to: [], gone: [] }
     for k in KINDS { let n = g.count(k); r.to.push([i for i in 0..n]); r.gone.push(Vec.filled(n, false)) }
     r
 }
-priv fn moved(m: Moves, kind: u64, i: u64) -> u64 { if i < m.to[kind].len() { m.to[kind][i] } else { GONE } }
-priv fn stays(m: Moves, kind: u64, i: u64) -> bool { i < m.gone[kind].len() && !m.gone[kind][i] }
-priv fn drop(mut m: Moves, kind: Kind, i: u64) { m.to[kind.at()][i] = GONE; m.gone[kind.at()][i] = true }
+priv fn moved(m: Renumbering, kind: u64, i: u64) -> u64 { if i < m.to[kind].len() { m.to[kind][i] } else { REMOVED } }
+priv fn stays(m: Renumbering, kind: u64, i: u64) -> bool { i < m.gone[kind].len() && !m.gone[kind][i] }
+priv fn drop(mut m: Renumbering, kind: Kind, i: u64) { m.to[kind.at()][i] = REMOVED; m.gone[kind.at()][i] = true }
 /// Counts again after some have left. `into`: what takes the place of one that leaves, by the old numbers
-priv fn count_again(mut m: Moves, kind: Kind, into: Vec<u64>) {
+priv fn count_again(mut m: Renumbering, kind: Kind, into: Vec<u64>) {
     let (k, next) = (kind.at(), 0u64)
     for i in 0..m.gone[k].len() { if !m.gone[k][i] { m.to[k][i] = next; next += 1 } }
-    for i in 0..into.len() { if m.gone[k][i] && into[i] != GONE { m.to[k][i] = m.to[k][into[i]] } }
+    for i in 0..into.len() { if m.gone[k][i] && into[i] != REMOVED { m.to[k][i] = m.to[k][into[i]] } }
 }
 
 /// The part of the file that a JSON pointer leads to: the kind, the number, and the rest of the pointer

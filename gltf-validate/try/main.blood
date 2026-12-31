@@ -3,9 +3,9 @@
 namespace gltf_validate.try
 
 /// The files that a model names, read from its own folder. What isn't there is left out
-priv fn sides(file: [u8], from: str) -> Vec<gltf.Side> needs { std.sys.Host } {
-    let r: Vec<gltf.Side> = []
-    let json: Vec<u8> = try { let (j, _) = gltf.chunks(file)?; j.to_vec() } catch { _ => return r }
+priv fn sides(file: [u8], from: str) -> Vec<gltf.ExternalFile> needs { std.sys.Host } {
+    let r: Vec<gltf.ExternalFile> = []
+    let json: Vec<u8> = try { let (j, _) = gltf.split_glb(file)?; j.to_vec() } catch { _ => return r }
     let doc = try { std.json.Value.parse_bytes(json)? } catch { _ => return r }
     let folder = try { from[..from.rfind("/")? + 1].clone() } catch { _ => "" }
     for key in ["buffers", "images"] {
@@ -16,7 +16,7 @@ priv fn sides(file: [u8], from: str) -> Vec<gltf.Side> needs { std.sys.Host } {
             let uri = x.as_str() ?? ""
             if uri.is_empty() || uri.starts_with("data:") || uri.starts_with("/") || uri.contains("://") { continue }
             let path = try { str.from_utf8_lossy(std.enc.percent_decode_bytes(std.bytes.of_str(uri))?) } catch { _ => uri.clone() }
-            try { r.push(gltf.Side { uri, data: std.sys.Fs.read("$folder${plain(path)}")? }) } catch { _ => {} }
+            try { r.push(gltf.ExternalFile { uri, data: std.sys.Fs.read("$folder${plain(path)}")? }) } catch { _ => {} }
         }
     }
     r
@@ -29,13 +29,13 @@ priv fn plain(path: str) -> str {
     for p in r { o = if o.is_empty() { p.clone() } else { "$o/$p" } }
     o
 }
-priv fn check(name: str, how: gltf_validate.How) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+priv fn check(name: str, how: gltf_validate.Options) -> str needs { std.sys.Host } fails { std.sys.IoError } {
     let file = std.sys.Fs.read(name)?
     let near = sides(file, name)
     let start = std.sys.Clock.now()
     let r = gltf_validate.validate(file, near, how)
     let took = (std.sys.Clock.now() - start) / 1000
-    let o = "{\"file\":${std.json.encode(name)},\"us\":$took,\"errors\":${r.errors},\"warnings\":${r.warnings},\"informations\":${r.informations},\"hints\":${r.hints},\"cut\":${r.cut()},\"partial\":${r.partial},\"issues\":["
+    let o = "{\"file\":${std.json.encode(name)},\"us\":$took,\"errors\":${r.errors},\"warnings\":${r.warnings},\"infos\":${r.infos},\"hints\":${r.hints},\"cut\":${r.is_truncated()},\"partial\":${r.partial},\"issues\":["
     let first = true
     for x in r.issues {
         if !first { o.push(",") }
@@ -49,11 +49,11 @@ priv fn check(name: str, how: gltf_validate.How) -> str needs { std.sys.Host } f
 }
 
 fn main() -> u8 needs { std.sys.Host } {
-    let how = gltf_validate.How {}
+    let how = gltf_validate.Options {}
     let names: Vec<str> = []
     let list = false
     for a in std.os.args() {
-        if a == "--all" { how.most = 0 }
+        if a == "--all" { how.max_issues = 0 }
         else if a == "--list" { list = true }
         else if list { list = false; let t = try { str.from_utf8_lossy(std.sys.Fs.read(a)?) } catch { _ => "" }; for l in t.split("\n") { if !l.is_empty() { names.push(l.clone()) } } }
         else { names.push(a.clone()) }

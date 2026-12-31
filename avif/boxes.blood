@@ -23,16 +23,16 @@ fn name4(s: str) -> u32 { let b = std.bytes.of_str(s); b[0].to_u32() << 24 | b[1
 struct Part { x: view [u8], at: u64, end: u64 }
 fn Part.of(x: [u8], at: u64, end: u64) -> Part from { x } { Part { x, at, end } }
 fn Part.left(p: Part) -> u64 { p.end - p.at }
-fn Part.get(mut p: Part, bytes: u64) -> u64 fails { Bad } {
+fn Part.get(mut p: Part, bytes: u64) -> u64 fails { Error } {
     if p.end - p.at < bytes { fail broken("a box that is cut short") }
     let v: u64 = 0
     for i in 0..bytes { v = v << 8 | p.x[p.at + i].to_u64() }
     p.at += bytes
     v
 }
-fn Part.small(mut p: Part, bytes: u64) -> u32 fails { Bad } { (p.get(bytes)? & 0xffffffff).to_u32() }
+fn Part.small(mut p: Part, bytes: u64) -> u32 fails { Error } { (p.get(bytes)? & 0xffffffff).to_u32() }
 /// The next box: its name and where its content is
-fn Part.box(mut p: Part) -> (u32, u64, u64) fails { Bad } {
+fn Part.box(mut p: Part) -> (u32, u64, u64) fails { Error } {
     let start = p.at
     let size = p.get(4)?
     let kind = p.small(4)?
@@ -45,15 +45,15 @@ fn Part.box(mut p: Part) -> (u32, u64, u64) fails { Bad } {
     (kind, from, start + size)
 }
 
-fn Boxes.open(x: [u8]) -> Boxes fails { Bad } {
+fn Boxes.open(x: [u8]) -> Boxes fails { Error } {
     let b = Boxes { primary: 0, items: [], links: [], inside: (0, 0), film: [] }
     let whole = Part.of(x, 0, x.len())
-    if x.len() < 16 || std.bytes.load_u32_be(x, 4) != name4("ftyp") { fail Bad { why: "this is not an AVIF file" } }
+    if x.len() < 16 || std.bytes.load_u32_be(x, 4) != name4("ftyp") { fail Error { why: "this is not an AVIF file" } }
     let (_, from, end) = whole.box()?
     let known = false
     let i = from
     while i + 4 <= end { let k = std.bytes.load_u32_be(x, i); if i != from + 4 && (k == name4("avif") || k == name4("avis")) { known = true }; i += 4 }
-    if !known { fail Bad { why: "this is not an AVIF file" } }
+    if !known { fail Error { why: "this is not an AVIF file" } }
     while whole.left() >= 8 {
         // The data can be cut short: it's enough to have what is said about the pictures
         let kind = std.bytes.load_u32_be(x, whole.at + 4)
@@ -70,13 +70,13 @@ fn Boxes.open(x: [u8]) -> Boxes fails { Bad } {
     b
 }
 fn Boxes.find(b: Boxes, id: u32) -> Option<u64> { for i in 0..b.items.len() { if b.items[i].id == id { return .Some(i) } }; .None }
-fn Boxes.item(mut b: Boxes, id: u32) -> u64 fails { Bad } {
+fn Boxes.item(mut b: Boxes, id: u32) -> u64 fails { Error } {
     if b.find(id) is .Some(i) { return i }
     if b.items.len() >= 4096 { fail broken("too many images") }
     b.items.push(Item.new(id))
     b.items.len() - 1
 }
-fn Boxes.read_meta(mut b: Boxes, p: Part) -> () fails { Bad } {
+fn Boxes.read_meta(mut b: Boxes, p: Part) -> () fails { Error } {
     if p.at > p.end { fail broken("a box that is cut short") }
     let props: Vec<(u32, u64, u64)> = []
     let uses: Vec<(u32, u64, bool)> = []
@@ -141,7 +141,7 @@ fn Boxes.read_meta(mut b: Boxes, p: Part) -> () fails { Bad } {
         if !known && u.2 { b.items[i].strange = true }
     }
 }
-fn Boxes.read_places(mut b: Boxes, mut r: Part) -> () fails { Bad } {
+fn Boxes.read_places(mut b: Boxes, mut r: Part) -> () fails { Error } {
     let v = r.get(4)? >> 24
     let sizes = r.get(2)?
     let (offset, length, base, index): (u64, u64, u64, u64) = (sizes >> 12, (sizes >> 8) & 15, (sizes >> 4) & 15, if v == 0 { 0 } else { sizes & 15 })
@@ -164,7 +164,7 @@ fn Boxes.read_places(mut b: Boxes, mut r: Part) -> () fails { Bad } {
     }
 }
 /// Notes what a property says. False if it isn't known here
-fn Item.read_property(mut t: Item, kind: u32, p: Part) -> bool fails { Bad } {
+fn Item.read_property(mut t: Item, kind: u32, p: Part) -> bool fails { Error } {
     let r = p
     if kind == name4("ispe") { r.get(4)?; t.width = r.small(4)?; t.height = r.small(4)? }
     else if kind == name4("pixi") { r.get(4)?; if r.get(1)? > 0 { t.bits = r.small(1)? } }
@@ -190,7 +190,7 @@ fn Item.read_property(mut t: Item, kind: u32, p: Part) -> bool fails { Bad } {
     true
 }
 /// Finds the first picture of each track of an image sequence
-fn Boxes.read_film(mut b: Boxes, p: Part) -> () fails { Bad } {
+fn Boxes.read_film(mut b: Boxes, p: Part) -> () fails { Error } {
     let q = p
     while q.left() > 0 {
         let (kind, from, end) = q.box()?
@@ -205,7 +205,7 @@ fn Boxes.read_film(mut b: Boxes, p: Part) -> () fails { Bad } {
         b.film.push(t)
     }
 }
-fn read_track(mut t: Item, mut of: Vec<u32>, p: Part, depth: u32) -> () fails { Bad } {
+fn read_track(mut t: Item, mut of: Vec<u32>, p: Part, depth: u32) -> () fails { Error } {
     let q = p
     while q.left() > 0 {
         let (k, from, end) = q.box()?
@@ -230,16 +230,16 @@ fn read_track(mut t: Item, mut of: Vec<u32>, p: Part, depth: u32) -> () fails { 
     }
 }
 /// The bytes of an image
-fn Boxes.data(b: Boxes, x: [u8], t: Item) -> Vec<u8> fails { Bad } {
+fn Boxes.data(b: Boxes, x: [u8], t: Item) -> Vec<u8> fails { Error } {
     let (low, high) = if t.method == 1 { b.inside } else { (0u64, x.len()) }
     if t.method > 1 { fail broken("data in a place that isn't known") }
     if t.parts.len() == 0 { fail broken("a picture without data") }
     let out: Vec<u8> = []
     for part in t.parts {
-        if part.0 > high - low { fail Bad { why: "the AVIF file is cut short" } }
+        if part.0 > high - low { fail Error { why: "the AVIF file is cut short" } }
         let from = low + part.0
         let n = if part.1 == 0 { high - from } else { part.1 }
-        if n > high - from || out.len() + n > x.len() { fail Bad { why: "the AVIF file is cut short" } }
+        if n > high - from || out.len() + n > x.len() { fail Error { why: "the AVIF file is cut short" } }
         out.push_bytes(x[from..from + n])
     }
     out

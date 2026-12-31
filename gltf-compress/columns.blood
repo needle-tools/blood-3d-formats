@@ -15,13 +15,13 @@ priv fn role_of(name: str) -> blood_draco.Role {
 /// The values of an accessor
 @overflow(wrap)
 priv fn column_of(g: gltf.Gltf, id: gltf.AccessorId, role: blood_draco.Role) -> Option<(Column, u64)> {
-    let .Some(d) = g.raw(id) else { return .None }
+    let .Some(d) = g.accessor_bytes(id) else { return .None }
     let a: view gltf.Accessor = g.accessors[id.at]
-    let size = a.kind.parts()
+    let size = a.kind.component_count()
     if size > 4 || a.kind is .Mat2 { return .None }
     let c = Column { size, reals: [], wholes: [], role, component: a.component_type, normalized: a.normalized }
-    if a.component_type is .F32 { let v = g.reals(id) ?? []; for x in v { if x - x != 0.0 { return .None } }; c.reals = move v; return .Some((move c, a.count)) }
-    let n = d.len() / a.component_type.size()
+    if a.component_type is .F32 { let v = g.accessor_f32(id) ?? []; for x in v { if x - x != 0.0 { return .None } }; c.reals = move v; return .Some((move c, a.count)) }
+    let n = d.len() / a.component_type.byte_len()
     c.wholes = Vec.with_capacity<i32>(n)
     for i in 0..n { c.wholes.push(match a.component_type {
         .U8 => d[i].to_i32(), .I8 => (d[i].to_i32() ^ 128) - 128, .U16 => std.bytes.load_u16_le(d, i * 2).to_i32(), .I16 => (std.bytes.load_u16_le(d, i * 2).to_i32() ^ 32768) - 32768, _ => std.bytes.load_u32_le(d, i * 4).to_i32()

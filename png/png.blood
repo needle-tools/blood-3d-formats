@@ -250,7 +250,7 @@ priv fn unfilter_rows(src: [u8], from: u64, w: u64, h: u64, n: u64, mut out: [u8
     true
 }
 
-/// Undo the PNG row filters: `h` rows of a filter byte and `w` pixels of `n` bytes -> rows without filter bytes.
+/// Undoes the PNG row filters: `h` rows of a filter byte and `w` pixels of `n` bytes become rows without filter bytes
 @overflow(wrap)
 pub fn unfilter(src: [u8], w: u32, h: u32, n: u32, mut out: [u8]) -> u32 {
     let W = w.to_u64()
@@ -265,7 +265,7 @@ pub fn unfilter(src: [u8], w: u32, h: u32, n: u32, mut out: [u8]) -> u32 {
 /// one row. `state`: 16 words, zero before the first call; `lit` and `dist`: 6400 and 2048 words that stay between calls. Returns how many rows now lie in `rows` after its
 /// first row, 0 after the last, or 0xffffffff for bad data.
 @overflow(wrap)
-pub fn png_rows(src: [u8], used_bytes: u32, w: u32, h: u32, n: u32, mut win: [u8], mut rows: [u8], mut state: [u32], mut lit: [u32], mut dist: [u32]) -> u32 {
+pub fn decode_rows(src: [u8], used_bytes: u32, w: u32, h: u32, n: u32, mut win: [u8], mut rows: [u8], mut state: [u32], mut lit: [u32], mut dist: [u32]) -> u32 {
     let len = used_bytes.to_u64()
     let W = w.to_u64()
     let H = h.to_u64()
@@ -274,7 +274,7 @@ pub fn png_rows(src: [u8], used_bytes: u32, w: u32, h: u32, n: u32, mut win: [u8
     if W == 0 || W > 65536 || H > 65536 || N == 0 || N > 4 || state.len() < 16 || lit.len() < 6400 || dist.len() < 2048 || len < 6 || src.len() < len + 16 { return blood_deflate.FAILED }
     if win.len() < 32768 + 65536 + 1024 + (row + 1) * 5 || rows.len() < win.len() + row { return blood_deflate.FAILED }
     let mark = win.len() - 65536 - 1024
-    let a = blood_deflate.At { ip: state[0].to_u64(), have: state[1].to_u64(), acc: state[2].to_u64() | (state[3].to_u64() << 32) }
+    let a = blood_deflate.BitPosition { ip: state[0].to_u64(), have: state[1].to_u64(), acc: state[2].to_u64() | (state[3].to_u64() << 32) }
     let op = state[4].to_u64()
     let at = state[5].to_u64()
     let y = state[6].to_u64()
@@ -283,7 +283,7 @@ pub fn png_rows(src: [u8], used_bytes: u32, w: u32, h: u32, n: u32, mut win: [u8
     if y >= H { return 0 }
     if a.ip == 0 {
         if (src[0] & 15u8) != 8u8 || (src[1] & 32u8) != 0u8 { return blood_deflate.FAILED }
-        a = blood_deflate.at_bit(src, 16)
+        a = blood_deflate.seek_bit(src, 16)
     }
     if a.ip > len + 16 || a.have > 63 || op > win.len() || at > op { return blood_deflate.FAILED }
     if y > 0 {
@@ -305,7 +305,7 @@ pub fn png_rows(src: [u8], used_bytes: u32, w: u32, h: u32, n: u32, mut win: [u8
         }
     }
     if !ended {
-        op = blood_deflate.bytes(src, len, mut a, mut win, op, win.len() - 64, mut ended, mut lit, mut dist, mark, mut inside)
+        op = blood_deflate.inflate_step(src, len, mut a, mut win, op, win.len() - 64, mut ended, mut lit, mut dist, mark, mut inside)
         if op == blood_deflate.NONE { return blood_deflate.FAILED }
     }
     let have = (op - at) / (row + 1)
@@ -325,8 +325,8 @@ pub fn png_rows(src: [u8], used_bytes: u32, w: u32, h: u32, n: u32, mut win: [u8
     have.to_u32()
 }
 
-/// `unfilter` with a bool: false if the data is damaged
-pub fn unfilter_all(src: [u8], w: u64, h: u64, n: u64, mut out: [u8]) -> bool {
+/// Like `unfilter`. False if the data is damaged
+pub fn unfilter_checked(src: [u8], w: u64, h: u64, n: u64, mut out: [u8]) -> bool {
     if w == 0 || n == 0 || n > 4 || src.len() < (w * n + 1) * h + 4 || out.len() < w * n * h + 4 { return false }
     unfilter_rows(src, 0, w, h, n, mut out, 0, true)
 }

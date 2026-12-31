@@ -988,12 +988,11 @@ priv fn nearness(vertex: [u32], c: u32, mut row: [u32]) -> u32 {
     if r == NEW { 2 } else { 1 }
 }
 
-/// An attribute as its file describes it, and its values in rows. `coding` is 0 or 1 for values as they are (real ones, `stored` 9, as their bits), 2 for steps of `step`
-/// from `low`, 3 for directions on a folded square. Read it with Opened.write.
-pub struct Field { id: u64, role: u32, stored: u32, size: u64, coding: u32, values: Vec<i32>, low: [f32; 16], step: f32, rows: u64 }
+/// A decoded attribute. `id` is the one that the glTF file names. The values are still integers: write them with DecodedMesh.write. coding: 0 or 1 plain, 2 quantized with `step` from `low`, 3 octahedral
+pub struct DecodedAttribute { id: u64, role: u32, stored: u32, size: u64, coding: u32, values: Vec<i32>, low: [f32; 16], step: f32, rows: u64 }
 
-/// `rows` says which row of values each point has. Fields share these lists; an empty one is for points that have a row each.
-pub struct Opened { indices: Vec<u32>, points: u64, fields: Vec<Field>, rows: Vec<Vec<u32>> }
+/// A decoded mesh. indices: three for each triangle. points: vertices. rows: which value each vertex has; attributes share these lists, and an empty one means one value for each vertex
+pub struct DecodedMesh { indices: Vec<u32>, points: u64, fields: Vec<DecodedAttribute>, rows: Vec<Vec<u32>> }
 
 /// The range that values are wrapped back into.
 @derive(Copy)
@@ -1694,10 +1693,9 @@ priv fn folded(t: Task) -> bool { t.method == 5 && !t.normal }
 /// The bytes one value takes, as Draco numbers the types.
 priv fn width_of(stored: u32) -> u64 { if stored == 1 || stored == 2 || stored == 11 { 1 } else if stored == 3 || stored == 4 { 2 } else if stored == 5 || stored == 6 || stored == 9 { 4 } else { 0 } }
 
-/// The triangles and attributes in a Draco file of format 2.2, the one glTF allows. None if it is damaged or something else.
-/// `most` is how many faces it may have.
+/// Decodes a Draco mesh in format 2.2, the one that glTF uses. `most` limits its triangles. None if it's damaged or something else
 @overflow(wrap)
-pub fn undraco(d: [u8], most: u64) -> Option<Opened> {
+pub fn decode(d: [u8], most: u64) -> Option<DecodedMesh> {
     if d.len() < 12 { return .None }
     if d[0] != 68u8 || d[1] != 82u8 || d[2] != 65u8 || d[3] != 67u8 || d[4] != 79u8 || d[5] != 2u8 || d[6] != 2u8 || d[7] != 1u8 || d[10] & 128u8 != 0u8 { return .None }
     let f = Feed { at: 11, bad: false }
@@ -1758,7 +1756,7 @@ pub fn undraco(d: [u8], most: u64) -> Option<Opened> {
     }
 
     // First only find out where everything is
-    let fields: Vec<Field> = []
+    let fields: Vec<DecodedAttribute> = []
     let tasks: Vec<Task> = []
     let whose: Vec<u64> = []
     let starts: Vec<u64> = [0]
@@ -1772,7 +1770,7 @@ pub fn undraco(d: [u8], most: u64) -> Option<Opened> {
             let _ = take_byte(d, mut f)
             let id = take_varint(d, mut f)
             if f.bad || size == 0 || size > 16 || width_of(stored) == 0 { return .None }
-            fields.push(Field { id, role, stored, size, coding: 0, values: [], low: [0.0f32; 16], step: 0.0, rows: if hull is .Some(_) { used[g] } else { 0 } })
+            fields.push(DecodedAttribute { id, role, stored, size, coding: 0, values: [], low: [0.0f32; 16], step: 0.0, rows: if hull is .Some(_) { used[g] } else { 0 } })
         }
         for i in starts[g]..fields.len() { fields[i].coding = take_byte(d, mut f); if fields[i].coding > 3 || (fields[i].coding == 3 && fields[i].size != 3) || (fields[i].coding >= 2 && fields[i].stored != 9) { return .None } }
         starts.push(fields.len())
@@ -1865,7 +1863,7 @@ pub fn undraco(d: [u8], most: u64) -> Option<Opened> {
             rows.push(move list)
         }
     } else { rows.push([]) }
-    .Some(Opened { indices: move indices, points, fields: move fields, rows: move rows })
+    .Some(DecodedMesh { indices: move indices, points, fields: move fields, rows: move rows })
 }
 
 priv const NOWHERE: u64 = 0xffffffffffff
@@ -1882,40 +1880,40 @@ priv fn point_rows(corners: [u32], vertex: [u32], row: [u32], many: u64, mut out
     fine
 }
 
-/// What `unpack` answers
+/// `decode_into` was successful
 pub const OK: u32 = 0
-/// Damaged, or not Draco 2.2
+/// The data is damaged, or isn't Draco 2.2
 pub const DAMAGED: u32 = 1
-/// The mesh isn't what the glTF file says: `out` is too small, an attribute isn't there, or counts and sizes don't match
-pub const OTHER: u32 = 2
+/// The mesh doesn't match the glTF file: `out` is too small, an attribute is missing, or counts and sizes differ
+pub const MISMATCH: u32 = 2
 
-/// Words of a wish: id of the attribute (0xffffffff: the indices), component type as in glTF, components, count, bytes from one element to the next, and where in `out` the first one goes
-pub const WISH: u64 = 6
+/// Words of a request: attribute id (0xffffffff for the indices), component type as in glTF, components, count, stride in bytes, and first byte in `out`
+pub const REQUEST_WORDS: u64 = 6
 
-/// Unpacks one mesh and writes what the wishes ask for.
+/// Decodes a mesh and writes the requested attributes into `out`, for programs with buffers of their own. Returns OK, DAMAGED or MISMATCH
 @overflow(wrap)
-pub fn unpack(data: [u8], wishes: [u32], mut out: [u8]) -> u32 {
+pub fn decode_into(data: [u8], wishes: [u32], mut out: [u8]) -> u32 {
     let most: u64 = 0
-    for w in 0..wishes.len() / WISH { if wishes[w * WISH] == NONE { most = wishes[w * WISH + 3].to_u64() / 3 } }
-    let .Some(o) = undraco(data, most) else { return DAMAGED }
-    for w in 0..wishes.len() / WISH {
-        let id = wishes[w * WISH]
-        let kind = wishes[w * WISH + 1]
-        let many = wishes[w * WISH + 2].to_u64()
-        let count = wishes[w * WISH + 3].to_u64()
-        let row = wishes[w * WISH + 4].to_u64()
-        let to = wishes[w * WISH + 5].to_u64()
+    for w in 0..wishes.len() / REQUEST_WORDS { if wishes[w * REQUEST_WORDS] == NONE { most = wishes[w * REQUEST_WORDS + 3].to_u64() / 3 } }
+    let .Some(o) = decode(data, most) else { return DAMAGED }
+    for w in 0..wishes.len() / REQUEST_WORDS {
+        let id = wishes[w * REQUEST_WORDS]
+        let kind = wishes[w * REQUEST_WORDS + 1]
+        let many = wishes[w * REQUEST_WORDS + 2].to_u64()
+        let count = wishes[w * REQUEST_WORDS + 3].to_u64()
+        let row = wishes[w * REQUEST_WORDS + 4].to_u64()
+        let to = wishes[w * REQUEST_WORDS + 5].to_u64()
         let one = width(kind)
-        if row < one * many || count * row > out.len() || to > out.len() - count * row { return OTHER }
+        if row < one * many || count * row > out.len() || to > out.len() - count * row { return MISMATCH }
         if id == NONE {
-            if many != 1 || count != o.indices.len() { return OTHER }
+            if many != 1 || count != o.indices.len() { return MISMATCH }
             write_indices(o.indices, one, row, mut out[to..to + count * row])
             continue
         }
         let at: u64 = 0
         while at < o.fields.len() && o.fields[at].id != id.to_u64() { at += 1 }
-        if at == o.fields.len() || count != o.points { return OTHER }
-        if !o.write(at, kind, many, row, mut out[to..to + count * row]) { return OTHER }
+        if at == o.fields.len() || count != o.points { return MISMATCH }
+        if !o.write(at, kind, many, row, mut out[to..to + count * row]) { return MISMATCH }
     }
     OK
 }
@@ -1937,9 +1935,9 @@ priv fn put_low(mut out: [u8], at: u64, one: u64, v: u32) {
     if one == 4 { std.bytes.store_u32_le_slice(mut out, at, v) } else if one == 2 { std.bytes.store_u16_le_slice(mut out, at, v.to_u16()) } else { out[at] = v.to_u8() }
 }
 
-/// Writes the values of field `at` with this component type, `row` bytes for each point. False: there are more or fewer components
+/// Writes attribute `at` with this component type as in glTF, with a stride of `row` bytes. False if it has another number of components
 @overflow(wrap)
-pub fn Opened.write(o: Opened, at: u64, kind: u32, many: u64, row: u64, mut out: [u8]) -> bool {
+pub fn DecodedMesh.write(o: DecodedMesh, at: u64, kind: u32, many: u64, row: u64, mut out: [u8]) -> bool {
     let f = o.fields[at]
     if f.size != many { return false }
     let rows: [u32] = o.rows[f.rows]
@@ -1958,7 +1956,7 @@ priv fn row_of(rows: [u32], p: u64) -> u64 { if rows.len() == 0 { p } else { row
 
 @inline(always)
 @overflow(wrap)
-priv fn write_steps(f: Field, rows: [u32], points: u64, size: u64, row: u64, mut out: [u8]) {
+priv fn write_steps(f: DecodedAttribute, rows: [u32], points: u64, size: u64, row: u64, mut out: [u8]) {
     let v: [i32] = f.values
     let low = f.low
     let p: u64 = 0
@@ -1981,11 +1979,11 @@ priv fn write_steps(f: Field, rows: [u32], points: u64, size: u64, row: u64, mut
 }
 @inline(always)
 @overflow(wrap)
-priv fn one_step(f: Field, r: u64, size: u64) -> [f32; 16] { let o = [0.0f32; 16]; for k in 0..size { o[k] = f.values[r + k].to_f32() * f.step + f.low[k] }; o }
+priv fn one_step(f: DecodedAttribute, r: u64, size: u64) -> [f32; 16] { let o = [0.0f32; 16]; for k in 0..size { o[k] = f.values[r + k].to_f32() * f.step + f.low[k] }; o }
 
 @inline(always)
 @overflow(wrap)
-priv fn write_same(f: Field, rows: [u32], points: u64, size: u64, row: u64, mut out: [u8]) {
+priv fn write_same(f: DecodedAttribute, rows: [u32], points: u64, size: u64, row: u64, mut out: [u8]) {
     let v: [i32] = f.values
     for p in 0..points { copy_same(v, row_of(rows, p) * size, size, mut out, p * row) }
 }
@@ -1998,7 +1996,7 @@ priv fn copy_same(v: [i32], from: u64, size: u64, mut out: [u8], to: u64) {
 
 @inline(always)
 @overflow(wrap)
-priv fn write_plain(f: Field, rows: [u32], points: u64, kind: u32, size: u64, row: u64, mut out: [u8]) {
+priv fn write_plain(f: DecodedAttribute, rows: [u32], points: u64, kind: u32, size: u64, row: u64, mut out: [u8]) {
     let v: [i32] = f.values
     let one = width(kind)
     for p in 0..points {
@@ -2017,7 +2015,7 @@ priv fn write_plain(f: Field, rows: [u32], points: u64, kind: u32, size: u64, ro
 /// Unit vectors from the folded square, four at a time.
 @inline(never)
 @overflow(wrap)
-priv fn write_units(f: Field, rows: [u32], points: u64, kind: u32, row: u64, mut out: [u8]) {
+priv fn write_units(f: DecodedAttribute, rows: [u32], points: u64, kind: u32, row: u64, mut out: [u8]) {
     let v: [i32] = f.values
     let p: u64 = 0
     if kind == 5126 && row == 12 {
@@ -2052,7 +2050,7 @@ priv fn put_units(mut out: [u8], x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 
 }
 @inline(never)
 @overflow(wrap)
-priv fn write_unit(f: Field, rows: [u32], p: u64, kind: u32, row: u64, mut out: [u8]) {
+priv fn write_unit(f: DecodedAttribute, rows: [u32], p: u64, kind: u32, row: u64, mut out: [u8]) {
     let one = width(kind)
     let r = row_of(rows, p) * 2
     let (x, y, z) = units(std.simd.i32x4.splat(f.values[r]), std.simd.i32x4.splat(f.values[r + 1]), f.step)

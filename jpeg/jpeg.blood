@@ -611,14 +611,14 @@ priv fn headers(src: [u8], n: u64, mut tab: [u32], mut runs: [Run], mut f: Frame
 /// dirty; `tab` holds 64 Huffman tables of 3392 words. Blocks are in MCU order, as in an interleaved baseline scan.
 /// `en`: coefficient position | block in MCU << 6 | value << 16. `bs`: where each block starts in `en`, plus the end.
 /// Returns the number of entries, or 0xffffffff.
-pub fn jpeg(mut src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], mut tab: [u32], mut en: [u32], mut bs: [u32]) -> u32 {
+pub fn decode_coefficients(mut src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], mut tab: [u32], mut en: [u32], mut bs: [u32]) -> u32 {
     let a = [0u8; 1]
     let b = [0u8; 1]
     whole(mut src, used_bytes, mut coef, mut mask, mut tab, mut en, mut bs, mut a, mut b)
 }
 
 /// The same with the output in the compact form, see `token`. `starts`: the first byte of every 64th block, `counts`: bytes of each block. Returns the bytes in `out`.
-pub fn jpeg_tokens(mut src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], mut tab: [u32], mut starts: [u32], mut counts: [u8], mut out: [u8]) -> u32 {
+pub fn decode_tokens(mut src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], mut tab: [u32], mut starts: [u32], mut counts: [u8], mut out: [u8]) -> u32 {
     let a = [0u32; 1]
     whole(mut src, used_bytes, mut coef, mut mask, mut tab, mut a, mut starts, mut out, mut counts)
 }
@@ -934,9 +934,9 @@ priv fn byte(v: u32) -> u8 { if v < 256 { v.to_u8() } else { if v < 0x80000000 {
 priv fn sar(v: u32, k: u32) -> u32 { ((v + 0x80000000) >> k) - (0x80000000u32 >> k) }
 
 /// First look at a JPEG without restart markers: writes the entry points, and the image at a quarter of its size (RGBA, `mcus * 2 * h`
-/// pixels wide) straight from the four lowest frequencies of every block. Buffers as for `jpeg`. Returns the words of `index` used.
+/// pixels wide) straight from the four lowest frequencies of every block. Buffers as for `decode_coefficients`. Returns the words of `index` used.
 @overflow(wrap)
-pub fn jpeg_open(src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], mut tab: [u32], mut index: [u32], mut small: [u8]) -> u32 {
+pub fn build_index(src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], mut tab: [u32], mut index: [u32], mut small: [u8]) -> u32 {
     let n = used_bytes.to_u64()
     let none = [0u64; 3]
     let runs = [Run { b: Bits { ip: 0, acc: 0, have: 0, pad: 0 }, s: Scan { mode: 0, from: 0, to: 0, low: 0 }, eob: 0, left: 0, restart: 0, end: 0, ns: 0, which: none, dc: none, ac: none, pred: [0u32; 3] }; 64]
@@ -1007,10 +1007,10 @@ pub fn jpeg_open(src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], m
 }
 
 /// Decode `pages.len() / 2` rectangles of `pw` x `ph` MCUs through the entry points. `pages`: first column and row of each; the image repeats
-/// beyond its edges. Output as for `jpeg`, one image after the other: `bs` has pw * ph * blocks per MCU + 1 values each, all counting
+/// beyond its edges. Output as for `decode_coefficients`, one image after the other: `bs` has pw * ph * blocks per MCU + 1 values each, all counting
 /// from the start of `en`. Returns the number of entries.
 @overflow(wrap)
-pub fn jpeg_pages(src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], mut tab: [u32], index: [u32], pages: [u32], pw: u32, ph: u32, mut en: [u32], mut bs: [u32]) -> u32 {
+pub fn decode_tiles(src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], mut tab: [u32], index: [u32], pages: [u32], pw: u32, ph: u32, mut en: [u32], mut bs: [u32]) -> u32 {
     let n = used_bytes.to_u64()
     let none = [0u64; 3]
     let runs = [Run { b: Bits { ip: 0, acc: 0, have: 0, pad: 0 }, s: Scan { mode: 0, from: 0, to: 0, low: 0 }, eob: 0, left: 0, restart: 0, end: 0, ns: 0, which: none, dc: none, ac: none, pred: [0u32; 3] }; 64]
@@ -1082,11 +1082,4 @@ pub fn jpeg_pages(src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], 
         out += 1
     }
     op.to_u32()
-}
-
-/// `jpeg` without packed blocks, for programs in Blood
-pub fn jpeg_entries(mut src: [u8], used_bytes: u32, mut coef: [u16], mut mask: [u64], mut tab: [u32], mut en: [u32], mut bs: [u32]) -> u32 {
-    let a = [0u8; 1]
-    let b = [0u8; 1]
-    whole(mut src, used_bytes, mut coef, mut mask, mut tab, mut en, mut bs, mut a, mut b)
 }

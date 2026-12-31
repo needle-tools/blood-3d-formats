@@ -26,15 +26,15 @@ priv fn off(a: [u8], b: [u8], from: u64, many: u64) -> f32 {
 }
 
 priv fn there_and_back(p: [u8], w: u64, h: u64, f: blood_etc2.Format, effort: u32) -> Vec<u8> needs { std.tasks.Tasks, std.test.Asserts } {
-    let .Some(b) = blood_etc2.etc2_encode(p, w, h, f, blood_etc2.How { effort }) else { assert false; return [] }
-    assert b.len() == blood_etc2.etc2_size(w, h, f)
-    let .Some(q) = blood_etc2.etc2_decode(b, w, h, f) else { assert false; return [] }
+    let .Some(b) = blood_etc2.encode(p, w, h, f, blood_etc2.Options { effort }) else { assert false; return [] }
+    assert b.len() == blood_etc2.encoded_len(w, h, f)
+    let .Some(q) = blood_etc2.decode(b, w, h, f) else { assert false; return [] }
     assert q.len() == p.len()
     q
 }
 
 test "all modes decode as on a GPU" { provide { std.tasks.PoolTasks } {
-    assert blood_etc2.etc2_decode(unhexed(BLOCKS), 40, 4, .Rgba) == .Some(unhexed(PIXELS))
+    assert blood_etc2.decode(unhexed(BLOCKS), 40, 4, .Rgba) == .Some(unhexed(PIXELS))
 } }
 
 test "a slope, worked out by hand" { provide { std.tasks.PoolTasks } {
@@ -43,7 +43,7 @@ test "a slope, worked out by hand" { provide { std.tasks.PoolTasks } {
     let b = [0u8; 8]
     // blue goes beyond 31
     std.bytes.store_u64_le_slice(mut b, 0, (v | 7u64 << 45 & 0xe00000000000).swap_bytes())
-    let .Some(p) = blood_etc2.etc2_decode(b, 4, 4, .Rgb) else { assert false; return }
+    let .Some(p) = blood_etc2.decode(b, 4, 4, .Rgb) else { assert false; return }
     assert p[0..16].to_vec() == [48u8, 129, 251, 255, 87, 99, 226, 255, 126, 70, 201, 255, 164, 40, 175, 255]
 } }
 
@@ -52,7 +52,7 @@ test "11 bits" { provide { std.tasks.PoolTasks } {
     for (by, low) in [(0u64, 1035u64), (1u64, 1028u64), (4u64, 1004u64)] {
         let b = [0u8; 8]
         std.bytes.store_u64_le_slice(mut b, 0, (129u64 << 56 | by << 52 | 13u64 << 48 | 4u64 << 45).swap_bytes())
-        let .Some(p) = blood_etc2.etc2_decode(b, 1, 2, .R11) else { assert false; return }
+        let .Some(p) = blood_etc2.decode(b, 1, 2, .R11) else { assert false; return }
         assert p == [((1036u64 * 510 + 2047) / 4094).to_u8(), 0, 0, 255, ((low * 510 + 2047) / 4094).to_u8(), 0, 0, 255]
     }
 } }
@@ -105,12 +105,12 @@ test "all sizes" { provide { std.tasks.PoolTasks } {
             assert f == .Rgba || q[3] == 255u8
         }
     }
-    assert blood_etc2.etc2_encode([], 0, 0, .Rgb, blood_etc2.How {}) is .None
-    assert blood_etc2.etc2_encode([], 4, 0, .Rgb, blood_etc2.How {}) is .None
-    assert blood_etc2.etc2_encode(Vec.filled(63, 0u8), 4, 4, .Rgb, blood_etc2.How {}) is .None
-    assert blood_etc2.etc2_encode([], 65537, 1, .Rgb, blood_etc2.How {}) is .None
-    assert blood_etc2.etc2_decode(Vec.filled(15, 0u8), 4, 4, .Rgba) is .None
-    assert blood_etc2.etc2_decode([], 0, 4, .Rgba) == .Some([])
+    assert blood_etc2.encode([], 0, 0, .Rgb, blood_etc2.Options {}) is .None
+    assert blood_etc2.encode([], 4, 0, .Rgb, blood_etc2.Options {}) is .None
+    assert blood_etc2.encode(Vec.filled(63, 0u8), 4, 4, .Rgb, blood_etc2.Options {}) is .None
+    assert blood_etc2.encode([], 65537, 1, .Rgb, blood_etc2.Options {}) is .None
+    assert blood_etc2.decode(Vec.filled(15, 0u8), 4, 4, .Rgba) is .None
+    assert blood_etc2.decode([], 0, 4, .Rgba) == .Some([])
 } }
 
 test "the blocks go into KTX2 files, with all levels" { provide { std.tasks.PoolTasks } {
@@ -119,14 +119,14 @@ test "the blocks go into KTX2 files, with all levels" { provide { std.tasks.Pool
         let all: Vec<u8> = []
         for l in 0..5u64 {
             let (w, h) = (std.num.max(20u64 >> l, 1), std.num.max(12u64 >> l, 1))
-            let .Some(b) = blood_etc2.etc2_encode(Vec.filled(w * h * 4, 77u8), w, h, f, blood_etc2.How {}) else { assert false; return }
+            let .Some(b) = blood_etc2.encode(Vec.filled(w * h * 4, 77u8), w, h, f, blood_etc2.Options {}) else { assert false; return }
             all.append_copy(b)
             levels.push(move b)
         }
-        let k = blood_ktx2.Ktx2 { width: 20, height: 12, levels: 5, kind, second: 0, alpha: f == .Rgba, srgb: f == .Rgb || f == .Rgba, scheme: 2 }
-        let .Some(file) = blood_ktx2.ktx2_write(k, levels, []) else { assert false; return }
+        let k = blood_ktx2.Header { width: 20, height: 12, levels: 5, kind, second: 0, alpha: f == .Rgba, srgb: f == .Rgb || f == .Rgba, scheme: 2 }
+        let .Some(file) = blood_ktx2.write(k, levels, []) else { assert false; return }
         let out: Vec<u8> = Vec.filled(all.len(), 0u8)
-        assert blood_ktx2.ktx2_levels(file, 0, 5, if f == .Rgba { blood_ktx2.ETC2 } else { kind }, true, true, mut out) == blood_ktx2.GOOD
+        assert blood_ktx2.transcode(file, 0, 5, if f == .Rgba { blood_ktx2.ETC2 } else { kind }, true, true, mut out) == blood_ktx2.OK
         assert out == all
     }
 } }

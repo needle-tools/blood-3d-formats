@@ -1,4 +1,4 @@
 namespace blood_exr.cabi
 
-@export("exr")
-pub fn exr(src: [u8], at: u32, n: u32, kind: u32, w: u32, rows: u32, ch: [u32], mut raw: [u8], mut tmp: [u8], mut vals: [u16], mut tab: [u32], mut len: [u8], mut out: [u16]) -> u32 { blood_exr.exr(src, at, n, kind, w, rows, ch, mut raw, mut tmp, mut vals, mut tab, mut len, mut out) }
+@export("exr_decode_chunk")
+pub fn decode_chunk(src: [u8], at: u32, n: u32, kind: u32, w: u32, rows: u32, ch: [u32], mut raw: [u8], mut tmp: [u8], mut vals: [u16], mut tab: [u32], mut len: [u8], mut out: [u16]) -> u32 { blood_exr.decode_chunk(src, at, n, kind, w, rows, ch, mut raw, mut tmp, mut vals, mut tab, mut len, mut out) }

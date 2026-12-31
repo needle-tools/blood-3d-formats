@@ -2,10 +2,10 @@ namespace blood_webp.cabi
 
 /// What JavaScript gives: told after every row of macroblocks
 extern service Host { fn rows(done: u32, entries: u32) = "rows"; }
-layer Told: blood_webp.Rows needs { Host } { fn rows(done: u32, entries: u32) { Host.rows(done, entries) } }
+layer Told: blood_webp.Progress needs { Host } { fn rows(done: u32, entries: u32) { Host.rows(done, entries) } }
 
-@export("vp8")
-pub fn vp8(src: [u8], at: u32, used_bytes: u32, mut mb: [u32], mut top: [u8], mut en: [u32], mut info: [u32]) -> u32 needs { Host } { provide { Told } { blood_webp.vp8(src, at, used_bytes, mut mb, mut top, mut en, mut info) } }
+@export("webp_decode_vp8")
+pub fn decode_vp8(src: [u8], at: u32, used_bytes: u32, mut mb: [u32], mut top: [u8], mut en: [u32], mut info: [u32]) -> u32 needs { Host } { provide { Told } { blood_webp.decode_vp8(src, at, used_bytes, mut mb, mut top, mut en, mut info) } }
 
-@export("webp")
-pub fn webp(src: [u8], used_bytes: u32, mut out: [u8], mut info: [u32]) -> u32 needs { Host } { provide { Told } { blood_webp.webp(src, used_bytes, mut out, mut info) } }
+@export("webp_decode")
+pub fn decode(src: [u8], used_bytes: u32, mut out: [u8], mut info: [u32]) -> u32 needs { Host } { provide { Told } { blood_webp.decode(src, used_bytes, mut out, mut info) } }

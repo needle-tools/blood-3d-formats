@@ -3,8 +3,8 @@ namespace blood_exr
 // Whole OpenEXR files: one part with scan lines or tiles, in any compression. Of files with several levels, the largest one.
 // PXR24, B44 and DWA follow the code of OpenEXR, see NOTICE.md.
 
-/// Why a file can't be read, as a sentence
-pub struct Bad { why: str }
+/// Why a file can't be read
+pub struct Error { why: str }
 
 /// An open file. It borrows the bytes.
 pub struct File { width: u64, height: u64, alpha: bool, priv bytes: view [u8], priv head: Head }
@@ -12,7 +12,7 @@ pub struct File { width: u64, height: u64, alpha: bool, priv bytes: view [u8], p
 /// A channel. `kind`: 0 uint, 1 half, 2 float. `linear`: its values are not perceptual, which B44 and DWA treat differently. `place`: 0 to 3 for R G B A, 4 for others.
 priv struct Plane { name: str, kind: u32, linear: bool, place: u64 }
 
-/// `tall` and `wide`: size of a chunk before the edges cut it. `lead`: bytes in front of a chunk's data. `at`: where the table of chunks starts.
+/// `tall` and `full_float`: size of a chunk before the edges cut it. `lead`: bytes in front of a chunk's data. `at`: where the table of chunks starts.
 priv struct Head { planes: Vec<Plane>, pack: u32, w: u64, h: u64, top: i64, wide: u64, tall: u64, tiled: bool, lead: u64, at: u64 }
 
 /// Where a chunk goes and where its bytes are
@@ -25,24 +25,24 @@ priv struct Room { raw: Vec<u8>, tmp: Vec<u8>, vals: Vec<u16>, tab: Vec<u32>, le
 /// The bytes of the chunk that was decoded last: `now` is 0 if they are in `raw`, 1 in `end`, 2 in the file
 priv fn Room.bytes(r: Room, c: Chunk, file: [u8]) -> [u8] from { r, file } { if r.now == 0 { r.raw[0..] } else if r.now == 1 { r.end[0..] } else { file[c.at..c.at + c.size + 32] } }
 
-priv fn short() -> Bad { Bad { why: "the EXR file is cut short" } }
-priv fn broken(what: str) -> Bad { Bad { why: "the EXR file has $what" } }
-priv fn damaged() -> Bad { broken("damaged data") }
+priv fn short() -> Error { Error { why: "the EXR file is cut short" } }
+priv fn broken(what: str) -> Error { Error { why: "the EXR file has $what" } }
+priv fn damaged() -> Error { broken("damaged data") }
 
-priv fn u32_at(x: [u8], at: u64) -> u32 fails { Bad } { if at > x.len() || x.len() - at < 4 { fail short() }; std.bytes.load_u32_le(x, at) }
-priv fn u64_at(x: [u8], at: u64) -> u64 fails { Bad } { if at > x.len() || x.len() - at < 8 { fail short() }; std.bytes.load_u64_le(x, at) }
-priv fn part(x: [u8], at: u64, n: u64) -> [u8] from { x } fails { Bad } { if at > x.len() || x.len() - at < n { fail short() }; x[at..at + n] }
+priv fn u32_at(x: [u8], at: u64) -> u32 fails { Error } { if at > x.len() || x.len() - at < 4 { fail short() }; std.bytes.load_u32_le(x, at) }
+priv fn u64_at(x: [u8], at: u64) -> u64 fails { Error } { if at > x.len() || x.len() - at < 8 { fail short() }; std.bytes.load_u64_le(x, at) }
+priv fn part(x: [u8], at: u64, n: u64) -> [u8] from { x } fails { Error } { if at > x.len() || x.len() - at < n { fail short() }; x[at..at + n] }
 priv fn signed(v: u32) -> i64 { v.to_i32().to_i64() }
 
 /// The name at `at`, and where the bytes after its zero start. Names have up to 255 bytes.
-priv fn word_at(x: [u8], at: u64) -> (str, u64) fails { Bad } {
+priv fn word_at(x: [u8], at: u64) -> (str, u64) fails { Error } {
     let end = at
     while true { if end >= x.len() { fail short() }; if x[end] == 0u8 { break }; if end - at == 255 { fail broken("a name that is too long") }; end += 1 }
     (str.from_utf8_lossy(x[at..end]), end + 1)
 }
 
-priv fn head_of(x: [u8]) -> Head fails { Bad } {
-    if x.len() < 4 || std.bytes.load_u32_le(x, 0) != 20000630 { fail Bad { why: "this is not an EXR file" } }
+priv fn head_of(x: [u8]) -> Head fails { Error } {
+    if x.len() < 4 || std.bytes.load_u32_le(x, 0) != 20000630 { fail Error { why: "this is not an EXR file" } }
     let flags = u32_at(x, 4)?
     if flags & 0xff != 2 { fail broken("an unknown version") }
     if flags & 0x1000 != 0 { fail broken("several parts, which can't be read") }
@@ -97,7 +97,7 @@ priv fn Head.line(head: Head, w: u64) -> u64 { let n: u64 = 0; for p in head.pla
 /// How many times larger a chunk can be than its data, so that a damaged file can't ask for lots of memory
 priv fn most(pack: u32) -> u64 { match pack { 0 => 1, 1 => 64, 4 => 512, 5 => 1400, 6 => 11, 7 => 11, 8 => 100000, 9 => 100000, _ => 1032 } }
 
-priv fn chunks_of(x: [u8], head: Head) -> Vec<Chunk> fails { Bad } {
+priv fn chunks_of(x: [u8], head: Head) -> Vec<Chunk> fails { Error } {
     let across = (head.w + head.wide - 1) / head.wide
     let down = (head.h + head.tall - 1) / head.tall
     // the largest level is the first one in the table
@@ -119,24 +119,24 @@ priv fn chunks_of(x: [u8], head: Head) -> Vec<Chunk> fails { Bad } {
     chunks
 }
 
-/// Open a file: reads the header, but no pixels.
-pub fn File.open(x: [u8]) -> File from { x } fails { Bad } {
+/// Reads the header of an OpenEXR file, but no pixels
+pub fn File.open(x: [u8]) -> File from { x } fails { Error } {
     let head = head_of(x)?
     let alpha = false
     for p in head.planes { if p.place == 3 { alpha = true } }
     File { width: head.w, height: head.h, alpha, bytes: x, head: move head }
 }
 
-/// The pixels as floats, R G B A, the top row first. Alpha is 1 if the file has none. Infinite values and those that are no numbers become 0, or 1 in alpha.
-pub fn File.floats(f: File) -> Vec<f32> needs { std.tasks.Tasks } fails { Bad } {
+/// Decodes all pixels as linear RGBA floats, the top row first. Alpha is 1 if the file has none. Values that aren't finite become 0, or 1 in alpha
+pub fn File.decode_f32(f: File) -> Vec<f32> needs { std.tasks.Tasks } fails { Error } {
     let chunks = chunks_of(f.bytes, f.head)?
     let out: Vec<f32> = Vec.filled(f.width * f.height * 4, 0.0f32)
     f.paint_all(chunks, mut out, 0.0f32)?
     out
 }
 
-/// `floats` as half floats. Values beyond their range become 65504 or -65504.
-pub fn File.halves(f: File) -> Vec<u16> needs { std.tasks.Tasks } fails { Bad } {
+/// Like `decode_f32`, as half floats. Values beyond their range become 65504 or -65504.
+pub fn File.decode_f16(f: File) -> Vec<u16> needs { std.tasks.Tasks } fails { Error } {
     let chunks = chunks_of(f.bytes, f.head)?
     let out: Vec<u16> = Vec.filled(f.width * f.height * 4, 0u16)
     f.paint_all(chunks, mut out, 0u16)?
@@ -162,7 +162,7 @@ priv fn halved(v: simd<f32, 8>) -> [u16; 8] {
 /// Keep `why` if no earlier chunk failed
 priv fn blame(bad: std.sync.Mutex<(u64, str)>, i: u64, why: str) { bad.with { mut b => if i < b.0 { b.0 = i; b.1 = why.clone() } } }
 
-priv fn File.paint_all<T: Texel + std.Copy + std.Portable>(f: File, chunks: [Chunk], mut out: [T], zero: T) -> () needs { std.tasks.Tasks } fails { Bad } {
+priv fn File.paint_all<T: Texel + std.Copy + std.Portable>(f: File, chunks: [Chunk], mut out: [T], zero: T) -> () needs { std.tasks.Tasks } fails { Error } {
     let x = f.bytes
     let head: view Head = f.head
     let curve: Vec<u16> = if head.pack >= 8 { curve_of() } else { [] }
@@ -171,7 +171,7 @@ priv fn File.paint_all<T: Texel + std.Copy + std.Portable>(f: File, chunks: [Chu
     if across > 1 && down < std.tasks.Tasks.width() * 2 {
         // too few rows of tiles to keep all threads busy
         let made = std.tasks.par_map_dynamic(chunks, 1) { c => head.unpacked(c, x, curve) }
-        for m in made { if m is .Err(e) { fail Bad { why: e.why.clone() } } }
+        for m in made { if m is .Err(e) { fail Error { why: e.why.clone() } } }
         std.tasks.par_for_chunks_mut(mut out, head.w * 4 * 16) { band, mut to => head.paint_rows(chunks, made, across, band * 16, mut to, zero) }
         return
     }
@@ -179,7 +179,7 @@ priv fn File.paint_all<T: Texel + std.Copy + std.Portable>(f: File, chunks: [Chu
     let bad = std.sync.Mutex.new((chunks.len(), ""))
     std.tasks.par_for_chunks_mut(mut out, head.tall * head.w * 4) { band, mut to => head.paint_band(chunks, band * across, across, x, curve, bad, mut to, zero) }
     let (at, why) = std.sync.Mutex.into_inner(move bad)
-    if at < chunks.len() { fail Bad { why: move why } }
+    if at < chunks.len() { fail Error { why: move why } }
 }
 
 /// `many` chunks side by side, from the one with number `first`
@@ -187,20 +187,20 @@ priv fn Head.paint_band<T: Texel + std.Copy>(head: Head, chunks: [Chunk], first:
     let room = head.room(chunks[first])
     for i in first..first + many {
         let c = chunks[i]
-        try { head.decode(c, x, curve, mut room)? } catch { Bad { why } => { blame(bad, i, why); break } }
+        try { head.decode(c, x, curve, mut room)? } catch { Error { why } => { blame(bad, i, why); break } }
         head.lay(c, room.bytes(c, x), 0, c.h, mut to, 0, zero)
     }
 }
 
 /// The bytes of a chunk without its compression, and at least 32 more
-priv fn Head.unpacked(head: Head, c: Chunk, x: [u8], curve: [u16]) -> Result<Vec<u8>, Bad> {
+priv fn Head.unpacked(head: Head, c: Chunk, x: [u8], curve: [u16]) -> Result<Vec<u8>, Error> {
     let room = head.room(c)
-    try { head.decode(c, x, curve, mut room)? } catch { Bad { why } => { return .Err(Bad { why: why.clone() }) } }
+    try { head.decode(c, x, curve, mut room)? } catch { Error { why } => { return .Err(Error { why: why.clone() }) } }
     if room.now == 0 { .Ok(std.mem.take(mut room.raw)) } else { .Ok(room.bytes(c, x).to_vec()) }
 }
 
 /// Rows of the picture from `first` on, out of chunks that are unpacked
-priv fn Head.paint_rows<T: Texel + std.Copy>(head: Head, chunks: [Chunk], made: [Result<Vec<u8>, Bad>], across: u64, first: u64, mut to: [T], zero: T) {
+priv fn Head.paint_rows<T: Texel + std.Copy>(head: Head, chunks: [Chunk], made: [Result<Vec<u8>, Error>], across: u64, first: u64, mut to: [T], zero: T) {
     for y in 0..to.len() / (head.w * 4) {
         let i = (first + y) / head.tall * across
         for k in i..i + across { if made[k] is .Ok(b) { head.lay(chunks[k], b, (first + y) % head.tall, 1, mut to, y, zero) } }
@@ -225,7 +225,7 @@ priv fn Head.room(head: Head, c: Chunk) -> Room {
 
 /// Undo the compression of a chunk
 @overflow(wrap)
-priv fn Head.decode(head: Head, c: Chunk, file: [u8], curve: [u16], mut room: Room) -> () fails { Bad } {
+priv fn Head.decode(head: Head, c: Chunk, file: [u8], curve: [u16], mut room: Room) -> () fails { Error } {
     let line = head.line(c.w)
     let size = line * c.h
     // the decoders read up to 16 bytes past the end, the pixels up to 32
@@ -300,12 +300,12 @@ priv fn row<T: Texel + std.Copy>(b: [u8], r: u64, from: [u64; 4], kind: [u32; 4]
 @overflow(wrap)
 priv fn unzip(x: [u8], n: u64, mut out: [u8], size: u64) -> bool {
     if n < 6 || (x[0] & 15u8) != 8u8 || (x[1] & 32u8) != 0u8 { return false }
-    let a = blood_deflate.at_bit(x, 16)
+    let a = blood_deflate.seek_bit(x, 16)
     let ended = false
     let lit = [0u32; 6400]
     let dist = [0u32; 2048]
     let inside: u32 = 0
-    if blood_deflate.bytes(x, n, mut a, mut out, 0, size, mut ended, mut lit, mut dist, blood_deflate.NONE, mut inside) != size || !ended { return false }
+    if blood_deflate.inflate_step(x, n, mut a, mut out, 0, size, mut ended, mut lit, mut dist, blood_deflate.NONE, mut inside) != size || !ended { return false }
     let end = (a.ip * 8 - a.have + 7) / 8
     end + 4 <= n && std.bytes.load_u32_be(x, end) == adler32(out[0..size])
 }

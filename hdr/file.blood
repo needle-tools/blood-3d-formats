@@ -2,8 +2,8 @@ namespace blood_hdr
 
 // Whole Radiance .hdr files: the header, then the scan lines in all eight orders.
 
-/// Why a file can't be read, as a sentence
-pub struct Bad { why: str }
+/// Why a file can't be read
+pub struct Error { why: str }
 
 /// An open file. It borrows the bytes. `alpha` is always false, it's there to have the same fields as `blood_exr.File`.
 pub struct File {
@@ -12,20 +12,20 @@ pub struct File {
     priv columns: bool, priv up: bool, priv left: bool
 }
 
-priv fn short() -> Bad { Bad { why: "the HDR file is cut short" } }
-priv fn broken(what: str) -> Bad { Bad { why: "the HDR file has $what" } }
+priv fn short() -> Error { Error { why: "the HDR file is cut short" } }
+priv fn broken(what: str) -> Error { Error { why: "the HDR file has $what" } }
 
 /// The line that starts at `at`, and where the next one does. Lines of the header have up to 4096 bytes.
-priv fn line_at(x: [u8], at: u64) -> (str, u64) fails { Bad } {
+priv fn line_at(x: [u8], at: u64) -> (str, u64) fails { Error } {
     let end = at
     while true { if end >= x.len() { fail short() }; if x[end] == 10u8 { break }; if end - at == 4096 { fail broken("a line in its header that is too long") }; end += 1 }
     let last = if end > at && x[end - 1] == 13u8 { end - 1 } else { end }
     (str.from_utf8_lossy(x[at..last]), end + 1)
 }
 
-/// Open a file: reads the header, but no pixels.
-pub fn File.open(x: [u8]) -> File from { x } fails { Bad } {
-    if x.len() < 2 || x[0] != 35u8 || x[1] != 63u8 { fail Bad { why: "this is not an HDR file" } }
+/// Reads the header of a Radiance file, but no pixels
+pub fn File.open(x: [u8]) -> File from { x } fails { Error } {
+    if x.len() < 2 || x[0] != 35u8 || x[1] != 63u8 { fail Error { why: "this is not an HDR file" } }
     let (_, at) = line_at(x, 0)?
     let known = false
     while true {
@@ -50,25 +50,25 @@ pub fn File.open(x: [u8]) -> File from { x } fails { Bad } {
     }
 }
 
-/// The pixels as floats, R G B A, the top row first. Alpha is 1.
-pub fn File.floats(f: File) -> Vec<f32> needs { std.tasks.Tasks } fails { Bad } {
+/// Decodes all pixels as linear RGBA floats, the top row first. Alpha is 1
+pub fn File.decode_f32(f: File) -> Vec<f32> needs { std.tasks.Tasks } fails { Error } {
     let starts = starts_of(f.bytes, f.at, if f.columns { f.height } else { f.width }, if f.columns { f.width } else { f.height })?
     let out: Vec<f32> = Vec.filled(f.width * f.height * 4, 0.0f32)
     f.paint_all(starts, mut out, 0.0f32)
     out
 }
 
-/// `floats` as half floats. Values beyond their range become 65504.
-pub fn File.halves(f: File) -> Vec<u16> needs { std.tasks.Tasks } fails { Bad } {
+/// Decodes all pixels as linear RGBA half floats, the top row first. Alpha is 1
+pub fn File.decode_f16(f: File) -> Vec<u16> needs { std.tasks.Tasks } fails { Error } {
     let starts = starts_of(f.bytes, f.at, if f.columns { f.height } else { f.width }, if f.columns { f.width } else { f.height })?
     let out: Vec<u16> = Vec.filled(f.width * f.height * 4, 0u16)
     f.paint_all(starts, mut out, 0u16)
     out
 }
 
-/// Where each scan line starts and the last one ends. This checks all that `rgbe` does, and takes a fraction of its time.
+/// Where each scan line starts and the last one ends. This checks all that `decode_rows` does, and takes a fraction of its time.
 @overflow(wrap)
-priv fn starts_of(x: [u8], at: u64, w: u64, lines: u64) -> Vec<u64> fails { Bad } {
+priv fn starts_of(x: [u8], at: u64, w: u64, lines: u64) -> Vec<u64> fails { Error } {
     // the shortest that a file with so many pixels can be, so that a damaged one can't ask for lots of memory
     if (x.len() - at) * 1024 < w * lines { fail short() }
     let starts: Vec<u64> = Vec.with_capacity(lines + 1)
@@ -83,7 +83,7 @@ priv fn starts_of(x: [u8], at: u64, w: u64, lines: u64) -> Vec<u64> fails { Bad 
 
 /// Where the scan line of `w` pixels at `p` ends
 @overflow(wrap)
-priv fn after(x: [u8], p: u64, w: u64) -> u64 fails { Bad } {
+priv fn after(x: [u8], p: u64, w: u64) -> u64 fails { Error } {
     let n = x.len()
     let at = p
     if n - at < 4 { fail short() }
@@ -169,12 +169,12 @@ priv fn File.paint_band<T: Texel + std.Copy>(f: File, starts: [u64], first: u64,
 @overflow(wrap)
 priv fn scan<T: Texel + std.Copy>(x: [u8], starts: [u64], i: u64, w: u64, scale: [f32; 256], mut line: [u8], mut rgbe_: [u8], mut to: [T], at: u64, step: u64, zero: T) {
     let size = starts[i + 1] - starts[i]
-    if x.len() - starts[i + 1] >= 16 { let _ = rgbe(x[starts[i]..starts[i + 1] + 16], 0, size.to_u32(), w.to_u32(), 1, mut line, mut rgbe_) }
+    if x.len() - starts[i + 1] >= 16 { let _ = decode_rows(x[starts[i]..starts[i + 1] + 16], 0, size.to_u32(), w.to_u32(), 1, mut line, mut rgbe_) }
     else {
-        // `rgbe` reads up to 16 bytes past the end
+        // `decode_rows` reads up to 16 bytes past the end
         let end = std.Vec.zeroed_u8(size + 16)
         let _ = std.slice.copy_bytes(mut end, x[starts[i]..starts[i + 1]])
-        let _ = rgbe(end, 0, size.to_u32(), w.to_u32(), 1, mut line, mut rgbe_)
+        let _ = decode_rows(end, 0, size.to_u32(), w.to_u32(), 1, mut line, mut rgbe_)
     }
     let k: u64 = 0
     if step == 1 { while k + 2 <= w { let v = Texel.eight(zero, two(rgbe_, k * 4, scale)); store_two(v, mut to[(at + k) * 4..(at + k) * 4 + 8]); k += 2 } }

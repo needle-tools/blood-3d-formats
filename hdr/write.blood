@@ -10,10 +10,10 @@ impl Source for u16 { @inline(always) fn light(v: u16) -> f32 { f16.to_f32(f16.f
 /// A Radiance file. `pixels`: R G B or R G B A as floats, the top row first. The format has no alpha, so it is left out.
 /// The brightest channel of a pixel keeps 8 bits, and the others have steps of the same size. Negative values and those that are no numbers become 0, and nothing is larger than 1.69e38.
 /// None if the size is 0 or more than `File.open()` takes, or doesn't fit the number of values.
-pub fn hdr_write(width: u64, height: u64, pixels: [f32]) -> Option<Vec<u8>> needs { std.tasks.Tasks } { written(width, height, pixels) }
+pub fn encode_f32(width: u64, height: u64, pixels: [f32]) -> Option<Vec<u8>> needs { std.tasks.Tasks } { written(width, height, pixels) }
 
-/// `hdr_write` for half floats
-pub fn hdr_write_halves(width: u64, height: u64, pixels: [u16]) -> Option<Vec<u8>> needs { std.tasks.Tasks } { written(width, height, pixels) }
+/// `encode_f32` for half floats
+pub fn encode_f16(width: u64, height: u64, pixels: [u16]) -> Option<Vec<u8>> needs { std.tasks.Tasks } { written(width, height, pixels) }
 
 priv const BAND: u64 = 16
 

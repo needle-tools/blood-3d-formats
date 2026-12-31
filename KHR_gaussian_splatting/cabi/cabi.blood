@@ -4,10 +4,10 @@ namespace blood_splats.cabi
 @export("splats_pack")
 pub fn pack(data: [u32], at: [u32], n: u32, degree: u32, mut out: [u32], mut more: [u32], mut box: [f32]) -> u32 { if blood_splats.pack(data, at, n.to_u64(), degree, mut out, mut more, mut box) { 1 } else { 0 } }
 
-/// blood_splats.sort. eye: the words of an Eye one after the other
+/// blood_splats.sort. eye: the words of a View one after the other
 @export("splats_sort")
 pub fn sort(eye: [f32], base: [u32], table: [u32], places: u32, mut order: [u32], mut temp: [u32]) -> u32 {
-    let e = blood_splats.Eye { clip: [0.0; 16], at: [eye[16], eye[17], eye[18]], nearest: eye[19].to_bits(), shift: eye[20].to_bits() }
+    let e = blood_splats.View { clip: [0.0; 16], at: [eye[16], eye[17], eye[18]], nearest: eye[19].to_bits(), shift: eye[20].to_bits() }
     for k in 0..16u64 { e.clip[k] = eye[k] }
     blood_splats.sort(e, base, table, places.to_u64(), mut order, mut temp)
 }

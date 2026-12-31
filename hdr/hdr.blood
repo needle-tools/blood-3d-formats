@@ -11,9 +11,9 @@ priv fn as_bytes(v: simd<u32, 4>) -> simd<u8, 16> {
     std.simd.u8x16.load(t, 0)
 }
 
-/// Radiance scan lines from byte `at` of `src` -> `h` rows of `w` RGBE pixels. `line` holds 4 * w + 64 bytes. Returns the position after them, or 0xffffffff.
+/// Decodes `h` scan lines of `w` pixels from byte `at` of `src` on, as RGBE. `line` needs 4 * w + 64 bytes. Returns the position after them, or 0xffffffff if the data is damaged
 @overflow(wrap)
-pub fn rgbe(src: [u8], at: u32, used_bytes: u32, w: u32, h: u32, mut line: [u8], mut out: [u8]) -> u32 {
+pub fn decode_rows(src: [u8], at: u32, used_bytes: u32, w: u32, h: u32, mut line: [u8], mut out: [u8]) -> u32 {
     let n = used_bytes.to_u64()
     let W = w.to_u64()
     let p = at.to_u64()

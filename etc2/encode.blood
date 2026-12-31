@@ -414,16 +414,16 @@ priv fn color_block(p: [[i32; 3]; 16], effort: u32) -> u64 {
 /// ETC2 or EAC blocks from pixels: R G B A with 8 bits each, the top row first. Beyond the edges, the last pixels are repeated.
 /// The blocks are the same for sRGB and for linear colors, only the file or the texture says which it is. `R11` takes red, `Rg11` red and green.
 /// None if the size is 0 or more than 65536, or doesn't fit the pixels
-pub fn etc2_encode(rgba: [u8], width: u64, height: u64, format: Format, how: How) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+pub fn encode(rgba: [u8], width: u64, height: u64, format: Format, options: Options) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
     if width == 0 || height == 0 || width > 65536 || height > 65536 || rgba.len() != width * height * 4 { return .None }
-    let out = std.Vec.zeroed_u8(etc2_size(width, height, format))
-    std.tasks.par_for_chunks_mut(mut out, (width + 3) / 4 * format.bytes()) { y, mut to => etc2_row(rgba, width, height, format, how.effort, y, mut to) }
+    let out = std.Vec.zeroed_u8(encoded_len(width, height, format))
+    std.tasks.par_for_chunks_mut(mut out, (width + 3) / 4 * format.bytes()) { y, mut to => encode_row(rgba, width, height, format, options.effort, y, mut to) }
     .Some(out)
 }
 
 /// One row of blocks, `y` from the top, for programs with threads of their own. The sizes must be right
 @overflow(wrap)
-pub fn etc2_row(rgba: [u8], width: u64, height: u64, format: Format, effort: u32, y: u64, mut to: [u8]) {
+pub fn encode_row(rgba: [u8], width: u64, height: u64, format: Format, effort: u32, y: u64, mut to: [u8]) {
     let size = format.bytes()
     let (last, done) = ([0u32; 16], [0u64; 2])
     for bx in 0..(width + 3) / 4 {

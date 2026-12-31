@@ -458,18 +458,18 @@ priv fn vp8_modes(src: [u8], mut b: Bools, seg: [u64; 4], skip: u64, mw: u64, mu
 /// The payload of a "VP8 " chunk at src[at..used], followed by 16 readable bytes. mb gets 4 words per macroblock and one more:
 ///   first entry in `en`; is 4x4 | mode << 1 | chroma mode << 3 | filter limit << 8 | inner limit << 16 | hev threshold << 22 | filter inner edges << 24; submodes
 /// top: scratch, 12 bytes per macroblock column. info: width, height, filter (0 none, 1 simple, 2 normal). Returns the number of entries.
-/// Calls Rows.rows(rows, entries) after every row of macroblocks.
-pub service Rows { fn rows(done: u32, entries: u32); }
+/// Calls Progress.rows(rows, entries) after every row of macroblocks.
+pub service Progress { fn rows(done: u32, entries: u32); }
 
-pub fn vp8(src: [u8], at: u32, used_bytes: u32, mut mb: [u32], mut top: [u8], mut en: [u32], mut info: [u32]) -> u32 needs { Rows } {
+pub fn decode_vp8(src: [u8], at: u32, used_bytes: u32, mut mb: [u32], mut top: [u8], mut en: [u32], mut info: [u32]) -> u32 needs { Progress } {
     let none = canvas_of(0, 0, true)
     let nothing: Vec<u8> = []
     vp8_with(src, at, used_bytes, mut mb, mut top, mut en, mut info, mut none, mut nothing)
 }
 
-/// canvas: unless it is empty, every row is painted into `out` instead of calling Rows, and `en` has room for one row only
+/// canvas: unless it is empty, every row is painted into `out` instead of calling Progress, and `en` has room for one row only
 @overflow(wrap)
-priv fn vp8_with(src: [u8], at: u32, used_bytes: u32, mut mb: [u32], mut top: [u8], mut en: [u32], mut info: [u32], mut canvas: Canvas, mut out: [u8]) -> u32 needs { Rows } {
+priv fn vp8_with(src: [u8], at: u32, used_bytes: u32, mut mb: [u32], mut top: [u8], mut en: [u32], mut info: [u32], mut canvas: Canvas, mut out: [u8]) -> u32 needs { Progress } {
     let n = used_bytes.to_u64()
     let p = at.to_u64()
     if p + 10 > n || src.len() < n + 16 || info.len() < 4 { return FAILED }
@@ -645,7 +645,7 @@ priv fn vp8_with(src: [u8], at: u32, used_bytes: u32, mut mb: [u32], mut top: [u
             paint_row(mut canvas, y, mb, en)
             finish_row_of(mut canvas, y, mb, info[2], mut out)
             op = 0
-        } else { Rows.rows((y + 1).to_u32(), op.to_u32()) }
+        } else { Progress.rows((y + 1).to_u32(), op.to_u32()) }
     }
     op.to_u32()
 }

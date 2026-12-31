@@ -4,7 +4,9 @@ blood-3d-formats is a workspace of Blood packages, one folder for each format or
 - Run `blood check` and `blood test --release` after edits, and `./build.sh` to see that WebAssembly still builds. `wasm/` isn't committed.
 - Packages refer to each other by name only (`Dep { name: "blood_deflate" }`). With a path, they can't be added from a Git address.
 - Library packages have `caps: []`. Programs that read files go into a package of their own, like `materialx/try/` and `gltf-compress/try/`.
-- `gltf-load/plan.blood` and `gltf-load/animation.blood` define the layout of the plan. Renderers and `docs/plan.md` rely on it. Change them together, and count up `VERSION`.
+- `gltf-load/gpu_scene.blood` and `gltf-load/animation.blood` define the layout of the GPU scene. Renderers and `docs/gpu-scene.md` rely on it. Change them together, and count up `VERSION`.
 - `gltf/types.blood` is made by `node gltf/tools/types.mjs <checkout of KhronosGroup/glTF>`. `gltf-validate/table.blood` is made in the same way by `gltf-validate/tools/table.mjs`: run both. `gltf/tools/schemas.mjs` has what the schemas don't say, like which list an index counts. Don't copy descriptions from the schemas: they aren't free.
 - `materialx/library.blood` is made by `node materialx/tools/library.mjs`, and `materialx/cases.blood` by `node materialx/tools/cases.mjs`.
+- Name functions after what they do or return: `decode_f32`, `accessor_u32`, `encode_triangles`. Follow `blood guide naming`: errors are `Error`, choices are `Options`. Only make public what other packages need, with a comment that says what goes in and what comes out.
+- Exported C functions start with the name of their format, like `ktx2_transcode`. They're also listed in `ffi.symbols` of the package.
 - Files are untrusted. A damaged one gives an error, never a trap or an endless loop.

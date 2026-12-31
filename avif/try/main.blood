@@ -6,37 +6,37 @@ fn main() -> u8 needs { std.sys.Host } {
     if a.len() < 2 { std.sys.Stdio.eprintln("info|planes|pixels|halves|time|sum <file.avif> [out] [data.obu]"); return 2 }
     provide { std.tasks.PoolTasks } {
         try { run(a)?; 0u8 } catch {
-            blood_avif.Bad { why } => { std.sys.Stdio.eprintln("${a[1]}: $why"); 1u8 }
+            blood_avif.Error { why } => { std.sys.Stdio.eprintln("${a[1]}: $why"); 1u8 }
             std.sys.IoError { .. } => { std.sys.Stdio.eprintln("${a[1]}: can't be read or written"); 2u8 }
         }
     }
 }
-fn run(a: Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { blood_avif.Bad, std.sys.IoError } {
+fn run(a: Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { blood_avif.Error, std.sys.IoError } {
     let b = std.sys.Fs.read(a[1])?
     let t = std.perf.now_ns()
     let out: Vec<u8> = []
     if a[0] == "planes" {
-        let (data, planes, depth) = blood_avif.raw_planes(b, true)?
+        let (data, planes, depth) = blood_avif.decode_raw_planes(b, true)?
         std.sys.Stdio.eprintln("$depth bits, ${(std.perf.now_ns() - t) / 1000} us")
         out = move planes
         if a.len() > 3 { std.sys.Fs.write(a[3], data)? }
     } else if a[0] == "sum" {
         // the checksum of the planes, as in avif/test_files.blood
-        let p = blood_avif.File.open(b)?.planes()?
+        let p = blood_avif.File.open(b)?.decode_planes()?
         let sum: u64 = 0xcbf29ce484222325
         for v in [p.y[..], p.u[..], p.v[..], p.a[..]] { for x in v { sum = add(sum, x) } }
         std.sys.Stdio.eprintln("$sum")
     } else if a[0] == "time" {
         let best: u64 = 1000000000
-        for _ in 0..10 { let t = std.perf.now_ns(); let f = blood_avif.File.open(b)?; let p = f.planes()?; assert p.y.len() > 0; let n = (std.perf.now_ns() - t) / 1000; if n < best { best = n } }
+        for _ in 0..10 { let t = std.perf.now_ns(); let f = blood_avif.File.open(b)?; let p = f.decode_planes()?; assert p.y.len() > 0; let n = (std.perf.now_ns() - t) / 1000; if n < best { best = n } }
         std.sys.Stdio.eprintln("$best us")
     } else if a[0] == "write" || a[0] == "write16" || a[0] == "writehalf" {
         // raw pixels to an AVIF file: write in.rgba out.avif width height [quality=60 effort=3 depth=8 444 lossless cicp=9/16/9 light=1000/400]
-        let how = blood_avif.How.new()
+        let how = blood_avif.Options.new()
         for i in 5..a.len() {
             let v = std.text.split(a[i], "=")
             let n = if v.len() > 1 { std.num.parse_u64(v[1]) ?? 0 } else { 0 }
-            if v[0] == "quality" { how.quality = n.to_u32() } else if v[0] == "effort" { how.effort = n.to_u32() } else if v[0] == "depth" { how.depth = n.to_u32() } else if v[0] == "444" { how.full_colour = true } else if v[0] == "lossless" { how.lossless = true }
+            if v[0] == "quality" { how.quality = n.to_u32() } else if v[0] == "effort" { how.effort = n.to_u32() } else if v[0] == "depth" { how.depth = n.to_u32() } else if v[0] == "444" { how.full_chroma = true } else if v[0] == "lossless" { how.lossless = true }
             else if v.len() > 1 {
                 let p = std.text.split(v[1], "/")
                 if v[0] == "cicp" { how.primaries = (std.num.parse_u64(p[0]) ?? 1).to_u32(); how.transfer = (std.num.parse_u64(p[1]) ?? 13).to_u32(); how.matrix = (std.num.parse_u64(p[2]) ?? 6).to_u32() }
@@ -47,7 +47,7 @@ fn run(a: Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { blood_avif.B
         let deep: Vec<u16> = []
         if a[0] != "write" { for i in 0..b.len() / 2 { deep.push(b[i * 2].to_u16() | (b[i * 2 + 1].to_u16() << 8)) } }
         let t = std.perf.now_ns()
-        out = if a[0] == "write" { blood_avif.write(b, w, h, how)? } else if a[0] == "write16" { blood_avif.write_deep(deep[..], w, h, how)? } else { blood_avif.write_halves(deep[..], w, h, how)? }
+        out = if a[0] == "write" { blood_avif.encode_rgba8(b, w, h, how)? } else if a[0] == "write16" { blood_avif.encode_rgba16(deep[..], w, h, how)? } else { blood_avif.encode_f16(deep[..], w, h, how)? }
         std.sys.Stdio.eprintln("${out.len()} bytes, ${(std.perf.now_ns() - t) / 1000} us")
     } else if a[0] == "damage" {
         // changes some bytes, again and again. Nothing but an error may come of it
@@ -63,7 +63,7 @@ fn run(a: Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { blood_avif.B
             }
             if r & 0x7000 == 0 { let n = (r >> 15) % c.len(); while c.len() > n { let _ = c.try_pop() } }
             let t = std.perf.now_ns()
-            let ok = try { let f = blood_avif.File.open(c)?; let _ = f.pixels()?; true } catch { _ => false }
+            let ok = try { let f = blood_avif.File.open(c)?; let _ = f.decode_rgba8()?; true } catch { _ => false }
             if ok { fine += 1 }
             let t = (std.perf.now_ns() - t) / 1000
             if t > slow { slow = t }
@@ -73,8 +73,8 @@ fn run(a: Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { blood_avif.B
     } else {
         let f = blood_avif.File.open(b)?
         std.sys.Stdio.eprintln("${f.width}x${f.height}, ${f.depth} bits, alpha ${f.alpha}, primaries ${f.primaries}, curve ${f.transfer}, matrix ${f.matrix}, full ${f.full}, turn ${f.turn}, light ${if f.light is .Some(l) { "${l.0} ${l.1}" } else { "-" }}")
-        if a[0] == "pixels" { out = f.pixels()? }
-        if a[0] == "halves" { for v in f.halves()? { out.push((v & 255).to_u8()); out.push((v >> 8).to_u8()) } }
+        if a[0] == "pixels" { out = f.decode_rgba8()? }
+        if a[0] == "halves" { for v in f.decode_f16()? { out.push((v & 255).to_u8()); out.push((v >> 8).to_u8()) } }
         if a[0] != "info" { std.sys.Stdio.eprintln("${(std.perf.now_ns() - t) / 1000} us") }
     }
     if a.len() > 2 { std.sys.Fs.write(a[2], out)? }

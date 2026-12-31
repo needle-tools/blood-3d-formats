@@ -165,7 +165,7 @@ priv fn sides(mut s: needle_look.Surface, v: [f32], q: u64, first: u32, all: [[u
 }
 
 /// The surface of boxes, or None if the file doesn't have their pictures inside. maps: the textures of an impostor
-fn boxes_surface(f: needle_look.File, maps: [gltf.TextureInfo], v: [f32], stride: u64, flat: bool, clear: bool) -> Option<needle_look.Surface> {
+fn boxes_surface(f: needle_look.Scene, maps: [gltf.TextureInfo], v: [f32], stride: u64, flat: bool, clear: bool) -> Option<needle_look.Surface> {
     let (.Some(color), .Some(deep), .Some(rest)) = (f.picture(maps[0]), f.picture(maps[1]), f.picture(maps[2])) else { return .None }
     let s = Boxes { color: move color, deep: move deep, rest: move rest, size: v[0], cut: v[2] }.surface(v, stride, flat, clear)
     if s.indices.len() == 0 { .None } else { .Some(move s) }

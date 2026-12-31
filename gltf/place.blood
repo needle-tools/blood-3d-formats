@@ -1,25 +1,25 @@
 namespace gltf
 
 /// Two matrices as one, columns first
-pub fn times(a: [f64; 16], b: [f64; 16]) -> [f64; 16] { let r = [0.0f64; 16]; for c in 0..4u64 { for l in 0..4u64 { for k in 0..4u64 { r[c * 4 + l] = r[c * 4 + l] + a[k * 4 + l] * b[c * 4 + k] } } }; r }
+fn multiply_matrices(a: [f64; 16], b: [f64; 16]) -> [f64; 16] { let r = [0.0f64; 16]; for c in 0..4u64 { for l in 0..4u64 { for k in 0..4u64 { r[c * 4 + l] = r[c * 4 + l] + a[k * 4 + l] * b[c * 4 + k] } } }; r }
 const ONE: [f64; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
-/// Where a node is in the one above it, from its matrix or from the three parts
-pub fn Node.place(n: Node) -> [f64; 16] {
+/// The matrix of a node in its parent, column by column, from `matrix` or from translation, rotation and scale
+pub fn Node.local_matrix(n: Node) -> [f64; 16] {
     if n.matrix != ONE { return n.matrix }
     let (x, y, z, w, r) = (n.rotation[0], n.rotation[1], n.rotation[2], n.rotation[3], ONE)
     let m = [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w), 2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w), 2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)]
     for c in 0..3u64 { for l in 0..3u64 { r[c * 4 + l] = m[c * 3 + l] * n.scale[c] }; r[12 + c] = n.translation[c] }
     r
 }
-/// All nodes of a scene, and where they are at rest. Each one is there once, even in a damaged file
-pub fn Gltf.placed(g: Gltf, scene: SceneId) -> Vec<(NodeId, [f64; 16])> {
+/// All nodes of a scene with their world matrices, without animation. Every node comes once, even if the file is damaged
+pub fn Gltf.world_matrices(g: Gltf, scene: SceneId) -> Vec<(NodeId, [f64; 16])> {
     let (r, seen, k): (Vec<(NodeId, [f64; 16])>, Set<u64>, u64) = ([], Set.new<u64>(), 0)
     if scene.at >= g.scenes.len() { return r }
-    for n in g.scenes[scene.at].nodes { if n.at < g.nodes.len() && seen.insert(n.at) { r.push((n, g.nodes[n.at].place())) } }
+    for n in g.scenes[scene.at].nodes { if n.at < g.nodes.len() && seen.insert(n.at) { r.push((n, g.nodes[n.at].local_matrix())) } }
     while k < r.len() {
         let (n, at) = r[k]
         k += 1
-        for c in g.nodes[n.at].children { if c.at < g.nodes.len() && seen.insert(c.at) { r.push((c, times(at, g.nodes[c.at].place()))) } }
+        for c in g.nodes[n.at].children { if c.at < g.nodes.len() && seen.insert(c.at) { r.push((c, multiply_matrices(at, g.nodes[c.at].local_matrix()))) } }
     }
     r
 }

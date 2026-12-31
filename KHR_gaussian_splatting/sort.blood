@@ -1,25 +1,25 @@
 //! Sorts splats where no compute shader can: for WebGL and on the processor. The same steps as the shaders in splats-shader.js, with the same words.
 namespace blood_splats
 
-/// Words of a cloud at one place in the table, see splats-shader.js
-pub const PLACE: u64 = 32
+/// Words of a cloud in the table for shaders
+pub const TABLE_WORDS: u64 = 32
 /// Splats of a block. A cloud takes whole blocks
-pub const BLOCK: u64 = 1024
+pub const SPLATS_PER_BLOCK: u64 = 1024
 /// The key of a splat that can't be seen
-pub const UNSEEN: u32 = 0xffffffff
+const HIDDEN_KEY: u32 = 0xffffffff
 
 /// What is the same for all splats of a picture. clip: from the world to the picture. nearest, shift: how a distance becomes a key
 @derive(Copy)
-pub struct Eye { clip: [f32; 16], at: [f32; 3], nearest: u32, shift: u32 }
+pub struct View { clip: [f32; 16], at: [f32; 3], nearest: u32, shift: u32 }
 
 @inline
 priv fn long(x: f32, y: f32, z: f32) -> f32 { (x * x + y * y + z * z).sqrt() }
 
 /// The keys of the splats of one block: small ones are far away. keys: where they go. Returns how many can be seen
 @overflow(wrap)
-pub fn keys(eye: Eye, base: [u32], place: [u32], block: u64, mut out: [u32]) -> u32 {
-    let start = block * BLOCK - place[24].to_u64()
-    let n = std.num.min(BLOCK, place[25].to_u64() - start)
+fn sort_keys(eye: View, base: [u32], place: [u32], block: u64, mut out: [u32]) -> u32 {
+    let start = block * SPLATS_PER_BLOCK - place[24].to_u64()
+    let n = std.num.min(SPLATS_PER_BLOCK, place[25].to_u64() - start)
     let from = (place[21].to_u64() + start) * 8
     let d = base[from..from + n * 8]
     let m = [0.0f32; 12]
@@ -40,34 +40,34 @@ pub fn keys(eye: Eye, base: [u32], place: [u32], block: u64, mut out: [u32]) -> 
         let b = s[5] >> 16
         let e = s[6] & 0xffff
         let most = if a > b { if a > e { a } else { e } } else if b > e { b } else { e }
-        let r = from_small(most)
+        let r = small_to_f32(most)
         if (s[4] >> 16) != 0 && qz >= 0.0 && qz <= qw && qw > 0.0 && qx.abs() <= qw + r * gx && qy.abs() <= qw + r * gy {
             let far = long(m[0] * x + m[1] * y + m[2] * z + m[3] - eye.at[0], m[4] * x + m[5] * y + m[6] * z + m[7] - eye.at[1], m[8] * x + m[9] * y + m[10] * z + m[11] - eye.at[2]).to_bits()
             let k = if far > eye.nearest { (far - eye.nearest) >> eye.shift } else { 0u32 }
             out[i] = 65535 - (if k > 65535 { 65535u32 } else { k })
             seen += 1
-        } else { out[i] = UNSEEN }
+        } else { out[i] = HIDDEN_KEY }
     }
-    for i in n..BLOCK { out[i] = UNSEEN }
+    for i in n..SPLATS_PER_BLOCK { out[i] = HIDDEN_KEY }
     seen
 }
 
 /// Sorts all of them, one after the other: for browsers. table: the clouds, then one word for each block. order gets the splats that can be seen from far to near, counted
 /// over all clouds. Both order and temp have room for all blocks. Returns how many there are.
 @overflow(wrap)
-pub fn sort(eye: Eye, base: [u32], table: [u32], places: u64, mut order: [u32], mut temp: [u32]) -> u32 {
-    let blocks = table.len() - places * PLACE
+pub fn sort(eye: View, base: [u32], table: [u32], places: u64, mut order: [u32], mut temp: [u32]) -> u32 {
+    let blocks = table.len() - places * TABLE_WORDS
     let low = [0u32; 256]
     let high = [0u32; 256]
     for b in 0..blocks {
-        let p = table[places * PLACE + b].to_u64() * PLACE
-        let _ = keys(eye, base, table[p..p + PLACE], b, mut order[b * BLOCK..(b + 1) * BLOCK])
+        let p = table[places * TABLE_WORDS + b].to_u64() * TABLE_WORDS
+        let _ = sort_keys(eye, base, table[p..p + TABLE_WORDS], b, mut order[b * SPLATS_PER_BLOCK..(b + 1) * SPLATS_PER_BLOCK])
     }
-    let all = blocks * BLOCK
-    for i in 0..all { let k = order[i]; if k != UNSEEN { low[(k & 255).to_u64()] += 1; high[((k >> 8) & 255).to_u64()] += 1 } }
+    let all = blocks * SPLATS_PER_BLOCK
+    for i in 0..all { let k = order[i]; if k != HIDDEN_KEY { low[(k & 255).to_u64()] += 1; high[((k >> 8) & 255).to_u64()] += 1 } }
     let (l, h) = (0u32, 0u32)
     for d in 0..256u64 { let n = low[d]; low[d] = l; l += n; let m = high[d]; high[d] = h; h += m }
-    for i in 0..all { let k = order[i]; if k != UNSEEN { let d = (k & 255).to_u64(); temp[low[d].to_u64()] = ((k >> 8) << 24) | i.to_u32(); low[d] += 1 } }
+    for i in 0..all { let k = order[i]; if k != HIDDEN_KEY { let d = (k & 255).to_u64(); temp[low[d].to_u64()] = ((k >> 8) << 24) | i.to_u32(); low[d] += 1 } }
     for i in 0..l.to_u64() { let v = temp[i]; let d = (v >> 24).to_u64(); order[high[d].to_u64()] = v & 0xffffff; high[d] += 1 }
     l
 }

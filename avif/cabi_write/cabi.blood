@@ -2,10 +2,10 @@ namespace blood_avif.cabi_write
 
 /// How to write, in 10 words: quality 1 to 100, effort 0 to 6, 1 for lossless, bits, 1 for colour in full resolution, primaries, curve and matrix as numbers of CICP, and the brightest pixel
 /// and mean in candela per square metre, or 0
-fn how_of(w: [u32]) -> blood_avif.How {
-    let h = blood_avif.How.new()
+fn how_of(w: [u32]) -> blood_avif.Options {
+    let h = blood_avif.Options.new()
     if w.len() < 10 { return h }
-    h.quality = w[0]; h.effort = w[1]; h.lossless = w[2] != 0; h.depth = w[3]; h.full_colour = w[4] != 0
+    h.quality = w[0]; h.effort = w[1]; h.lossless = w[2] != 0; h.depth = w[3]; h.full_chroma = w[4] != 0
     h.primaries = w[5]; h.transfer = w[6]; h.matrix = w[7]
     h.light = if w[8] != 0 { .Some((w[8], w[9])) } else { .None }
     h
@@ -13,12 +13,12 @@ fn how_of(w: [u32]) -> blood_avif.How {
 fn give(v: [u8], mut out: [u8]) -> u32 { if v.len() <= out.len() { let _ = std.slice.copy_from(mut out[..v.len()], v) }; v.len().to_u32() }
 
 /// Makes an AVIF file of bytes, R G B A. Returns its size, and writes nothing if it doesn't fit. 0 if it can't be made
-@export("avif_write")
-pub fn write(px: [u8], width: u32, height: u32, how: [u32], mut out: [u8]) -> u32 {
-    provide { blood_avif.Alone } { try { give(blood_avif.write(px, width, height, how_of(how))?, mut out) } catch { _ => 0 } }
+@export("avif_encode_rgba8")
+pub fn encode_rgba8(px: [u8], width: u32, height: u32, options: [u32], mut out: [u8]) -> u32 {
+    provide { blood_avif.Alone } { try { give(blood_avif.encode_rgba8(px, width, height, how_of(options))?, mut out) } catch { _ => 0 } }
 }
 /// The same for linear half floats, as `avif_halves` gives them
-@export("avif_write_halves")
-pub fn write_halves(px: [u16], width: u32, height: u32, how: [u32], mut out: [u8]) -> u32 {
-    provide { blood_avif.Alone } { try { give(blood_avif.write_halves(px, width, height, how_of(how))?, mut out) } catch { _ => 0 } }
+@export("avif_encode_f16")
+pub fn encode_f16(px: [u16], width: u32, height: u32, options: [u32], mut out: [u8]) -> u32 {
+    provide { blood_avif.Alone } { try { give(blood_avif.encode_f16(px, width, height, how_of(options))?, mut out) } catch { _ => 0 } }
 }

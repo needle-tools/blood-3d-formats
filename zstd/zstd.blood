@@ -21,12 +21,13 @@ priv const FAR_COUNTS: [u8; 29] = [2, 2, 2, 2, 2, 2, 3, 3, 3, 2, 2, 2, 2, 2, 2, 
 
 /// What the next block may use again. Entries of codes: the code's value from bit 32 on, where the next state starts from bit 16 on, how many bits its value and the state
 /// take from bits 8 and 0 on. huffman: a byte and how many bits it takes, by the next 11 bits
-pub struct Zstd { codes: Vec<u64>, logs: [u64; 3], huffman: Vec<u16>, literals: Vec<u8>, recent: [u64; 3] }
-pub fn new_zstd() -> Zstd { Zstd { codes: [], logs: [0u64; 3], huffman: [], literals: [], recent: [1u64, 4, 8] } }
+pub struct Decoder { codes: Vec<u64>, logs: [u64; 3], huffman: Vec<u16>, literals: Vec<u8>, recent: [u64; 3] }
+/// A decoder, which can be used for any number of files
+pub fn new_decoder() -> Decoder { Decoder { codes: [], logs: [0u64; 3], huffman: [], literals: [], recent: [1u64, 4, 8] } }
 
-/// Unpack all frames of `src` into `out`, which has to have 64 bytes more than `size`, the exact size of what comes out.
+/// Decompresses all frames of `src` into `out`, which needs 64 bytes more than `size`. `size` is the exact length of the result. False if the data is damaged
 @overflow(wrap)
-pub fn unzstd(mut z: Zstd, src: [u8], mut out: [u8], size: u64) -> bool {
+pub fn decompress_into(mut z: Decoder, src: [u8], mut out: [u8], size: u64) -> bool {
     if out.len() < size + 64 { return false }
     if z.codes.len() == 0 {
         z.codes = Vec.filled(1536, 0u64)
@@ -104,7 +105,7 @@ priv fn last_bit(src: [u8], from: u64, to: u64) -> u64 {
 
 /// One block, from src[p] to `end`. Gives where the output goes on, or NONE
 @overflow(wrap)
-priv fn zstd_block(mut z: Zstd, src: [u8], p_: u64, end: u64, mut out: [u8], start: u64, at_: u64, size: u64) -> u64 {
+priv fn zstd_block(mut z: Decoder, src: [u8], p_: u64, end: u64, mut out: [u8], start: u64, at_: u64, size: u64) -> u64 {
     let p = p_
     let at = at_
     if p + 3 > end { return NONE }
@@ -414,7 +415,7 @@ priv fn read_lengths(mut table: [u16], src: [u8], p_: u64, end: u64) -> u64 {
 
 /// The table for the codes of a block. t: 0 literals, 1 how far, 2 matches. mode: 0 the usual one, 1 a single code, 2 from the block, 3 as before. Gives where it ends
 @overflow(wrap)
-priv fn read_table(mut z: Zstd, src: [u8], p_: u64, end: u64, t: u64, mode: u32) -> u64 {
+priv fn read_table(mut z: Decoder, src: [u8], p_: u64, end: u64, t: u64, mode: u32) -> u64 {
     let p = p_
     let most: u64 = if t == 0 { 35 } else if t == 1 { 31 } else { 52 }
     if mode == 3 { return if z.logs[t] > 9 { NONE } else { p } }

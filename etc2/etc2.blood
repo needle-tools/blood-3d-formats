@@ -9,12 +9,12 @@ pub enum Format { Rgb, Rgba, R11, Rg11 }
 /// Bytes of a block
 pub fn Format.bytes(f: Format) -> u64 { match f { .Rgb => 8, .Rgba => 16, .R11 => 8, .Rg11 => 16 } }
 
-/// Bytes of a picture. The last blocks reach over the edges
-pub fn etc2_size(width: u64, height: u64, format: Format) -> u64 { (width + 3) / 4 * ((height + 3) / 4) * format.bytes() }
+/// Bytes of an encoded image
+pub fn encoded_len(width: u64, height: u64, format: Format) -> u64 { (width + 3) / 4 * ((height + 3) / 4) * format.bytes() }
 
-/// effort: 0 is the fastest, 1 looks at many more colors, 2 is slow and only a little better
+/// effort: 0 is the fastest, 1 tries many more colors, 2 is slow and only slightly better
 @derive(Copy)
-pub struct How { effort: u32 = 1 }
+pub struct Options { effort: u32 = 1 }
 
 /// The two sizes of the changes that a table allows. Each can go up or down
 priv const STEPS: [[i32; 2]; 8] = [[2, 8], [5, 17], [9, 29], [13, 42], [18, 60], [24, 80], [33, 106], [47, 183]]

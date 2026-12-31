@@ -28,16 +28,16 @@ priv fn sheet() -> (str, Vec<u8>) {
     let text = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}],\"nodes\":[{\"mesh\":0},{\"mesh\":1}],\"meshes\":[{\"primitives\":[{$part},{$part}]},{\"primitives\":[{$part,\"targets\":[{\"POSITION\":1}]}]}],\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}}],\"textures\":[{\"source\":0,\"name\":\"t\"}],\"images\":[{\"bufferView\":5,\"mimeType\":\"image/png\",\"name\":\"i\"}],\"animations\":[{\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"rotation\"}}],\"samplers\":[{\"input\":3,\"output\":4}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\",\"min\":[0,-1,0],\"max\":[12,1,12]},{\"bufferView\":1,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5123,\"count\":864,\"type\":\"SCALAR\"},{\"bufferView\":3,\"componentType\":5126,\"count\":40,\"type\":\"SCALAR\",\"min\":[0],\"max\":[39]},{\"bufferView\":4,\"componentType\":5126,\"count\":40,\"type\":\"VEC4\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":$half},{\"buffer\":0,\"byteOffset\":$half,\"byteLength\":$half},{\"buffer\":0,\"byteOffset\":$indices,\"byteLength\":1728},{\"buffer\":0,\"byteOffset\":$keys,\"byteLength\":160},{\"buffer\":0,\"byteOffset\":$turns,\"byteLength\":640},{\"buffer\":0,\"byteOffset\":$picture,\"byteLength\":16},{\"buffer\":0,\"byteOffset\":$more,\"byteLength\":1000}],\"buffers\":[{\"uri\":\"a b.bin\",\"byteLength\":$size}]}"
     (text, std.bytes.Bytes.into_vec(move b))
 }
-priv fn opened() -> gltf.Gltf fails { gltf.Bad } { let (text, bin) = sheet(); gltf.open(std.bytes.of_str(text), [gltf.Side { uri: "a b.bin", data: move bin }])? }
+priv fn opened() -> gltf.Gltf fails { gltf.Error } { let (text, bin) = sheet(); gltf.open(std.bytes.of_str(text), [gltf.ExternalFile { uri: "a b.bin", data: move bin }])? }
 
 test "what is compressed can be decompressed" { provide { std.tasks.PoolTasks } {
     for codec in [gltf_compress.Codec.Draco, gltf_compress.Codec.Meshopt] {
         let g = opened()?
-        try { g.prune(gltf.KINDS, [])? } catch { gltf.Unknown { .. } => { assert false } }
-        let plain = g.glb().len()
-        gltf_compress.compress(mut g, gltf_compress.How { meshes: .Some(codec) })?
+        try { g.prune(gltf.KINDS, [])? } catch { gltf.UnknownExtensions { .. } => { assert false } }
+        let plain = g.to_glb().len()
+        gltf_compress.compress(mut g, gltf_compress.Options { geometry: .Some(codec) })?
         assert g.notes.len() == 0
-        let file = g.glb()
+        let file = g.to_glb()
         assert file.len() < plain
         let again = gltf.open(file, [])?
         // Parts with targets are always packed with meshopt
@@ -46,18 +46,18 @@ test "what is compressed can be decompressed" { provide { std.tasks.PoolTasks } 
         assert again.meshes[0].primitives[0].attributes[0].1 == again.meshes[0].primitives[1].attributes[0].1
         gltf_compress.decompress(mut again)?
         assert !again.extensions_used.contains("EXT_meshopt_compression") && !again.extensions_used.contains("KHR_draco_mesh_compression")
-        let whole = gltf.open(again.glb(), [])?
+        let whole = gltf.open(again.to_glb(), [])?
         for m in whole.meshes { for p in m.primitives {
             assert p.khr_draco_mesh_compression is .None
-            for (_, a) in p.attributes { assert whole.accessors[a.at].count == 169 && whole.reals(a) is .Some(_) }
-            if p.indices is .Some(a) { assert whole.wholes(a) is .Some(_) } else { assert false }
+            for (_, a) in p.attributes { assert whole.accessors[a.at].count == 169 && whole.accessor_f32(a) is .Some(_) }
+            if p.indices is .Some(a) { assert whole.accessor_u32(a) is .Some(_) } else { assert false }
         } }
         assert whole.meshes[0].primitives[0].indices == whole.meshes[0].primitives[1].indices
-        for a in whole.animations { for s in a.samplers { assert whole.reals(s.output) is .Some(_) } }
+        for a in whole.animations { for s in a.samplers { assert whole.accessor_f32(s.output) is .Some(_) } }
     }
 } }
 
-priv fn put(d: [u8]) -> gltf_compress.How { gltf_compress.How { meshes: .None, pictures: [gltf_compress.Picture { image: 0, data: d.to_vec() }] } }
+priv fn put(d: [u8]) -> gltf_compress.Options { gltf_compress.Options { geometry: .None, images: [gltf_compress.ReplacementImage { image: 0, data: d.to_vec() }] } }
 
 test "new pictures get the extension that they need" { provide { std.tasks.PoolTasks } {
     let g = opened()?
@@ -76,8 +76,8 @@ test "new pictures get the extension that they need" { provide { std.tasks.PoolT
 test "damaged files give an error or a model" { provide { std.tasks.PoolTasks } {
     for codec in [gltf_compress.Codec.Draco, gltf_compress.Codec.Meshopt] {
         let g = opened()?
-        gltf_compress.compress(mut g, gltf_compress.How { meshes: .Some(codec) })?
-        let file = g.glb()
+        gltf_compress.compress(mut g, gltf_compress.Options { geometry: .Some(codec) })?
+        let file = g.to_glb()
         let x: u64 = 1
         for k in 0..1500u64 {
             x = (x * 48271) % 2147483647
@@ -85,8 +85,8 @@ test "damaged files give an error or a model" { provide { std.tasks.PoolTasks } 
             let i = x % bad.len()
             bad[i] = bad[i] ^ (1 + (x >> 8 & 127)).to_u8()
             if k % 5 == 0 { bad.truncate(i) }
-            try { let y = gltf.open(bad, [])?; gltf_compress.decompress(mut y)?; let _ = y.glb() } catch { _ => {} }
-            try { let y = gltf.open(bad, [])?; y.resample(0.0001); y.join([])?; y.prune(gltf.KINDS, [])?; gltf_compress.compress(mut y, gltf_compress.How { meshes: .Some(codec) })?; let _ = y.glb() } catch { _ => {} }
+            try { let y = gltf.open(bad, [])?; gltf_compress.decompress(mut y)?; let _ = y.to_glb() } catch { _ => {} }
+            try { let y = gltf.open(bad, [])?; y.resample(0.0001); y.dedup([])?; y.prune(gltf.KINDS, [])?; gltf_compress.compress(mut y, gltf_compress.Options { geometry: .Some(codec) })?; let _ = y.to_glb() } catch { _ => {} }
         }
     }
 } }

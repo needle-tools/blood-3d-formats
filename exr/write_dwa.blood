@@ -42,7 +42,7 @@ priv fn into_columns(mut d: [simd<f32, 8>; 8]) {
     d = [a * (t0 + t1), b * m0 + k * m1 + e * m2 + g * m3, c * t2 + f * t3, k * m0 - g * m1 - b * m2 - e * m3, a * (t0 - t1), e * m0 - b * m1 + g * m2 + k * m3, f * t2 - c * t3, g * m0 - e * m1 + k * m2 - b * m3]
 }
 
-/// The half float with the fewest bits set that is less than `loss` away from `v`, which is not below `loss`. Of several, the nearest
+/// The half float with the fewest bits set that is less than `dwa_level` away from `v`, which is not below `dwa_level`. Of several, the nearest
 @inline(always)
 @overflow(wrap)
 priv fn rounded(v: u16, loss: f32) -> u16 {

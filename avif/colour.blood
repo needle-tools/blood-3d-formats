@@ -6,10 +6,10 @@ namespace blood_avif
 struct Raw { p: [Plane; 3], w: u64, h: u64, sx: u32, sy: u32, mono: bool, depth: u32, full: bool }
 
 /// Red and blue in brightness, for the numbers of CICP that a picture can have
-fn weights_of(matrix: u32, primaries: u32) -> (f32, f32) fails { Bad } {
+fn weights_of(matrix: u32, primaries: u32) -> (f32, f32) fails { Error } {
     if matrix == 1 { (0.2126, 0.0722) } else if matrix == 2 || matrix == 5 || matrix == 6 { (0.299, 0.114) } else if matrix == 4 { (0.3, 0.11) } else if matrix == 7 { (0.212, 0.087) } else if matrix == 9 { (0.2627, 0.0593) }
     else if matrix == 12 { let m = to_xyz(primaries); (m[3], m[5]) }
-    else { fail Bad { why: "the AVIF file has a colour system that can't be converted, only its planes can be read" } }
+    else { fail Error { why: "the AVIF file has a colour system that can't be converted, only its planes can be read" } }
 }
 /// The corners of a colour space and its white
 fn corners(primaries: u32) -> [f32; 8] {
@@ -68,7 +68,7 @@ fn linear(transfer: u32, x: f32) -> f32 {
 /// How numbers of planes become red, green and blue between 0 and 1
 @derive(Copy)
 struct Mix { kind: u32, base: f32, by: f32, mid: f32, by_uv: f32, rv: f32, gu: f32, gv: f32, bu: f32 }
-fn Mix.new(r: Raw, matrix: u32, primaries: u32) -> Mix fails { Bad } {
+fn Mix.new(r: Raw, matrix: u32, primaries: u32) -> Mix fails { Error } {
     let one = (1u32 << (r.depth - 8)).to_f32()
     let top = (1u32 << r.depth).to_f32() - 1.0
     let m = Mix { kind: 0, base: if r.full { 0.0 } else { 16.0 * one }, by: if r.full { 1.0 / top } else { 1.0 / (219.0 * one) }, mid: 128.0 * one, by_uv: if r.full { 1.0 / top } else { 1.0 / (224.0 * one) }, rv: 0.0, gu: 0.0, gv: 0.0, bu: 0.0 }

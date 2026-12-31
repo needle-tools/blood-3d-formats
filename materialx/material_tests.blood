@@ -1,9 +1,9 @@
 namespace materialx
 
 fn nothing(_n: str) -> Option<Vec<u8>> { .None }
-fn first_of(text: str) -> Material fails { Bad } { Document.read(std.bytes.of_str(text)) { n => nothing(n) }?.material("", [])? }
+fn first_of(text: str) -> Material fails { Error } { Document.read(std.bytes.of_str(text)) { n => nothing(n) }?.material("", [])? }
 /// What is wrong with a file
-fn wrong(text: str) -> str { try { let _m = first_of(text)?; "" } catch { Bad.Text { what, .. } => what, Bad.Material(n) => "no $n" } }
+fn wrong(text: str) -> str { try { let _m = first_of(text)?; "" } catch { Error.Text { what, .. } => what, Error.Material(n) => "no $n" } }
 fn doc(inside: str) -> str { "<?xml version=\"1.0\"?><materialx version=\"1.39\" colorspace=\"lin_rec709\">$inside</materialx>" }
 fn word(m: Material, w: u32) -> f32 { for x in m.words { if x.0 == w { return f32.from_bits(x.1) } }; -99.0 }
 fn metal(rough: str) -> str { doc("<nodegraph name=\"g\"><noise3d name=\"a\" type=\"float\"><input name=\"amplitude\" type=\"float\" value=\"$rough\"/></noise3d><output name=\"o\" type=\"float\" nodename=\"a\"/></nodegraph><open_pbr_surface name=\"s\" type=\"surfaceshader\"><input name=\"base_metalness\" type=\"float\" value=\"1\"/><input name=\"specular_roughness\" type=\"float\" nodegraph=\"g\" output=\"o\"/></open_pbr_surface><surfacematerial name=\"m\" type=\"material\"><input name=\"surfaceshader\" type=\"surfaceshader\" nodename=\"s\"/></surfacematerial>") }
@@ -74,7 +74,7 @@ test "a file that lost, gained or changed bytes never stops the program" {
             let c = (r >> 32) % 6
             if c == 0 { b.truncate(at + 1) } else if c == 1 { b[at] = ((r >> 40) & 255).to_u8() } else if c == 2 { b[at] = '<' } else if c == 3 { b[at] = '"' } else if c == 4 { b[at] = b[(r >> 20) % b.len()] } else { b[at] = '0' + ((r >> 40) % 10).to_u8() }
         }
-        try { let _m = Document.read(b) { n => nothing(n) }?.material("", [])?; read += 1 } catch { Bad.Text { .. } => {}, Bad.Material(_n) => {} }
+        try { let _m = Document.read(b) { n => nothing(n) }?.material("", [])?; read += 1 } catch { Error.Text { .. } => {}, Error.Material(_n) => {} }
     }
     assert read > 100
 }

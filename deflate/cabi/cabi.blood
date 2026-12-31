@@ -3,8 +3,8 @@ namespace blood_deflate.cabi
 @export("inflate")
 pub fn inflate(src: [u8], used_bytes: u32, mut out: [u8], size: u32) -> u32 { blood_deflate.inflate(src, used_bytes, mut out, size) }
 
-@export("inflate_part")
-pub fn inflate_part(src: [u8], used_bytes: u32, first: u32, known: u32, stop: u32, mut out: [u8], mut result: [u32]) -> u32 { blood_deflate.inflate_part(src, used_bytes, first, known, stop, mut out, mut result) }
+@export("inflate_partial")
+pub fn inflate_partial(src: [u8], used_bytes: u32, first: u32, known: u32, stop: u32, mut out: [u8], mut result: [u32]) -> u32 { blood_deflate.inflate_partial(src, used_bytes, first, known, stop, mut out, mut result) }
 
-@export("resolve")
-pub fn resolve(from: [u8], units: u32, history: [u8], mut to: [u8]) -> u32 { blood_deflate.resolve(from, units, history, mut to) }
+@export("inflate_fill_placeholders")
+pub fn fill_placeholders(from: [u8], units: u32, history: [u8], mut to: [u8]) -> u32 { blood_deflate.fill_placeholders(from, units, history, mut to) }

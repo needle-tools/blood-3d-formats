@@ -3,14 +3,14 @@ namespace blood_avif
 // The headers of an AV1 picture. Follows sections 5.5 and 5.9 of the AV1 specification.
 
 /// Why a file can't be read, or a picture can't be written, as a sentence
-pub struct Bad { why: str }
+pub struct Error { why: str }
 
-priv fn broken(what: str) -> Bad { Bad { why: "the AVIF file has $what" } }
+priv fn broken(what: str) -> Error { Error { why: "the AVIF file has $what" } }
 
 /// Reads single bits. Behind the end there are zeros, `past` says that it got there
-pub struct Bits { priv data: view [u8], priv at: u64, priv end: u64 }
+struct Bits { priv data: view [u8], priv at: u64, priv end: u64 }
 
-pub fn Bits.of(data: [u8]) -> Bits from { data } { Bits { data, at: 0, end: data.len() * 8 } }
+fn Bits.of(data: [u8]) -> Bits from { data } { Bits { data, at: 0, end: data.len() * 8 } }
 fn Bits.past(b: Bits) -> bool { b.at > b.end }
 fn Bits.one(mut b: Bits) -> bool { b.get(1) == 1 }
 @overflow(wrap)
@@ -41,7 +41,7 @@ fn Bits.long(mut b: Bits) {
 fn Bits.align(mut b: Bits) { b.at = (b.at + 7) & ~7u64 }
 
 /// What all pictures of a stream have in common
-pub struct Sequence {
+struct Sequence {
     profile: u32, width: u32, height: u32
     priv short: bool, priv width_bits: u32, priv height_bits: u32, priv frame_ids: bool, priv id_step_bits: u32, priv id_bits: u32
     priv order: bool, priv order_bits: u32, priv screen: u32, priv whole_vectors: u32
@@ -55,7 +55,7 @@ pub struct Sequence {
     half_x: bool, half_y: bool, position: u32
 }
 
-pub fn Sequence.read(mut b: Bits) -> Sequence fails { Bad } {
+fn Sequence.read(mut b: Bits) -> Sequence fails { Error } {
     let profile = b.get(3)
     if profile > 2 { fail broken("an unknown profile") }
     b.one()
@@ -123,14 +123,14 @@ fn Sequence.read_colour(mut s: Sequence, mut b: Bits) {
 
 /// Grain that is added to a decoded picture
 @derive(Copy)
-pub struct Grain {
+struct Grain {
     seed: u32, points_y: u32, points_u: u32, points_v: u32, from_luma: bool, scaling: u32, lag: u32, shift: u32, scale_shift: u32
     y: [[u8; 2]; 14], u: [[u8; 2]; 10], v: [[u8; 2]; 10], around_y: [i32; 24], around_u: [i32; 25], around_v: [i32; 25]
     mult_u: [i32; 3], mult_v: [i32; 3], overlap: bool, narrow: bool
 }
 
 /// The header of a picture
-pub struct Frame {
+struct Frame {
     /// the size of what is coded, which is narrower with superres; the size of the picture; in blocks of 4 pixels
     priv width: u32, up_width: u32, height: u32, priv cols: u64, priv rows: u64, priv denom: u32
     priv fixed: bool, priv screen: bool, priv copies: bool
@@ -157,7 +157,7 @@ fn Frame.plain(up_width: u32, height: u32) -> Frame {
 fn Frame.count_blocks(mut f: Frame) { f.cols = 2 * ((f.width.to_u64() + 7) >> 3); f.rows = 2 * ((f.height.to_u64() + 7) >> 3) }
 
 /// Reads the header of a picture that doesn't refer to others. `layers` are the temporal and the spatial layer that it is in
-fn Frame.read(s: Sequence, mut b: Bits, layers: (u32, u32), limit: u64) -> Frame fails { Bad } {
+fn Frame.read(s: Sequence, mut b: Bits, layers: (u32, u32), limit: u64) -> Frame fails { Error } {
     let key = true
     let shown = true
     let showable = false
@@ -165,7 +165,7 @@ fn Frame.read(s: Sequence, mut b: Bits, layers: (u32, u32), limit: u64) -> Frame
     if !s.short {
         if b.one() { fail broken("a repeated picture, which can't be read") }
         let kind = b.get(2)
-        if kind == 1 || kind == 3 { fail Bad { why: "this AVIF file predicts one picture from another, which can't be read" } }
+        if kind == 1 || kind == 3 { fail Error { why: "this AVIF file predicts one picture from another, which can't be read" } }
         key = kind == 0
         shown = b.one()
         if shown && s.clock && !s.even { b.get(s.time_bits) }
@@ -190,7 +190,7 @@ fn Frame.read(s: Sequence, mut b: Bits, layers: (u32, u32), limit: u64) -> Frame
     let up_width = s.width
     let height = s.height
     if other_size { up_width = b.get(s.width_bits) + 1; height = b.get(s.height_bits) + 1 }
-    if up_width.to_u64() * height.to_u64() > limit { fail Bad { why: "the picture has more pixels than the limit" } }
+    if up_width.to_u64() * height.to_u64() > limit { fail Error { why: "the picture has more pixels than the limit" } }
     let f = Frame.plain(up_width, height)
     f.fixed = fixed
     f.screen = screen
@@ -343,7 +343,7 @@ fn Frame.read_filters(mut f: Frame, s: Sequence, mut b: Bits) {
     let less = if s.half_x && s.half_y && colour { b.get(1) } else { 0 }
     f.unit = [64u64 << shift, (64u64 << shift) >> less, (64u64 << shift) >> less]
 }
-fn Grain.read(s: Sequence, mut b: Bits) -> Grain fails { Bad } {
+fn Grain.read(s: Sequence, mut b: Bits) -> Grain fails { Error } {
     let g = Grain { seed: b.get(16), points_y: b.get(4), points_u: 0, points_v: 0, from_luma: false, scaling: 0, lag: 0, shift: 0, scale_shift: 0, y: [[0u8; 2]; 14], u: [[0u8; 2]; 10], v: [[0u8; 2]; 10], around_y: [0i32; 24], around_u: [0i32; 25], around_v: [0i32; 25], mult_u: [0i32; 3], mult_v: [0i32; 3], overlap: false, narrow: false }
     if g.points_y > 14 { fail broken("too many points for film grain") }
     for i in 0..g.points_y.to_u64() { g.y[i] = [b.get(8).to_u8(), b.get(8).to_u8()] }
@@ -377,10 +377,10 @@ fn Grain.read(s: Sequence, mut b: Bits) -> Grain fails { Bad } {
 }
 
 /// One picture of a stream: its headers, and where the data of each tile is
-pub struct Coded { sequence: Sequence, frame: Frame, tiles: Vec<(u64, u64)> }
+struct Coded { sequence: Sequence, frame: Frame, tiles: Vec<(u64, u64)> }
 
 /// A number of up to 8 bytes with 7 bits each
-fn short_number(x: [u8], at: u64) -> (u64, u64) fails { Bad } {
+fn short_number(x: [u8], at: u64) -> (u64, u64) fails { Error } {
     let v: u64 = 0
     for i in 0..8u64 {
         if at + i >= x.len() { fail broken("a part that is cut short") }
@@ -391,7 +391,7 @@ fn short_number(x: [u8], at: u64) -> (u64, u64) fails { Bad } {
 }
 /// Finds the picture in the data of an image. `point` is the operating point, and `layer` the spatial layer to show, or else the highest one.
 /// `limit` is for the pixels of a picture.
-pub fn Coded.open(x: [u8], point: u64, layer: Option<u32>, limit: u64) -> Coded fails { Bad } {
+fn Coded.open(x: [u8], point: u64, layer: Option<u32>, limit: u64) -> Coded fails { Error } {
     let at: u64 = 0
     let sequence: Option<Sequence> = .None
     let found: Option<Coded> = .None

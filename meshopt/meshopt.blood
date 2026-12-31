@@ -6,28 +6,28 @@ namespace blood_meshopt
 // Damaged data can't do harm: every stream ends with a tail that is at least as long as the most that one step reads, so a single comparison before each
 // step keeps all reads inside. Blood checks all of them once more.
 
-/// Everything is unpacked.
+/// Everything was decoded
 pub const OK: u32 = 0
-/// The first byte isn't one that the extension knows.
-pub const HEADER: u32 = 1
-/// The data ends before all elements are there, or says something that isn't allowed.
+/// The first byte isn't one that the extension defines
+pub const BAD_HEADER: u32 = 1
+/// The data ends too early, or has values that aren't allowed
 pub const DAMAGED: u32 = 2
-/// All elements are there, but not all of the data was needed.
-pub const TOO_LONG: u32 = 3
-/// Numbers that don't go together: size of an element, count, mode, filter, or the length of the output.
-pub const ARGUMENTS: u32 = 4
+/// All elements were decoded, but data was left over
+pub const TRAILING_DATA: u32 = 3
+/// Stride, count, mode, filter and length of the output don't go together
+pub const BAD_ARGUMENTS: u32 = 4
 
 priv const PLANE: u64 = 256
 
-/// Unpacks `count` elements of `stride` bytes. mode: 0 attributes, 1 triangles, 2 indices. filter: 0 none, 1 octahedral, 2 quaternion, 3 exponential,
-/// 4 color. `out` takes exactly count * stride bytes. Returns OK or what is wrong.
-pub fn unpack(data: [u8], mode: u32, filter: u32, count: u32, stride: u32, mut out: [u8]) -> u32 {
+/// Decodes `count` elements of `stride` bytes into `out`, which has exactly count * stride bytes. Returns OK or what is wrong.
+/// mode: 0 attributes, 1 triangles, 2 indices. filter: 0 none, 1 octahedral, 2 quaternion, 3 exponential, 4 color
+pub fn decode_into(data: [u8], mode: u32, filter: u32, count: u32, stride: u32, mut out: [u8]) -> u32 {
     let n = count.to_u64()
     let s = stride.to_u64()
-    if out.len() != n * s { return ARGUMENTS }
+    if out.len() != n * s { return BAD_ARGUMENTS }
     if mode == 0 {
-        if s == 0 || s > 256 || (s & 3) != 0 || filter > 4 { return ARGUMENTS }
-        if ((filter == 1 || filter == 4) && s != 4 && s != 8) || (filter == 2 && s != 8) { return ARGUMENTS }
+        if s == 0 || s > 256 || (s & 3) != 0 || filter > 4 { return BAD_ARGUMENTS }
+        if ((filter == 1 || filter == 4) && s != 4 && s != 8) || (filter == 2 && s != 8) { return BAD_ARGUMENTS }
         let r = attributes(data, n, s, mut out)
         if r != OK { return r }
         if filter == 1 { if s == 4 { each(mut out, 16, 0) } else { each(mut out, 32, 1) } }
@@ -36,20 +36,20 @@ pub fn unpack(data: [u8], mode: u32, filter: u32, count: u32, stride: u32, mut o
         else if filter == 4 { if s == 4 { each(mut out, 16, 4) } else { each(mut out, 32, 5) } }
         return OK
     }
-    if filter != 0 || (s != 2 && s != 4) || mode > 2 { return ARGUMENTS }
+    if filter != 0 || (s != 2 && s != 4) || mode > 2 { return BAD_ARGUMENTS }
     if mode == 1 {
-        if n % 3 != 0 { return ARGUMENTS }
+        if n % 3 != 0 { return BAD_ARGUMENTS }
         return if s == 2 { triangles(data, n / 3, false, mut out) } else { triangles(data, n / 3, true, mut out) }
     }
     if s == 2 { indices(data, n, false, mut out) } else { indices(data, n, true, mut out) }
 }
 
-/// `unpack` into bytes of its own. None if the data is damaged, or too short for what it's said to hold: a byte of it stands for at most 1024.
-pub fn unpacked(data: [u8], mode: u32, filter: u32, count: u32, stride: u32) -> Option<Vec<u8>> {
+/// Like `decode_into`, into a new list. None if the data is damaged
+pub fn decode(data: [u8], mode: u32, filter: u32, count: u32, stride: u32) -> Option<Vec<u8>> {
     let size = count.to_u64() * stride.to_u64()
     if size > data.len() * 1024 { return .None }
     let out: Vec<u8> = Vec.filled(size, 0u8)
-    if unpack(data, mode, filter, count, stride, mut out) == OK { .Some(move out) } else { .None }
+    if decode_into(data, mode, filter, count, stride, mut out) == OK { .Some(move out) } else { .None }
 }
 
 // ---- vectors seen as other vectors
@@ -216,7 +216,7 @@ priv fn channel(planes: [u8], n: u64, kind: u32, turn: u32, before: u32, stride:
 priv fn attributes(data: [u8], count: u64, stride: u64, mut out: [u8]) -> u32 {
     let len = data.len()
     if len == 0 { return DAMAGED }
-    if data[0] != 0xa0 && data[0] != 0xa1 { return HEADER }
+    if data[0] != 0xa0 && data[0] != 0xa1 { return BAD_HEADER }
     let newer = data[0] == 0xa1
     let channels = stride / 4
     let least = if newer { stride + channels } else { stride }
@@ -270,7 +270,7 @@ priv fn attributes(data: [u8], count: u64, stride: u64, mut out: [u8]) -> u32 {
         }
         done += n
     }
-    if at == end { OK } else { TOO_LONG }
+    if at == end { OK } else { TRAILING_DATA }
 }
 
 // ---- indices
@@ -305,7 +305,7 @@ priv fn put(mut out: [u8], i: u64, wide: bool, v: u32) {
 priv fn triangles(data: [u8], count: u64, wide: bool, mut out: [u8]) -> u32 {
     let len = data.len()
     if len == 0 { return DAMAGED }
-    if data[0] != 0xe1 { return HEADER }
+    if data[0] != 0xe1 { return BAD_HEADER }
     if len < 17 + count { return DAMAGED }
     // One triangle takes up to 16 bytes besides its code, as many as the table at the end has
     let end = len - 16
@@ -400,7 +400,7 @@ priv fn triangles(data: [u8], count: u64, wide: bool, mut out: [u8]) -> u32 {
         put(mut out, t * 3 + 1, wide, b)
         put(mut out, t * 3 + 2, wide, c)
     }
-    if at == end { OK } else if at > end { DAMAGED } else { TOO_LONG }
+    if at == end { OK } else if at > end { DAMAGED } else { TRAILING_DATA }
 }
 
 @inline(always)
@@ -408,7 +408,7 @@ priv fn triangles(data: [u8], count: u64, wide: bool, mut out: [u8]) -> u32 {
 priv fn indices(data: [u8], count: u64, wide: bool, mut out: [u8]) -> u32 {
     let len = data.len()
     if len == 0 { return DAMAGED }
-    if data[0] != 0xd1 { return HEADER }
+    if data[0] != 0xd1 { return BAD_HEADER }
     if len < 5 { return DAMAGED }
     let end = len - 4
     let at: u64 = 1
@@ -423,7 +423,7 @@ priv fn indices(data: [u8], count: u64, wide: bool, mut out: [u8]) -> u32 {
         last[k] += difference(x >> 1)
         put(mut out, i, wide, last[k])
     }
-    if at == end { OK } else if at > end { DAMAGED } else { TOO_LONG }
+    if at == end { OK } else if at > end { DAMAGED } else { TRAILING_DATA }
 }
 
 // ---- filters. Each works on what is there already, 16 or 32 bytes at once. What doesn't fill them goes through a buffer of its own

@@ -1,14 +1,14 @@
 namespace gltf_load
 
-// The part of the plan that files with animations have at its end. The GPU doesn't get it. An animation changes values, which start out as the file has them.
-// Rules turn the values into words of the plan. Everything that moves comes parents first, so that one pass over the nodes is enough. web/animate.js of blood-renderer does all of this.
+// The part of the GPU scene that files with animations have at its end. Only the host reads it. An animation changes values, which start out as the file has them.
+// Rules turn the values into words of the GPU scene. Everything that moves comes parents first, so that one pass over the nodes is enough. web/animate.js of blood-renderer does all of this.
 //
 // Word 41 of the head is the first word of a table: first word and number of entries of
 //  0 clips: first byte and length of the name in the text, first channel, channels
 //  1 channels: rows of the times and of the values in list 2, how to get from one key to the next (0 step, 1 linear, 2 cubic, plus 4 for rotations), first value, values
 //  2 accessors: 13 words as for sparse ones, then values of one, and type | normalized << 16
 //  3 values
-//  4 rules: kind, first value, word of the plan, how many
+//  4 rules: kind, first value, word of the GPU scene, how many
 //  5 nodes that move: number, that of the parent or NONE, first of ten values (translation, rotation, scale) or NONE, then the matrix if there are no values
 //  6 instances that move: row of the crowd, node
 //  7 lights that move: number, node
@@ -121,16 +121,16 @@ priv fn apart(m: [f32; 16]) -> [f32; 10] {
 
 @overflow(wrap)
 priv fn Builder.node_goal(mut b: Builder, doc: std.json.Value, node: u64, path: str) -> Option<Goal> {
-    if node >= b.motion.trs.len() { b.notes |= BROKEN; return .None }
+    if node >= b.motion.trs.len() { b.notes |= NOTE_DAMAGED; return .None }
     let .Some(n) = item(doc, "nodes", node) else { return .None }
     if path == "weights" {
-        let .Some(mesh) = item(doc, "meshes", number_or(n, "mesh", NONE.to_u64())) else { b.notes |= BROKEN; return .None }
+        let .Some(mesh) = item(doc, "meshes", number_or(n, "mesh", NONE.to_u64())) else { b.notes |= NOTE_DAMAGED; return .None }
         let .Some(p) = item(mesh, "primitives", 0) else { return .None }
         let size = length(p, "targets")
-        if size == 0 { b.notes |= BROKEN; return .None }
+        if size == 0 { b.notes |= NOTE_DAMAGED; return .None }
         if b.motion.weights[node] == NONE {
             b.motion.weights[node] = b.motion.values.len().to_u32()
-            for k in 0..size { b.motion.values.push(bits(if length(n, "weights") > k { part(n, "weights", k, 0.0) } else { part(mesh, "weights", k, 0.0) })) }
+            for k in 0..size { b.motion.values.push(bits(if length(n, "weights") > k { json_f32_at(n, "weights", k, 0.0) } else { json_f32_at(mesh, "weights", k, 0.0) })) }
         }
         return .Some(Goal { at: b.motion.weights[node], size, turn: false })
     }
@@ -174,7 +174,7 @@ priv const TEXTURE_NAMES: [str; 5] = ["baseColorTexture", "metallicRoughnessText
 @overflow(wrap)
 fn Motion.fill(mut m: Motion, at: u32, size: u64, v: Option<view std.json.Value>, key: str, other: f32) {
     let .Some(x) = v else { for k in 0..size { m.values[at.to_u64() + k] = bits(other) }; return }
-    for k in 0..size { m.values[at.to_u64() + k] = bits(if size == 1 { real(x, key, other) } else { part(x, key, k, other) }) }
+    for k in 0..size { m.values[at.to_u64() + k] = bits(if size == 1 { json_f32(x, key, other) } else { json_f32_at(x, key, k, other) }) }
 }
 
 /// The part of a goal that `name` stands for.
@@ -217,7 +217,7 @@ fn Builder.pointed(mut b: Builder, all: [Extension], doc: std.json.Value, pointe
     }
     if kind != "materials" { return .None }
     let .Some(m) = item(doc, "materials", i) else { return .None }
-    let at = i * MATERIAL
+    let at = i * MATERIAL_WORDS
     if name == "emissiveFactor" { return glow_goal(mut b, all, doc, pointer) }
     // these start with what the material has, see Motion.write
     for k in 0..NAMES.len() { if ends_in(pointer, NAMES[k]) { return .Some(Motion.prop(mut b.motion, AS_IS, at + WORDS[k * 2], WORDS[k * 2 + 1])) } }
@@ -235,8 +235,8 @@ priv fn Builder.pointed_beyond(mut b: Builder, all: [Extension], doc: std.json.V
         if piece(pointer, c, 1) != "materials" || at != 4 { return .None }
         let .Some(i) = index_of(piece(pointer, c, 2)) else { return .None }
         if item(doc, "materials", i) is .None { return .None }
-        for n in x.numbers { if n.key == key { return .Some(Motion.prop(mut b.motion, AS_IS, i * MATERIAL + n.word, n.many)) } }
-        for t in x.textures { if t.scale != 0 && key == "${t.key}/scale" { return .Some(Motion.prop(mut b.motion, AS_IS, i * MATERIAL + t.scale, 1)) } }
+        for n in x.numbers { if n.key == key { return .Some(Motion.prop(mut b.motion, AS_IS, i * MATERIAL_WORDS + n.word, n.count)) } }
+        for t in x.textures { if t.scale != 0 && key == "${t.key}/scale" { return .Some(Motion.prop(mut b.motion, AS_IS, i * MATERIAL_WORDS + t.scale, 1)) } }
     }
     .None
 }
@@ -261,10 +261,10 @@ fn Builder.keys(mut b: Builder, doc: std.json.Value, i: u64) -> u32 {
 
 @overflow(wrap)
 priv fn Builder.channel(mut b: Builder, all: [Extension], doc: std.json.Value, clip: std.json.Value, c: std.json.Value) {
-    let .Some(t) = c.get_view("target") else { b.notes |= BROKEN; return }
-    let .Some(s) = item(clip, "samplers", number_or(c, "sampler", NONE.to_u64())) else { b.notes |= BROKEN; return }
-    let .Some(x) = t.get_view("path") else { b.notes |= BROKEN; return }
-    let .Some(path) = x.as_str_view() else { b.notes |= BROKEN; return }
+    let .Some(t) = c.get_view("target") else { b.notes |= NOTE_DAMAGED; return }
+    let .Some(s) = item(clip, "samplers", number_or(c, "sampler", NONE.to_u64())) else { b.notes |= NOTE_DAMAGED; return }
+    let .Some(x) = t.get_view("path") else { b.notes |= NOTE_DAMAGED; return }
+    let .Some(path) = x.as_str_view() else { b.notes |= NOTE_DAMAGED; return }
     let goal: Option<Goal> = .None
     if path == "pointer" {
         for x in all { if x.target is .Some(f) { if x.of(t) is .Some(e) { goal = f(mut b, all, doc, e) } } }
@@ -273,15 +273,15 @@ priv fn Builder.channel(mut b: Builder, all: [Extension], doc: std.json.Value, c
         let .Some(node) = number(t, "node") else { return }
         goal = Builder.node_goal(mut b, doc, node, path)
     }
-    let .Some(g) = goal else { b.notes |= ANIMATION; return }
+    let .Some(g) = goal else { b.notes |= NOTE_ANIMATION_TARGET; return }
     let mode: u32 = if is_text(s, "interpolation", "STEP") { 0 } else if is_text(s, "interpolation", "CUBICSPLINE") { 2 } else { 1 }
     let times = Builder.keys(mut b, doc, number_or(s, "input", NONE.to_u64()))
     let values = Builder.keys(mut b, doc, number_or(s, "output", NONE.to_u64()))
-    if times == NONE || values == NONE { b.notes |= BROKEN; return }
+    if times == NONE || values == NONE { b.notes |= NOTE_DAMAGED; return }
     let i = times.to_u64() * KEYS
     let o = values.to_u64() * KEYS
     let need = b.motion.keys[i + 1].to_u64() * g.size * (if mode == 2 { 3u64 } else { 1u64 })
-    if b.motion.keys[i + 13] != 1 || b.motion.keys[i + 14] != 5126 || b.motion.keys[o + 1].to_u64() * b.motion.keys[o + 13].to_u64() < need { b.notes |= BROKEN; return }
+    if b.motion.keys[i + 13] != 1 || b.motion.keys[i + 14] != 5126 || b.motion.keys[o + 1].to_u64() * b.motion.keys[o + 13].to_u64() < need { b.notes |= NOTE_DAMAGED; return }
     let row = [times, values, mode | (if g.turn { 4u32 } else { 0u32 }), g.at, g.size.to_u32()]
     for k in 0..5u64 { b.motion.channels.push(row[k]) }
 }
@@ -330,7 +330,7 @@ fn Motion.camera(mut m: Motion, at: u32, which: u64) {
     for i in 0..m.props.len() { let p = m.props[i]; if p.kind == LENS && p.index == which { m.rules.push(LENS); m.rules.push(p.at); m.rules.push(at); m.rules.push(4) } }
 }
 
-/// Puts the lists behind the rest of the plan.
+/// Puts the lists behind the rest of the GPU scene.
 @overflow(wrap)
 fn Motion.write(mut m: Motion, materials: Vec<u32>, names: u32, mut out: Vec<u32>) {
     if m.clips.len() == 0 { return }

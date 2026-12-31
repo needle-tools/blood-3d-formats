@@ -14,14 +14,14 @@ fn into(m: [f64; 16], a: [f32; 3]) -> [f32; 3] { let r = [0.0f32; 3]; for c in 0
 fn placed(m: [f64; 16], a: [f32; 3]) -> [f32; 3] { let r = [0.0f32; 3]; for l in 0..3u64 { r[l] = (m[l] * a[0].to_f64() + m[4 + l] * a[1].to_f64() + m[8 + l] * a[2].to_f64() + m[12 + l]).to_f32() }; r }
 
 /// Reads a part of a mesh. None: it isn't made of triangles, or not stored in a plain way
-fn shape(f: needle_look.File, p: gltf.Primitive, at: [f64; 16], skinned: bool) -> Option<Shape> {
+fn shape(f: needle_look.Scene, p: gltf.Primitive, at: [f64; 16], skinned: bool) -> Option<Shape> {
     if p.mode != .Triangles { return .None }
     let .Some(place) = f.numbers(p.attribute("POSITION"), 3) else { return .None }
     let n = place.len() / 3
     let s = Shape {}
     for i in 0..n { let q = [place[i * 3], place[i * 3 + 1], place[i * 3 + 2]]; for k in 0..3u64 { if !(q[k].abs() < f32.INFINITY) { return .None } }; s.place.push(q); s.rest.push(placed(at, q)) }
     if p.indices is .Some(i) {
-        let .Some(x) = f.g.wholes(i) else { return .None }
+        let .Some(x) = f.g.accessor_u32(i) else { return .None }
         for i in x { if i.to_u64() >= n { return .None } }
         s.index = move x
     } else { for i in 0..n { s.index.push(i.to_u32()) } }

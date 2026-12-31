@@ -1,6 +1,6 @@
 namespace blood_meshopt
 
-// What `unpack` reads. The way to look for matches follows meshoptimizer (MIT, Arseny Kapoulkine).
+// What `decode_into` reads. The way to look for matches follows meshoptimizer (MIT, Arseny Kapoulkine).
 
 priv const NONE: u32 = 0xffffffff
 
@@ -23,9 +23,9 @@ priv fn group_size(d: [u8], at: u64, bits: u64) -> u64 {
     bits * 2 + (v > std.simd.u8x16.splat(((1u32 << bits.to_u32()) - 2).to_u8())).bitmask().popcount().to_u64()
 }
 
-/// Vertices of `stride` bytes, a multiple of 4 up to 256.
+/// Encodes vertices or other elements of `stride` bytes, a multiple of 4 up to 256, for mode ATTRIBUTES
 @overflow(wrap)
-pub fn pack_vertices(data: [u8], stride: u64) -> Vec<u8> {
+pub fn encode_vertices(data: [u8], stride: u64) -> Vec<u8> {
     let n = data.len() / stride
     let out = std.bytes.Bytes.with_capacity(data.len() / 2 + 64)
     out.push_byte(0xa0u8)
@@ -100,9 +100,9 @@ priv fn put_index(mut out: std.bytes.Bytes, mut r: Recent, v: u32) {
     put_varint(mut out, ((d << 1) ^ (0 - (d >> 31))).to_u64())
 }
 
-/// Triangles, best with vertices numbered in the order they are met.
+/// Encodes the indices of triangles, for mode TRIANGLES. Smallest if vertices are numbered in the order in which they are used
 @overflow(wrap)
-pub fn pack_triangles(indices: [u32]) -> Vec<u8> {
+pub fn encode_triangles(indices: [u32]) -> Vec<u8> {
     let codes = std.bytes.Bytes.with_capacity(indices.len() + 32)
     codes.push_byte(0xe1u8)
     let more = std.bytes.Bytes.with_capacity(indices.len())
@@ -161,9 +161,9 @@ pub fn pack_triangles(indices: [u32]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move codes)
 }
 
-/// The triangles in an order that meets the same vertices again soon (Sander et al., "Fast Triangle Reordering").
+/// Reorders triangles so that they reuse recent vertices. That makes them faster to draw and smaller to encode (Sander et al., "Fast Triangle Reordering")
 @overflow(wrap)
-pub fn sorted(indices: [u32], count: u64) -> Vec<u32> {
+pub fn optimize_triangle_order(indices: [u32], count: u64) -> Vec<u32> {
     let room: u32 = 16
     let from: Vec<u32> = Vec.filled(count + 1, 0u32)
     for v in indices { from[v.to_u64() + 1] += 1 }
@@ -210,9 +210,9 @@ pub fn sorted(indices: [u32], count: u64) -> Vec<u32> {
     }
 }
 
-/// Any list of indices, for mode INDICES: lines, points, or triangles that have to keep their order
+/// Encodes any list of indices without changing its order, for mode INDICES
 @overflow(wrap)
-pub fn pack_indices(indices: [u32]) -> Vec<u8> {
+pub fn encode_indices(indices: [u32]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(indices.len() * 2 + 8)
     out.push_byte(0xd1u8)
     // Two numbers that indices are counted from: the lowest bit says which one
@@ -229,7 +229,7 @@ pub fn pack_indices(indices: [u32]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-// ---- filters. Each makes what pack_vertices() packs well, and `unpack` undoes it
+// ---- filters. Each makes what encode_vertices() packs well, and `decode_into` undoes it
 
 @inline(always)
 priv fn nearest(v: f32) -> i32 { (if v < 0.0 { v - 0.5 } else { v + 0.5 }).to_i32() }
@@ -268,15 +268,15 @@ pub fn to_quaternions(v: [f32]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// The exponent of the step with which numbers up to `most` take `bits` bits and a sign
-pub fn step_for(most: f32, bits: i32) -> i32 {
+/// The exponent to pass to `to_exponential`, so that numbers up to `most` take `bits` bits and a sign
+pub fn exponent_for(most: f32, bits: i32) -> i32 {
     let e: i32 = -100
     if !(most > 0.0) { return 0 - bits }
     while e < 100 && std.f32.pow(2.0, (e + bits).to_f32()) < most { e += 1 }
     e
 }
 
-/// Floats in steps of 2^`e`, or more where a number is too large for that. The filter is exponential, the accessor keeps its floats.
+/// Prepares floats for the filter EXPONENTIAL: rounds them to steps of 2^`e`, or larger ones where a number needs it. The accessor keeps its floats
 @overflow(wrap)
 pub fn to_exponential(v: [f32], e: i32) -> Vec<u8> {
     let far: f32 = 0.0

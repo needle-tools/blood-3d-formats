@@ -1,10 +1,10 @@
 namespace gltf_load.cabi
 
-/// Writes the plan for `json` to `out` and returns its words. variant: 0 for none, 1 for the first one of the file. scene: 0 for the one that the file says, 1 for the first one. More than fit: nothing was written, call again with more room.
+/// Writes the GPU scene for `json` to `out` and returns its words. variant: 0 for none, 1 for the first one of the file. scene: 0 for the one that the file says, 1 for the first one. More than fit: nothing was written, call again with more room.
 /// 0xffffffff: not JSON, 0xfffffffe: not glTF 2, 0xfffffffd: nothing to show, 0xfffffffc: it requires an extension that isn't known here. Then `out` starts with the length of its name and the name.
-@export("gltf_load")
-pub fn plan(json: [u8], mut out: [u32], variant: u32, scene: u32) -> u32 {
-    let p = try { gltf_load.plan(json, if variant == 0 { .None } else { .Some((variant - 1).to_u64()) }, if scene == 0 { .None } else { .Some((scene - 1).to_u64()) })? } catch { gltf_load.Bad.Json => { return 0xffffffff }, gltf_load.Bad.Version => { return 0xfffffffe }, gltf_load.Bad.NoScene => { return 0xfffffffd }, gltf_load.Bad.Needs(name) => {
+@export("gltf_build_gpu_scene")
+pub fn build_gpu_scene(json: [u8], mut out: [u32], variant: u32, scene: u32) -> u32 {
+    let p = try { gltf_load.build_gpu_scene(json, if variant == 0 { .None } else { .Some((variant - 1).to_u64()) }, if scene == 0 { .None } else { .Some((scene - 1).to_u64()) })? } catch { gltf_load.Error.InvalidJson => { return 0xffffffff }, gltf_load.Error.UnsupportedVersion => { return 0xfffffffe }, gltf_load.Error.NoScene => { return 0xfffffffd }, gltf_load.Error.UnsupportedExtension(name) => {
         for i in 0..out.len() { out[i] = 0 }
         let n = std.num.min(name.len(), std.num.min(out.len() * 4, 260) - 4)
         out[0] = n.to_u32()
@@ -15,12 +15,12 @@ pub fn plan(json: [u8], mut out: [u32], variant: u32, scene: u32) -> u32 {
     p.len().to_u32()
 }
 
-/// Writes the names in gltf_load.known() to `out`, each with a line break behind it, and returns their bytes. What doesn't fit stays away
+/// Writes the names in gltf_load.known_extensions() to `out`, each with a line break behind it, and returns their bytes. What doesn't fit stays away
 @overflow(wrap)
-@export("gltf_extensions")
+@export("gltf_known_extensions")
 pub fn extensions(mut out: [u8]) -> u32 {
     let at: u64 = 0
-    for x in gltf_load.known() {
+    for x in gltf_load.known_extensions() {
         for i in 0..x.name.len() { if at < out.len() { out[at] = x.name.byte(i) }; at += 1 }
         if at < out.len() { out[at] = 10 }
         at += 1

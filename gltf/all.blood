@@ -1,5 +1,5 @@
 namespace gltf
 
-/// Whether read() and json() know all types. With false they know only what Needle's effects need, and the rest stays JSON in `more`, which makes a download for the web smaller.
+/// Whether parse() and json() know all types. With false they know only what Needle's effects need, and the rest stays JSON in `untyped`, which makes a download for the web smaller.
 /// Such a build doesn't write any other extension that a program sets as a type, and prune() and join() don't see what those point to
 pub const ALL: bool = true

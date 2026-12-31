@@ -1,17 +1,17 @@
 namespace gltf
 
-/// How many bytes one number has
-pub fn ComponentType.size(c: ComponentType) -> u64 { match c { .I8 | .U8 => 1, .I16 | .U16 => 2, .U32 | .F32 => 4, .Other { .. } => 0 } }
-/// How many numbers one element has
-pub fn ElementType.parts(t: ElementType) -> u64 { match t { .Scalar => 1, .Vec2 => 2, .Vec3 => 3, .Vec4 | .Mat2 => 4, .Mat3 => 9, .Mat4 => 16, .Other { .. } => 0 } }
+/// Bytes of one component
+pub fn ComponentType.byte_len(c: ComponentType) -> u64 { match c { .I8 | .U8 => 1, .I16 | .U16 => 2, .U32 | .F32 => 4, .Other { .. } => 0 } }
+/// Components of one element: 3 for Vec3, 16 for Mat4
+pub fn ElementType.component_count(t: ElementType) -> u64 { match t { .Scalar => 1, .Vec2 => 2, .Vec3 => 3, .Vec4 | .Mat2 => 4, .Mat3 => 9, .Mat4 => 16, .Other { .. } => 0 } }
 /// Columns of matrices begin at multiples of 4 bytes: how many numbers and how many bytes one has
-priv fn column(t: ElementType, size: u64) -> (u64, u64) { let n: u64 = match t { .Mat2 => 2, .Mat3 => 3, .Mat4 => 4, _ => t.parts() }; (n, if t.parts() > 4 || t is .Mat2 { (n * size + 3) / 4 * 4 } else { n * size }) }
+priv fn column(t: ElementType, size: u64) -> (u64, u64) { let n: u64 = match t { .Mat2 => 2, .Mat3 => 3, .Mat4 => 4, _ => t.component_count() }; (n, if t.component_count() > 4 || t is .Mat2 { (n * size + 3) / 4 * 4 } else { n * size }) }
 priv fn padding(t: ElementType, size: u64) -> u64 { let (n, bytes) = column(t, size); bytes - n * size }
-/// How many bytes an element has
-pub fn Accessor.element(a: Accessor) -> u64 { let (n, bytes) = column(a.kind, a.component_type.size()); if n == 0 { 0 } else { a.kind.parts() / n * bytes } }
+/// Bytes of one element. The columns of small matrices are padded to 4 bytes
+pub fn Accessor.element_byte_len(a: Accessor) -> u64 { let (n, bytes) = column(a.kind, a.component_type.byte_len()); if n == 0 { 0 } else { a.kind.component_count() / n * bytes } }
 
-/// The bytes of a buffer view. None if it lies outside of the data, or if it's packed
-pub fn Gltf.view(g: Gltf, id: BufferViewId) -> Option<[u8]> from { g } {
+/// The bytes of a buffer view. None if it lies outside of the data or is compressed
+pub fn Gltf.buffer_view_bytes(g: Gltf, id: BufferViewId) -> Option<[u8]> from { g } {
     if id.at >= g.buffer_views.len() { return .None }
     if packed_of(g.buffer_views[id.at]) is .Some(_) { return .None }
     let (from, size) = (g.buffer_views[id.at].byte_offset, g.buffer_views[id.at].byte_length)
@@ -19,18 +19,18 @@ pub fn Gltf.view(g: Gltf, id: BufferViewId) -> Option<[u8]> from { g } {
     .Some(g.bin.view_of()[from..from + size])
 }
 
-/// The elements of an accessor one behind the other, with everything that `sparse` changes
+/// The elements of an accessor without gaps, with sparse values applied. None if the data is missing or compressed
 @overflow(wrap)
-pub fn Gltf.raw(g: Gltf, id: AccessorId) -> Option<Vec<u8>> {
+pub fn Gltf.accessor_bytes(g: Gltf, id: AccessorId) -> Option<Vec<u8>> {
     if id.at >= g.accessors.len() { return .None }
     let a: view Accessor = g.accessors[id.at]
-    let each = a.element()
+    let each = a.element_byte_len()
     if each == 0 || a.count == 0 { return .None }
     // the last column of a matrix may do without its padding
-    let used = each - padding(a.kind, a.component_type.size())
+    let used = each - padding(a.kind, a.component_type.byte_len())
     let out: Vec<u8> = []
     if a.buffer_view is .Some(v) {
-        let .Some(d) = g.view(v) else { return .None }
+        let .Some(d) = g.buffer_view_bytes(v) else { return .None }
         let stride = g.buffer_views[v.at].byte_stride ?? each
         if stride < each || a.byte_offset > d.len() || d.len() - a.byte_offset < used || (d.len() - a.byte_offset - used) / stride < a.count - 1 { return .None }
         if stride == each && used == each { out = d[a.byte_offset..a.byte_offset + a.count * each].to_vec() }
@@ -39,8 +39,8 @@ pub fn Gltf.raw(g: Gltf, id: AccessorId) -> Option<Vec<u8>> {
         // a small file can't ask for any number of zeros
         if a.count > (g.bin.len() + 65536) * 64 / each { return .None }; out = Vec.filled(a.count * each, 0u8) }
     if a.sparse is .Some(s) {
-        let size = s.indices.component_type.size()
-        let (.Some(at), .Some(new)) = (g.view(s.indices.buffer_view), g.view(s.values.buffer_view)) else { return .None }
+        let size = s.indices.component_type.byte_len()
+        let (.Some(at), .Some(new)) = (g.buffer_view_bytes(s.indices.buffer_view), g.buffer_view_bytes(s.values.buffer_view)) else { return .None }
         if size == 0 || s.indices.byte_offset > at.len() || (at.len() - s.indices.byte_offset) / size < s.count || s.values.byte_offset > new.len() || (new.len() - s.values.byte_offset + each - used) / each < s.count { return .None }
         for i in 0..s.count {
             let to = whole_at(at, s.indices.byte_offset + i * size, s.indices.component_type).to_u64()
@@ -53,14 +53,14 @@ pub fn Gltf.raw(g: Gltf, id: AccessorId) -> Option<Vec<u8>> {
 @overflow(wrap)
 priv fn whole_at(d: [u8], p: u64, c: ComponentType) -> u32 { match c { .U8 | .I8 => d[p].to_u32(), .U16 | .I16 => d[p].to_u32() | d[p + 1].to_u32() << 8u32, _ => std.bytes.load_u32_le(d, p) } }
 
-/// The numbers of an accessor. Normalized ones are between -1 and 1
+/// The values of an accessor as floats. Normalized integers become -1 to 1, and sparse values are applied
 @overflow(wrap)
-pub fn Gltf.reals(g: Gltf, id: AccessorId) -> Option<Vec<f32>> {
-    let .Some(d) = g.raw(id) else { return .None }
+pub fn Gltf.accessor_f32(g: Gltf, id: AccessorId) -> Option<Vec<f32>> {
+    let .Some(d) = g.accessor_bytes(id) else { return .None }
     let a: view Accessor = g.accessors[id.at]
-    let (c, size) = (a.component_type, a.component_type.size())
+    let (c, size) = (a.component_type, a.component_type.byte_len())
     let (rows, bytes) = column(a.kind, size)
-    let out: Vec<f32> = Vec.with_capacity(a.count * a.kind.parts())
+    let out: Vec<f32> = Vec.with_capacity(a.count * a.kind.component_count())
     for i in 0..d.len() / bytes { for k in 0..rows {
         let p = i * bytes + k * size
         out.push(match c {
@@ -74,35 +74,35 @@ pub fn Gltf.reals(g: Gltf, id: AccessorId) -> Option<Vec<f32>> {
     } }
     .Some(move out)
 }
-/// The numbers of an accessor with whole numbers without a sign, such as indices and joints
-pub fn Gltf.wholes(g: Gltf, id: AccessorId) -> Option<Vec<u32>> {
-    let .Some(d) = g.raw(id) else { return .None }
+/// The values of an accessor with unsigned integers, such as indices and joints
+pub fn Gltf.accessor_u32(g: Gltf, id: AccessorId) -> Option<Vec<u32>> {
+    let .Some(d) = g.accessor_bytes(id) else { return .None }
     let c = g.accessors[id.at].component_type
     if !(c is .U8 | .U16 | .U32) { return .None }
-    let size = c.size()
+    let size = c.byte_len()
     .Some([whole_at(d, i * size, c) for i in 0..d.len() / size])
 }
 
-/// Adds data
-pub fn Gltf.add_view(mut g: Gltf, data: [u8], target: Option<Target>) -> BufferViewId {
+/// Appends bytes to `bin`, with a buffer view for them
+pub fn Gltf.add_buffer_view(mut g: Gltf, data: [u8], target: Option<Target>) -> BufferViewId {
     while g.bin.len() & 3 != 0 { g.bin.push(0u8) }
     let from = g.bin.len()
     g.bin.append_copy(data.to_vec())
     g.buffer_views.push(BufferView { buffer: BufferId { at: 0 }, byte_offset: from, byte_length: data.len(), target })
     BufferViewId { at: g.buffer_views.len() - 1 }
 }
-/// Adds numbers with their smallest and largest values. Positions and the times of animations need these
+/// Adds floats as an accessor, with its min and max
 @overflow(wrap)
-pub fn Gltf.add_reals(mut g: Gltf, values: [f32], kind: ElementType, target: Option<Target>) -> AccessorId {
-    let n = std.num.max(kind.parts(), 1)
+pub fn Gltf.add_accessor_f32(mut g: Gltf, values: [f32], kind: ElementType, target: Option<Target>) -> AccessorId {
+    let n = std.num.max(kind.component_count(), 1)
     let data = std.bytes.Bytes.with_capacity(values.len() * 4)
     let (low, high): (Vec<f64>, Vec<f64>) = (Vec.filled(n, f64.INFINITY), Vec.filled(n, 0.0 - f64.INFINITY))
     for i in 0..values.len() { let x = values[i]; data.push_u32_le(x.to_bits()); let f = x.to_f64(); let k = i % n; if f < low[k] { low[k] = f }; if f > high[k] { high[k] = f } }
-    let v = g.add_view(data.view_of(), target)
+    let v = g.add_buffer_view(data.view_of(), target)
     g.accessors.push(Accessor { buffer_view: .Some(v), component_type: .F32, count: values.len() / n, kind: kind.clone(), min: move low, max: move high })
     AccessorId { at: g.accessors.len() - 1 }
 }
-/// Adds the indices of a mesh, with 2 bytes each if that's enough
+/// Adds the indices of a primitive, with 16 bits each if they fit
 @overflow(wrap)
 pub fn Gltf.add_indices(mut g: Gltf, values: [u32]) -> AccessorId {
     let most = 0u32
@@ -111,24 +111,24 @@ pub fn Gltf.add_indices(mut g: Gltf, values: [u32]) -> AccessorId {
     let small = most < 65535
     let data = std.bytes.Bytes.with_capacity(values.len() * 4)
     for x in values { if small { data.push_byte((x & 255).to_u8()); data.push_byte((x >> 8u32).to_u8()) } else { data.push_u32_le(x) } }
-    let v = g.add_view(data.view_of(), .Some(.Indices))
+    let v = g.add_buffer_view(data.view_of(), .Some(.Indices))
     g.accessors.push(Accessor { buffer_view: .Some(v), component_type: if small { .U16 } else { .U32 }, count: values.len(), kind: .Scalar })
     AccessorId { at: g.accessors.len() - 1 }
 }
-/// Adds the corners and triangles of a part of a mesh. `words` has all numbers of one corner after the other, as `parts` says, with joints as two whole numbers in each word.
-/// low, high: the box around it, which can be larger if a shader moves it
+/// Adds an interleaved vertex buffer with its indices, and returns the primitive. `words` has all attributes of a vertex one after the other, in the order of `parts`; joints are two integers in each word.
+/// `low` and `high` are the bounding box. It can be larger than the mesh if a shader moves the vertices
 @overflow(wrap)
-pub fn Gltf.add_part(mut g: Gltf, words: [u32], parts: [(str, ElementType)], low: [f32; 3], high: [f32; 3], indices: [u32], material: MaterialId) -> Primitive {
+pub fn Gltf.add_primitive(mut g: Gltf, words: [u32], parts: [(str, ElementType)], low: [f32; 3], high: [f32; 3], indices: [u32], material: MaterialId) -> Primitive {
     let r = Primitive { material: .Some(material) }
     let data = std.bytes.Bytes.with_capacity(words.len() * 4)
     for x in words { data.push_u32_le(x) }
-    let v = g.add_view(data.view_of(), .Some(.Vertices))
+    let v = g.add_buffer_view(data.view_of(), .Some(.Vertices))
     let made: Vec<Accessor> = []
     let stride = 0u64
     for (name, kind) in parts {
         let a = Accessor { buffer_view: .Some(v), byte_offset: stride, component_type: if name.starts_with("JOINTS_") { .U16 } else { .F32 }, count: 0, kind: kind.clone() }
         if name == "POSITION" { a.min = [x.to_f64() for x in low]; a.max = [x.to_f64() for x in high] }
-        stride += a.element()
+        stride += a.element_byte_len()
         r.attributes.push((name.clone(), AccessorId { at: g.accessors.len() + made.len() }))
         made.push(move a)
     }
@@ -137,10 +137,10 @@ pub fn Gltf.add_part(mut g: Gltf, words: [u32], parts: [(str, ElementType)], low
     r.indices = .Some(g.add_indices(indices))
     r
 }
-/// The accessor of an attribute
+/// The accessor of an attribute, such as "POSITION"
 pub fn Primitive.attribute(p: Primitive, name: str) -> Option<AccessorId> { for (k, i) in p.attributes { if k == name { return .Some(i) } }; .None }
-/// The image of a texture, whatever format it's in. One that needs an extension comes before the one for everybody
-pub fn Texture.picture(t: Texture) -> Option<ImageId> {
+/// The image of a texture, also from KHR_texture_basisu, EXT_texture_webp and EXT_texture_avif
+pub fn Texture.image(t: Texture) -> Option<ImageId> {
     if t.khr_texture_basisu is .Some(x) { if x.source is .Some(i) { return .Some(i) } }
     if t.ext_texture_avif is .Some(x) { if x.source is .Some(i) { return .Some(i) } }
     if t.ext_texture_webp is .Some(x) { if x.source is .Some(i) { return .Some(i) } }

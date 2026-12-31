@@ -1,76 +1,76 @@
 namespace gltf.gltf_tests
 
 const BOX: str = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"children\":[1,2],\"extras\":{\"a\":1}},{\"mesh\":0},{\"mesh\":0,\"skin\":0}],\"skins\":[{\"joints\":[0,1]}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1,\"material\":2}]}],\"materials\":[{\"name\":\"no\",\"normalTexture\":{\"index\":0}},{\"name\":\"no\"},{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":1,\"extensions\":{\"KHR_texture_transform\":{\"scale\":[2,2]}}},\"roughnessFactor\":0.5},\"extensions\":{\"KHR_materials_ior\":{},\"KHR_materials_volume\":{\"thicknessFactor\":2}}}],\"textures\":[{\"source\":0},{\"source\":1,\"sampler\":0},{\"source\":1,\"sampler\":1}],\"samplers\":[{},{\"name\":\"b\"}],\"images\":[{\"uri\":\"a.png\"},{\"uri\":\"b.png\"}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6}],\"buffers\":[{\"byteLength\":44,\"uri\":\"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAABAAIAAAA=\"}],\"extensionsUsed\":[\"KHR_texture_transform\",\"KHR_materials_ior\",\"KHR_materials_volume\"]}"
-fn box() -> gltf.Gltf fails { gltf.Bad } { gltf.open(std.bytes.of_str(BOX), [])? }
+fn box() -> gltf.Gltf fails { gltf.Error } { gltf.open(std.bytes.of_str(BOX), [])? }
 
 test "a file is typed, and the same again after writing" {
     let g = box()?
     assert g.nodes.len() == 3 && g.nodes[1].mesh == .Some(gltf.MeshId { at: 0 })
     assert g.materials[2].khr_materials_ior is .Some(_)
     if g.materials[2].khr_materials_volume is .Some(v) { assert v.thickness_factor == 2.0 && v.attenuation_color == [1.0, 1.0, 1.0] } else { assert false }
-    assert gltf.extra(g.nodes[0].more, .Key, "extras") is .Some(_)
+    assert gltf.find_untyped(g.nodes[0].untyped, .Key, "extras") is .Some(_)
     assert g.accessors[0].component_type == .F32 && g.meshes[0].primitives[0].mode == .Triangles
-    let again = gltf.open(g.glb(), [])?
-    assert again.json() == g.json()
-    assert (g.reals(gltf.AccessorId { at: 0 }) ?? []) == [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
-    assert (again.wholes(gltf.AccessorId { at: 1 }) ?? []) == [0u32, 1, 2]
+    let again = gltf.open(g.to_glb(), [])?
+    assert again.to_json() == g.to_json()
+    assert (g.accessor_f32(gltf.AccessorId { at: 0 }) ?? []) == [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    assert (again.accessor_u32(gltf.AccessorId { at: 1 }) ?? []) == [0u32, 1, 2]
 }
 test "what isn't used goes, and numbers follow" {
     let g = box()?
-    try { g.prune([.Material, .Texture, .Image, .Sampler], [])? } catch { gltf.Unknown { .. } => { assert false } }
+    try { g.prune([.Material, .Texture, .Image, .Sampler], [])? } catch { gltf.UnknownExtensions { .. } => { assert false } }
     assert g.materials.len() == 1 && g.textures.len() == 1 && g.images.len() == 1 && g.samplers.len() == 1
     assert g.images[0].uri == "b.png" && g.meshes[0].primitives[0].material == .Some(gltf.MaterialId { at: 0 })
     if g.materials[0].pbr_metallic_roughness is .Some(p) { if p.base_color_texture is .Some(t) { assert t.index.at == 0 && t.khr_texture_transform is .Some(_) } else { assert false } } else { assert false }
 }
 test "a thing that's taken out takes along what needs it" {
     let g = box()?
-    try { g.remove(.Node, [1], [])? } catch { gltf.Unknown { .. } => { assert false } }
+    try { g.remove(.Node, [1], [])? } catch { gltf.UnknownExtensions { .. } => { assert false } }
     // the skin has lost a joint, so it goes as well, and its node loses it
     assert g.nodes.len() == 2 && g.skins.len() == 0 && g.nodes[1].skin is .None
     assert g.nodes[0].children == [gltf.NodeId { at: 1 }]
 }
 test "the same things are joined" {
     let g = box()?
-    try { g.join([])? } catch { gltf.Unknown { .. } => { assert false } }
+    try { g.dedup([])? } catch { gltf.UnknownExtensions { .. } => { assert false } }
     assert g.samplers.len() == 1 && g.textures.len() == 2 && g.materials.len() == 3
 }
 test "unknown extensions stop it" {
     let g = gltf.open(std.bytes.of_str(BOX.replace("\"extensionsUsed\":[", "\"extensionsUsed\":[\"MY_thing\",")), [])?
     let names: Vec<str> = []
-    try { g.prune([.Material], [])? } catch { gltf.Unknown { names: n } => { names = n } }
+    try { g.prune([.Material], [])? } catch { gltf.UnknownExtensions { names: n } => { names = n } }
     assert names == ["MY_thing"] && g.materials.len() == 3
-    try { g.prune([.Material], ["MY_thing"])? } catch { gltf.Unknown { .. } => { assert false } }
+    try { g.prune([.Material], ["MY_thing"])? } catch { gltf.UnknownExtensions { .. } => { assert false } }
     assert g.materials.len() == 1
 }
 test "pointers of animations have the new numbers, and what they point to stays" {
     let g = gltf.open(std.bytes.of_str(BOX.replace("\"extensionsUsed\":[", "\"animations\":[{\"samplers\":[{\"input\":0,\"output\":0}],\"channels\":[{\"sampler\":0,\"target\":{\"path\":\"pointer\",\"extensions\":{\"KHR_animation_pointer\":{\"pointer\":\"/materials/1/alphaCutoff\"}}}}]}],\"extensionsUsed\":[\"KHR_animation_pointer\",")), [])?
-    try { g.prune([.Material], [])? } catch { gltf.Unknown { .. } => { assert false } }
+    try { g.prune([.Material], [])? } catch { gltf.UnknownExtensions { .. } => { assert false } }
     assert g.materials.len() == 2
     if g.animations[0].channels[0].target.khr_animation_pointer is .Some(p) { assert p.pointer == "/materials/0/alphaCutoff" } else { assert false }
 }
 test "keyframes on the way go" {
     let g = gltf.Gltf { asset: gltf.Asset { version: "2.0" } }
-    let times = g.add_reals([0.0f32, 1.0, 2.0, 3.0], .Scalar, .None)
-    let values = g.add_reals([0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0], .Vec3, .None)
+    let times = g.add_accessor_f32([0.0f32, 1.0, 2.0, 3.0], .Scalar, .None)
+    let values = g.add_accessor_f32([0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0], .Vec3, .None)
     g.nodes.push(gltf.Node {})
     g.animations.push(gltf.Animation { samplers: [gltf.AnimationSampler { input: times, output: values }], channels: [gltf.AnimationChannel { sampler: 0, target: gltf.AnimationChannelTarget { node: .Some(gltf.NodeId { at: 0 }), path: .Translation } }] })
     g.resample(0.00001)
-    assert (g.reals(g.animations[0].samplers[0].input) ?? []) == [0.0f32, 2.0, 3.0]
-    assert (g.reals(g.animations[0].samplers[0].output) ?? []) == [0.0f32, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0]
+    assert (g.accessor_f32(g.animations[0].samplers[0].input) ?? []) == [0.0f32, 2.0, 3.0]
+    assert (g.accessor_f32(g.animations[0].samplers[0].output) ?? []) == [0.0f32, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0]
 }
 test "errors say where" {
-    let why = try { let _ = gltf.open(b"{\"asset\":{\"version\":\"2.0\"},\"accessors\":[{\"componentType\":5126,\"type\":\"VEC3\"}]}", [])?; "" } catch { gltf.Bad { why } => why }
+    let why = try { let _ = gltf.open(b"{\"asset\":{\"version\":\"2.0\"},\"accessors\":[{\"componentType\":5126,\"type\":\"VEC3\"}]}", [])?; "" } catch { gltf.Error { why } => why }
     assert why == "/accessors/0/count is missing or has the wrong type"
 }
 test "all kinds at once leave animations and packed data as they are" {
     let g = gltf.open(std.bytes.of_str(BOX.replace("\"extensionsUsed\":[", "\"animations\":[{\"samplers\":[{\"input\":0,\"output\":0}],\"channels\":[{\"sampler\":0,\"target\":{\"node\":1,\"path\":\"scale\"}}]}],\"extensionsUsed\":[\"EXT_meshopt_compression\",").replace("{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6}", "{\"buffer\":0,\"byteLength\":6,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6,\"byteStride\":2,\"count\":3,\"mode\":\"INDICES\"}}}")), [])?
-    try { g.prune(gltf.KINDS, [])?; g.join([])? } catch { gltf.Unknown { .. } => { assert false } }
-    let r = gltf.open(g.glb(), [])?
+    try { g.prune(gltf.KINDS, [])?; g.dedup([])? } catch { gltf.UnknownExtensions { .. } => { assert false } }
+    let r = gltf.open(g.to_glb(), [])?
     assert r.animations[0].samplers.len() == 1 && r.animations[0].channels.len() == 1 && r.buffer_views[1].ext_meshopt_compression is .Some(_)
 }
 test "the picture of the file itself stays" {
-    let g = gltf.read(b"{\"asset\":{\"version\":\"2.0\",\"thumbnail\":2},\"images\":[{\"uri\":\"a\"},{\"uri\":\"b\"},{\"uri\":\"c\"}]}")?
-    try { g.prune([gltf.Kind.Image], [])? } catch { gltf.Unknown { .. } => { assert false } }
+    let g = gltf.parse(b"{\"asset\":{\"version\":\"2.0\",\"thumbnail\":2},\"images\":[{\"uri\":\"a\"},{\"uri\":\"b\"},{\"uri\":\"c\"}]}")?
+    try { g.prune([gltf.Kind.Image], [])? } catch { gltf.UnknownExtensions { .. } => { assert false } }
     assert g.images.len() == 1 && g.images[0].uri == "c" && g.asset.thumbnail == .Some(gltf.ImageId { at: 0 })
 }
 
@@ -79,12 +79,12 @@ test "a part of a mesh is made from its corners" {
     let words: Vec<u32> = []
     for i in 0..3u32 { for x in [i.to_f32(), 1.0, 2.0] { words.push(x.to_bits()) }; words.push(i | 7u32 << 16u32); words.push(0u32) }
     g.materials.push(gltf.Material {})
-    let p = g.add_part(words, [("POSITION", .Vec3), ("JOINTS_0", .Vec4)], [0.0, 1.0, 2.0], [2.0, 1.0, 2.0], [0u32, 1, 2], gltf.MaterialId { at: 0 })
+    let p = g.add_primitive(words, [("POSITION", .Vec3), ("JOINTS_0", .Vec4)], [0.0, 1.0, 2.0], [2.0, 1.0, 2.0], [0u32, 1, 2], gltf.MaterialId { at: 0 })
     let .Some(at) = p.attribute("POSITION") else { assert false; return }
-    assert (g.reals(at) ?? []) == [0.0f32, 1.0, 2.0, 1.0, 1.0, 2.0, 2.0, 1.0, 2.0]
+    assert (g.accessor_f32(at) ?? []) == [0.0f32, 1.0, 2.0, 1.0, 1.0, 2.0, 2.0, 1.0, 2.0]
     assert g.accessors[at.at].max == [2.0, 1.0, 2.0] && g.accessors[at.at].count == 3
     let .Some(joints) = p.attribute("JOINTS_0") else { assert false; return }
-    assert (g.wholes(joints) ?? []) == [0u32, 7, 0, 0, 1, 7, 0, 0, 2, 7, 0, 0]
+    assert (g.accessor_u32(joints) ?? []) == [0u32, 7, 0, 0, 1, 7, 0, 0, 2, 7, 0, 0]
     assert p.attribute("NORMAL") is .None
 }
 test "places of nodes, also in a circle" {
@@ -92,13 +92,13 @@ test "places of nodes, also in a circle" {
     g.nodes.push(gltf.Node { translation: [1.0, 2.0, 3.0], scale: [2.0, 2.0, 2.0], children: [gltf.NodeId { at: 1 }, gltf.NodeId { at: 9 }] })
     g.nodes.push(gltf.Node { translation: [1.0, 0.0, 0.0], children: [gltf.NodeId { at: 0 }] })
     g.scenes.push(gltf.Scene { nodes: [gltf.NodeId { at: 0 }] })
-    let all = g.placed(gltf.SceneId { at: 0 })
+    let all = g.world_matrices(gltf.SceneId { at: 0 })
     assert all.len() == 2 && all[1].0.at == 1 && all[1].1[12] == 3.0 && all[1].1[13] == 2.0
-    assert g.placed(gltf.SceneId { at: 5 }).len() == 0
+    assert g.world_matrices(gltf.SceneId { at: 5 }).len() == 0
 }
 test "textures of Needle's extensions follow" {
     let g = gltf.open(b"{\"asset\":{\"version\":\"2.0\"},\"extensionsUsed\":[\"NEEDLE_pixel_impostor\"],\"textures\":[{},{\"name\":\"a\"},{\"name\":\"b\"}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0,\"nodes\":[{\"mesh\":0}],\"accessors\":[{\"componentType\":5126,\"type\":\"VEC3\",\"count\":1},{\"componentType\":5126,\"type\":\"VEC3\",\"count\":2}],\"meshes\":[{\"primitives\":[{\"attributes\":{},\"extensions\":{\"NEEDLE_pixel_impostor\":{\"version\":\"4.0\",\"atlas\":{\"index\":1},\"indexAtlas\":{\"index\":2},\"surfacePoints\":1}}}]}]}", [])?
-    try { g.prune([.Texture, .Accessor], [])? } catch { gltf.Unknown { .. } => { assert false } }
+    try { g.prune([.Texture, .Accessor], [])? } catch { gltf.UnknownExtensions { .. } => { assert false } }
     assert g.textures.len() == 2 && g.accessors.len() == 1
     let .Some(e) = g.meshes[0].primitives[0].needle_pixel_impostor else { assert false; return }
     let .Some(a) = e.atlas else { assert false; return }
@@ -107,26 +107,26 @@ test "textures of Needle's extensions follow" {
 }
 
 test "the pictures of pixel impostors stay, and keep their numbers right" {
-    let g = gltf.read(b"{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"extensionsUsed\":[\"NEEDLE_pixel_impostor\"],\"images\":[{\"uri\":\"a\"},{\"uri\":\"b\"},{\"uri\":\"b\"},{\"uri\":\"c\"}],\"textures\":[{\"source\":0},{\"source\":1},{\"source\":2},{\"source\":3}],\"materials\":[{}],\"meshes\":[{\"primitives\":[{\"attributes\":{},\"material\":0,\"extensions\":{\"NEEDLE_pixel_impostor\":{\"atlas\":{\"index\":2},\"normalAtlas\":{\"index\":3},\"ormAtlas\":{\"index\":1}}}}]}]}")?
-    try { g.join([])?; g.prune(gltf.KINDS, [])? } catch { gltf.Unknown { .. } => { assert false } }
+    let g = gltf.parse(b"{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"extensionsUsed\":[\"NEEDLE_pixel_impostor\"],\"images\":[{\"uri\":\"a\"},{\"uri\":\"b\"},{\"uri\":\"b\"},{\"uri\":\"c\"}],\"textures\":[{\"source\":0},{\"source\":1},{\"source\":2},{\"source\":3}],\"materials\":[{}],\"meshes\":[{\"primitives\":[{\"attributes\":{},\"material\":0,\"extensions\":{\"NEEDLE_pixel_impostor\":{\"atlas\":{\"index\":2},\"normalAtlas\":{\"index\":3},\"ormAtlas\":{\"index\":1}}}}]}]}")?
+    try { g.dedup([])?; g.prune(gltf.KINDS, [])? } catch { gltf.UnknownExtensions { .. } => { assert false } }
     assert g.images.len() == 2 && g.textures.len() == 2
-    assert g.json().contains("\"atlas\":{\"index\":0}") && g.json().contains("\"normalAtlas\":{\"index\":1}") && g.json().contains("\"ormAtlas\":{\"index\":0}")
+    assert g.to_json().contains("\"atlas\":{\"index\":0}") && g.to_json().contains("\"normalAtlas\":{\"index\":1}") && g.to_json().contains("\"ormAtlas\":{\"index\":0}")
 }
 
 test "what a file has to have is written even if it's empty" {
-    let g = gltf.read(b"{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"extensions\":{\"NEEDLE_hull_effect\":{\"version\":1,\"mode\":\"outline\",\"values\":{}}}}],\"meshes\":[{\"primitives\":[{\"attributes\":{}}]}]}")?
-    assert g.json().contains("\"values\":{}") && g.json().contains("\"attributes\":{}")
+    let g = gltf.parse(b"{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"extensions\":{\"NEEDLE_hull_effect\":{\"version\":1,\"mode\":\"outline\",\"values\":{}}}}],\"meshes\":[{\"primitives\":[{\"attributes\":{}}]}]}")?
+    assert g.to_json().contains("\"values\":{}") && g.to_json().contains("\"attributes\":{}")
 }
 
 test "an extension goes with the last thing in its list" {
-    let g = gltf.read(b"{\"asset\":{\"version\":\"2.0\"},\"extensionsUsed\":[\"KHR_lights_punctual\"],\"extensions\":{\"KHR_lights_punctual\":{\"lights\":[{\"type\":\"point\"}]}}}")?
-    try { g.prune(gltf.KINDS, [])? } catch { gltf.Unknown { .. } => { assert false } }
-    assert g.khr_lights_punctual is .None && !g.json().contains("lights\":")
+    let g = gltf.parse(b"{\"asset\":{\"version\":\"2.0\"},\"extensionsUsed\":[\"KHR_lights_punctual\"],\"extensions\":{\"KHR_lights_punctual\":{\"lights\":[{\"type\":\"point\"}]}}}")?
+    try { g.prune(gltf.KINDS, [])? } catch { gltf.UnknownExtensions { .. } => { assert false } }
+    assert g.khr_lights_punctual is .None && !g.to_json().contains("lights\":")
 }
 
 test "addresses with data in capitals and without padding, and a matrix that ends with its last number" {
     for uri in ["DATA:application/octet-stream;BASE64,AQIDAAQFBgAHCAk=", "data:application/octet-stream;base64,AQIDAAQFBgAHCAk"] {
         let g = gltf.open(std.bytes.of_str("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"uri\":\"$uri\",\"byteLength\":11}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":11}],\"accessors\":[{\"bufferView\":0,\"componentType\":5121,\"type\":\"MAT3\",\"count\":1}]}"), [])?
-        assert g.reals(gltf.AccessorId { at: 0 }) == .Some([1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])
+        assert g.accessor_f32(gltf.AccessorId { at: 0 }) == .Some([1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])
     }
 }

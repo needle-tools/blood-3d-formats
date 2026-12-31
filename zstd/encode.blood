@@ -588,9 +588,9 @@ priv fn zs_part(d: [u8], links: ZsLinks, from: u64, to: u64) -> Vec<u8> {
     out
 }
 
-/// `d` as a Zstandard frame, as small as this can make it.
+/// Compresses `d` as one Zstandard frame
 @overflow(wrap)
-pub fn zstd(d: [u8]) -> Vec<u8> needs { std.tasks.Tasks } {
+pub fn compress(d: [u8]) -> Vec<u8> needs { std.tasks.Tasks } {
     let out: Vec<u8> = [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0xa0u8]
     for i in 0..4u64 { out.push(((d.len() >> (i * 8)) & 255).to_u8()) }
     if d.len() == 0 { for v in [1u8, 0u8, 0u8] { out.push(v) }; return out }

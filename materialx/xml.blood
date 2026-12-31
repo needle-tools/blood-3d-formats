@@ -7,7 +7,7 @@ priv const MOST_BYTES: u64 = 0x4000000
 priv const MOST_ELEMENTS: u64 = 0x80000
 priv const DEEPEST: u64 = 100
 
-pub enum Bad {
+pub enum Error {
     /// Not XML, or not MaterialX. at: which byte
     Text { at: u64, what: str }
     /// There is no material, or none with that name
@@ -66,7 +66,7 @@ priv fn plain(b: [u8]) -> str {
 }
 
 /// Reads a document. get: gives the bytes of a file that it includes, by its name
-pub fn Document.read(file: [u8], get: str -> Option<Vec<u8>> from { get }) -> Document fails { Bad } {
+pub fn Document.read(file: [u8], get: str -> Option<Vec<u8>> from { get }) -> Document fails { Error } {
     let d = Document { all: [], notes: [], names: Map.new<str, u32>() }
     let waiting = d.add(file)?
     // files that this one includes, and those that they include. Each only once
@@ -77,7 +77,7 @@ pub fn Document.read(file: [u8], get: str -> Option<Vec<u8>> from { get }) -> Do
         i = i + 1
         if !seen.insert(name.clone()) { continue }
         let there = get(name)
-        if move there is .Some(b) { let more = try { d.add(b)? } catch { Bad.Text { what, .. } => { d.notes.push("$name: $what"); Vec.new<str>() }, Bad.Material(_) => Vec.new<str>() }; for x in more { waiting.push(x.clone()) } }
+        if move there is .Some(b) { let more = try { d.add(b)? } catch { Error.Text { what, .. } => { d.notes.push("$name: $what"); Vec.new<str>() }, Error.Material(_) => Vec.new<str>() }; for x in more { waiting.push(x.clone()) } }
         else { d.notes.push("$name: the file isn't there") }
     }
     for i in 0..d.all.len() { if d.all[i].parent == 0u32 { let n = d.all[i].get("name"); if n != "" && !d.names.contains(n) { d.names.insert(move n, i.to_u32()) } } }
@@ -85,9 +85,9 @@ pub fn Document.read(file: [u8], get: str -> Option<Vec<u8>> from { get }) -> Do
 }
 /// The elements of one more file. Returns the files that it includes
 @overflow(wrap)
-fn Document.add(mut d: Document, b: [u8]) -> Vec<str> fails { Bad } {
-    if b.len() > MOST_BYTES { fail Bad.Text { at: 0, what: "the file is too large" } }
-    if b.len() > 1 && (b[0] == 0xffu8 && b[1] == 0xfeu8 || b[0] == 0xfeu8 && b[1] == 0xffu8) { fail Bad.Text { at: 0, what: "only UTF-8 is supported" } }
+fn Document.add(mut d: Document, b: [u8]) -> Vec<str> fails { Error } {
+    if b.len() > MOST_BYTES { fail Error.Text { at: 0, what: "the file is too large" } }
+    if b.len() > 1 && (b[0] == 0xffu8 && b[1] == 0xfeu8 || b[0] == 0xfeu8 && b[1] == 0xffu8) { fail Error.Text { at: 0, what: "only UTF-8 is supported" } }
     let more: Vec<str> = []
     // elements that are open
     let open: Vec<u32> = []
@@ -106,10 +106,10 @@ fn Document.add(mut d: Document, b: [u8]) -> Vec<str> fails { Bad } {
         }
         if next == '/' {
             let e = next_of(b, i, ">")
-            if e >= b.len() { fail Bad.Text { at: i, what: "the file ends too early" } }
+            if e >= b.len() { fail Error.Text { at: i, what: "the file ends too early" } }
             let k = i + 2
             while k < e && !space(b[k]) { k = k + 1 }
-            if open.len() == 0 || d.all[open[open.len() - 1].to_u64()].name != std.text.from_utf8_lossy(b[i + 2..k].to_vec()) { fail Bad.Text { at: i, what: "an element ends that didn't begin" } }
+            if open.len() == 0 || d.all[open[open.len() - 1].to_u64()].name != std.text.from_utf8_lossy(b[i + 2..k].to_vec()) { fail Error.Text { at: i, what: "an element ends that didn't begin" } }
             open.truncate(open.len() - 1)
             if open.len() == 0 { done = true; break }
             i = e + 1
@@ -120,32 +120,32 @@ fn Document.add(mut d: Document, b: [u8]) -> Vec<str> fails { Bad } {
         i = i + 1
         while i < b.len() && !ends_name(b[i]) { i = i + 1 }
         let name = std.text.from_utf8_lossy(b[from + 1..i].to_vec())
-        if name == "" { fail Bad.Text { at: from, what: "an element has no name" } }
+        if name == "" { fail Error.Text { at: from, what: "an element has no name" } }
         let attributes: Vec<(str, str)> = []
         let closed = false
         while true {
             while i < b.len() && space(b[i]) { i = i + 1 }
-            if i >= b.len() { fail Bad.Text { at: from, what: "the file ends too early" } }
+            if i >= b.len() { fail Error.Text { at: from, what: "the file ends too early" } }
             if b[i] == '>' { i = i + 1; break }
             if b[i] == '/' && i + 1 < b.len() && b[i + 1] == '>' { i = i + 2; closed = true; break }
             let a = i
             while i < b.len() && !ends_name(b[i]) { i = i + 1 }
             let key = std.text.from_utf8_lossy(b[a..i].to_vec())
             while i < b.len() && space(b[i]) { i = i + 1 }
-            if key == "" || i + 1 >= b.len() || b[i] != '=' { fail Bad.Text { at: a, what: "an attribute has no value" } }
+            if key == "" || i + 1 >= b.len() || b[i] != '=' { fail Error.Text { at: a, what: "an attribute has no value" } }
             i = i + 1
             while i < b.len() && space(b[i]) { i = i + 1 }
-            if i >= b.len() || b[i] != '"' && b[i] != '\'' { fail Bad.Text { at: a, what: "an attribute has no value" } }
+            if i >= b.len() || b[i] != '"' && b[i] != '\'' { fail Error.Text { at: a, what: "an attribute has no value" } }
             let (q, v) = (b[i], i + 1)
             i = v
             while i < b.len() && b[i] != q { i = i + 1 }
-            if i >= b.len() { fail Bad.Text { at: a, what: "the file ends too early" } }
+            if i >= b.len() { fail Error.Text { at: a, what: "the file ends too early" } }
             attributes.push((move key, plain(b[v..i])))
             i = i + 1
         }
-        if d.all.len() >= MOST_ELEMENTS || open.len() >= DEEPEST { fail Bad.Text { at: from, what: "the file has too many elements" } }
+        if d.all.len() >= MOST_ELEMENTS || open.len() >= DEEPEST { fail Error.Text { at: from, what: "the file has too many elements" } }
         if open.len() == 0 {
-            if name != "materialx" { fail Bad.Text { at: from, what: "this isn't a MaterialX file" } }
+            if name != "materialx" { fail Error.Text { at: from, what: "this isn't a MaterialX file" } }
             // the elements of other files end up in the first one, with what counts for all of them there
             if d.all.len() == 0 { d.all.push(Element { name: move name, attributes: move attributes, kids: [], parent: NONE }); open.push(0u32) }
             else {
@@ -166,7 +166,7 @@ fn Document.add(mut d: Document, b: [u8]) -> Vec<str> fails { Bad } {
         d.all.push(Element { name: move name, attributes: move attributes, kids: [], parent: up })
         if !closed { open.push(at) }
     }
-    if !done { fail Bad.Text { at: b.len(), what: if d.all.len() == 0 { "this isn't a MaterialX file" } else { "the file ends too early" } } }
+    if !done { fail Error.Text { at: b.len(), what: if d.all.len() == 0 { "this isn't a MaterialX file" } else { "the file ends too early" } } }
     more
 }
 

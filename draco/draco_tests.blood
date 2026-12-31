@@ -31,7 +31,7 @@ priv fn measured(out: [u8]) -> (f32, f32, f32) {
 test "both ways to store triangles" {
     for walked in [true, false] {
         let out = [0u8; 60]
-        assert blood_draco.unpack(if walked { WALKED[0..] } else { LISTED[0..] }, WISHES, mut out) == blood_draco.OK
+        assert blood_draco.decode_into(if walked { WALKED[0..] } else { LISTED[0..] }, WISHES, mut out) == blood_draco.OK
         let (area, x, y) = measured(out)
         // corners 1 and 2 belong to both
         assert (area - 4.0).abs() < 0.03 && (x - 3.0).abs() < 0.03 && (y - 6.0).abs() < 0.05
@@ -39,20 +39,20 @@ test "both ways to store triangles" {
 }
 
 test "what is in a file" {
-    let .Some(o) = blood_draco.undraco(WALKED, 2) else { assert false; return }
+    let .Some(o) = blood_draco.decode(WALKED, 2) else { assert false; return }
     assert o.indices.len() == 6 && o.points == 4 && o.fields.len() == 1
     assert o.fields[0].id == 0 && o.fields[0].size == 3
     // more triangles than the glTF file says
-    assert blood_draco.undraco(WALKED, 1) is .None
+    assert blood_draco.decode(WALKED, 1) is .None
 }
 
 test "damaged files and wishes that don't fit are refused" {
     let out = [0u8; 60]
-    for n in 0..79u64 { assert blood_draco.unpack(WALKED[0..n], WISHES, mut out) != blood_draco.OK }
+    for n in 0..79u64 { assert blood_draco.decode_into(WALKED[0..n], WISHES, mut out) != blood_draco.OK }
     let other = WISHES
     other[6] = 5
-    assert blood_draco.unpack(WALKED, other, mut out) == blood_draco.OTHER
-    assert blood_draco.unpack(WALKED, WISHES, mut out[0..59]) == blood_draco.OTHER
+    assert blood_draco.decode_into(WALKED, other, mut out) == blood_draco.MISMATCH
+    assert blood_draco.decode_into(WALKED, WISHES, mut out[0..59]) == blood_draco.MISMATCH
 }
 
 /// A bent sheet of `side` * `side` squares: indices, positions, normals and texture coordinates
@@ -79,18 +79,18 @@ test "what is packed comes back" {
         let count = places.len() / 3
         let ids: Vec<i32> = []
         for i in 0..count { ids.push((i & 255).to_i32()) }
-        let .Some(a) = blood_draco.quantized(.Position, 3, 14, places) else { assert false; return }
-        let .Some(b) = blood_draco.octahedral(10, normals) else { assert false; return }
-        let .Some(c) = blood_draco.quantized(.TexCoord, 2, 12, coords) else { assert false; return }
-        let .Some(p) = blood_draco.pack([move a, move b, move c, blood_draco.plain(.Generic, 5121, 1, move ids)], indices, count) else { assert false; return }
+        let .Some(a) = blood_draco.quantized_attribute(.Position, 3, 14, places) else { assert false; return }
+        let .Some(b) = blood_draco.octahedral_attribute(10, normals) else { assert false; return }
+        let .Some(c) = blood_draco.quantized_attribute(.TexCoord, 2, 12, coords) else { assert false; return }
+        let .Some(p) = blood_draco.encode([move a, move b, move c, blood_draco.integer_attribute(.Generic, 5121, 1, move ids)], indices, count) else { assert false; return }
         assert p.faces * 3 == indices.len() && p.vertices == count
         // The sheet is smooth: far less than the 33 bytes that a vertex has
         if side == 40 { assert p.data.len() < count * 8 }
         let n = count.to_u32()
         let wishes = [0u32, 5126, 3, n, 32, 0, 1, 5126, 3, n, 32, 12, 2, 5126, 2, n, 32, 24, 0xffffffff, 5125, 1, indices.len().to_u32(), 4, n * 32]
         let out: Vec<u8> = Vec.filled(count * 32 + indices.len() * 4, 0u8)
-        assert blood_draco.unpack(p.data, wishes, mut out) == blood_draco.OK
-        let .Some(o) = blood_draco.undraco(p.data, p.faces) else { assert false; return }
+        assert blood_draco.decode_into(p.data, wishes, mut out) == blood_draco.OK
+        let .Some(o) = blood_draco.decode(p.data, p.faces) else { assert false; return }
         let id: Vec<u8> = Vec.filled(count, 0u8)
         assert o.write(3, 5121, 1, 1, mut id)
         let met: Vec<bool> = Vec.filled(count, false)
@@ -107,8 +107,8 @@ test "what is packed comes back" {
 }
 
 test "numbers that aren't finite and triangles without a surface are refused" {
-    assert blood_draco.quantized(.Position, 3, 14, [0.0f32, f32.INFINITY, 0.0]) is .None
-    assert blood_draco.octahedral(10, [0.0f32, f32.NAN, 0.0]) is .None
-    let .Some(s) = blood_draco.quantized(.Position, 3, 14, [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0]) else { assert false; return }
-    assert blood_draco.pack([move s], [0u32, 1, 1], 2) is .None
+    assert blood_draco.quantized_attribute(.Position, 3, 14, [0.0f32, f32.INFINITY, 0.0]) is .None
+    assert blood_draco.octahedral_attribute(10, [0.0f32, f32.NAN, 0.0]) is .None
+    let .Some(s) = blood_draco.quantized_attribute(.Position, 3, 14, [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0]) else { assert false; return }
+    assert blood_draco.encode([move s], [0u32, 1, 1], 2) is .None
 }

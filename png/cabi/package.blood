@@ -5,5 +5,5 @@ Package {
     src: "."
     caps: []
     deps: [Dep { name: "blood_png" }]
-    ffi: Ffi { symbols: ["unfilter", "png_rows"] }
+    ffi: Ffi { symbols: ["png_unfilter", "png_decode_rows"] }
 }

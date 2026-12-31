@@ -1,7 +1,8 @@
 /// NEEDLE_pixel_impostor: an object as a grid of cells, in the way that the file wants to be shown. After three-mesh-effects 0.4.0 by Needle (MIT, see NOTICE.md)
 namespace needle_pixel_impostor
 
-pub const VOXELS: str = "NEEDLE_pixel_impostor"
+/// Name of the extension
+pub const EXTENSION: str = "NEEDLE_pixel_impostor"
 
 // The numbers: 0-2 cells, 3 columns of slices in the picture, 4 rows of them, 5-7 where the grid starts, 8-10 its size, 11 and 12 size of the picture, 13 and 14 of that with the bits, 15 how much the
 // baked normals count, 16 pixels of a square, 17 how large it is drawn, 18 how it snaps: 0 to its size, 1 to one square, 2 only its middle. 19 the alpha that counts
@@ -66,7 +67,7 @@ priv const SHELL: str = "let e=vec2u(i.uv.xy*vec2f(num(p+11u),num(p+12u)));let M
 @derive(Copy, Eq)
 priv enum Shown { Shell, Squares, Volume, Screen }
 priv struct Grid { shown: Shown, sparse: bool, normals: bool, dressed: bool, bones: bool = false }
-priv fn Grid.text(g: Grid) -> needle_look.Text {
+priv fn Grid.text(g: Grid) -> needle_look.Shader {
     let sets: Vec<(u32, u32)> = [(materialx.NORMAL_WORD, 3)]
     sets.push((0, 3))
     if g.shown != .Shell { sets.push((3, 1)) }
@@ -76,7 +77,7 @@ priv fn Grid.text(g: Grid) -> needle_look.Text {
     let name = if g.sparse { "march_cells_1" } else { "march_cells_0" }
     let volume = "$CELL${if g.sparse { SPARSE } else { DENSE }}${WALK.replace("fv_find", name)}"
     let pixel = match g.shown { .Shell => SHELL.clone(), .Squares => if g.bones { FLAT.replace("select(0.,1.,b.a>num(p+19u))", "select(0.,1.,b.a>num(p+19u)&&i.color.w>.5)") } else { FLAT.clone() }, .Volume => "$STRAIGHT\n${VOLUME.replace("fv_find", name)}", .Screen => "$SNAP\n${VOLUME.replace("fv_find", name)}" }
-    needle_look.Text {
+    needle_look.Shader {
         vertex: match g.shown { .Shell => "", .Squares => if g.bones { ridden_shader() } else { SQUARE.clone() }, _ => needle_look.CUBE.replace("STRIDE", "15") }, helpers: needle_look.NODE.clone(), reads: match g.shown { .Volume | .Screen => move volume, _ => "" },
         pixel: pixel.replace("NORMAL", if g.normals { BAKED } else { "" }).replace("DRESS", if g.dressed { DRESS } else if g.shown == .Shell { "w11=1.;w9=1.;w8=0.;" } else { "" }), sets, moves: false
     }
@@ -100,19 +101,19 @@ priv fn grid_of(e: gltf.NeedlePixelImpostor) -> Option<(Vec<f32>, Grid)> {
     let bits: [f64; 2] = if sparse { e.index_atlas_size ?? [0.0, 0.0] } else { [1.0, 1.0] }
     if !(picture[0] >= 1.0 && picture[1] >= 1.0 && bits[0] >= 1.0 && bits[1] >= 1.0) { return .None }
     let snap = match show.snap_mode { "single-cell" => 1.0, "center-only" => 2.0, _ => 0.0 }
-    let v = needle_look.narrow([cells[0], cells[1], cells[2], columns, rows, low[0], low[1], low[2], size[0], size[1], size[2], picture[0], picture[1], bits[0], bits[1],
+    let v = needle_look.to_f32([cells[0], cells[1], cells[2], columns, rows, low[0], low[1], low[2], size[0], size[1], size[2], picture[0], picture[1], bits[0], bits[1],
         (show.projected_normal_mix ?? 1.0).clamp(0.0, 1.0), (show.pixel_size ?? 5.0).clamp(1.0, 64.0), (show.splat_scale ?? 1.0).clamp(0.01, 4.0), snap, e.alpha_cutoff ?? 0.5])
     while v.len() < needle_look.HEAD { v.push(0.0) }
     // the part of the grid that has something in it
     let (from, long) = (e.occupied_min ?? low, e.occupied_size ?? size)
     for k in 0..3u64 { if !(long[k] > 0.0) { return .None }; v.push((from[k] + long[k] * 0.5).to_f32()) }
     for x in long { v.push((x * 0.5).to_f32()) }
-    needle_look.put(mut v, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+    needle_look.push_f32(mut v, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
     .Some((move v, Grid { shown, sparse, normals: e.normal_atlas.is_some(), dressed: e.orm_atlas.is_some() && (show.pbr ?? true) }))
 }
 
 /// The middle of each cell and where the picture has it: from the list of the file, or from its shell. None: neither can be read
-priv fn listed_cells(f: needle_look.File, e: gltf.NeedlePixelImpostor, part: gltf.Primitive, v: [f32]) -> Option<Vec<[f32; 5]>> {
+priv fn listed_cells(f: needle_look.Scene, e: gltf.NeedlePixelImpostor, part: gltf.Primitive, v: [f32]) -> Option<Vec<[f32; 5]>> {
     let r: Vec<[f32; 5]> = []
     if f.numbers(e.surface_points, 3) is .Some(x) {
         for n in 0..x.len() / 3 {
@@ -134,20 +135,20 @@ priv fn listed_cells(f: needle_look.File, e: gltf.NeedlePixelImpostor, part: glt
     .Some(move r)
 }
 /// The corners of squares, with the box of the grid
-priv fn carrier(mut f: needle_look.File, words: [u32], v: [f32], order: [u32], material: gltf.MaterialId) -> gltf.Primitive {
+priv fn carrier(mut f: needle_look.Scene, words: [u32], v: [f32], order: [u32], material: gltf.MaterialId) -> gltf.Primitive {
     let (low, high) = ([v[24] - v[27], v[25] - v[28], v[26] - v[29]], [v[24] + v[27], v[25] + v[28], v[26] + v[29]])
-    f.g.add_part(words, [("POSITION", .Vec3), ("TEXCOORD_0", .Vec2), ("TEXCOORD_1", .Vec2), ("COLOR_0", .Vec4)], low, high, order, material)
+    f.g.add_primitive(words, [("POSITION", .Vec3), ("TEXCOORD_0", .Vec2), ("TEXCOORD_1", .Vec2), ("COLOR_0", .Vec4)], low, high, order, material)
 }
-priv fn squares(mut f: needle_look.File, cells: [[f32; 5]], v: [f32], material: gltf.MaterialId) -> gltf.Primitive {
+priv fn squares(mut f: needle_look.Scene, cells: [[f32; 5]], v: [f32], material: gltf.MaterialId) -> gltf.Primitive {
     let (words, order): (Vec<u32>, Vec<u32>) = ([], [])
     for c in cells {
         for k in [0u32, 1, 2, 0, 2, 3] { order.push((words.len() / 11).to_u32() + k) }
-        for (x, y) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] { needle_look.bits(mut words, [0.0f32, 0.0, 0.0, x, y, c[3], c[4], c[0], c[1], c[2], 1.0]) }
+        for (x, y) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] { needle_look.push_bits(mut words, [0.0f32, 0.0, 0.0, x, y, c[3], c[4], c[0], c[1], c[2], 1.0]) }
     }
     carrier(mut f, words, v, order, material)
 }
 /// The corners of the shell of a file as carrier of squares that move with its bones. None: something for that isn't there
-priv fn ridden(f: needle_look.File, part: gltf.Primitive) -> Option<Vec<u32>> {
+priv fn ridden(f: needle_look.Scene, part: gltf.Primitive) -> Option<Vec<u32>> {
     let lists: Vec<(Vec<f32>, u64)> = []
     for (name, n) in [("_VOXEL_CENTER", 3u64), ("_VOXEL_CORNER", 2), ("TEXCOORD_0", 2), ("NORMAL", 3), ("_VOXEL_FACE_MASK", 1)] {
         let .Some(x) = f.numbers(part.attribute(name), n) else { return .None }
@@ -155,12 +156,12 @@ priv fn ridden(f: needle_look.File, part: gltf.Primitive) -> Option<Vec<u32>> {
         lists.push((move x, n))
     }
     let words: Vec<u32> = []
-    for i in 0..lists[0].0.len() / 3 { for (x, n) in lists { needle_look.bits(mut words, x[i * n..i * n + n]) } }
+    for i in 0..lists[0].0.len() / 3 { for (x, n) in lists { needle_look.push_bits(mut words, x[i * n..i * n + n]) } }
     .Some(move words)
 }
 
-/// Shows the grids in the way that their file asks for. Without such a wish, and with a version that isn't known, the mesh of the file stays
-pub fn open(mut f: needle_look.File) {
+/// Replaces voxel impostors with the meshes and materials that draw them. Damaged ones stay as they are, with a note
+pub fn expand(mut f: needle_look.Scene) {
     for i in 0..f.g.meshes.len() {
         let (parts, surfaces, mine): (Vec<gltf.Primitive>, Vec<gltf.Primitive>, bool) = (std.mem.take(mut f.g.meshes[i].primitives), [], false)
         let skinned = false
@@ -168,16 +169,16 @@ pub fn open(mut f: needle_look.File) {
         // parts that leave the bones, and what is shown for them
         let (away, rest): (Vec<u64>, Vec<gltf.Primitive>) = ([], [])
         for k in 0..parts.len() {
-            let .Some(e) = parts[k].needle_pixel_impostor else { if needle_look.damaged(parts[k].more, VOXELS) { f.g.notes.push("$VOXELS: a version or a mode that isn't known, so its plain mesh is shown") }; continue }
+            let .Some(e) = parts[k].needle_pixel_impostor else { if needle_look.is_unreadable(parts[k].untyped, EXTENSION) { f.g.notes.push("$EXTENSION: a version or a mode that isn't known, so its plain mesh is shown") }; continue }
             if e.display is .None { continue }
-            let .Some((v, g)) = grid_of(e) else { f.g.notes.push("$VOXELS: a version or a mode that isn't known, so its plain mesh is shown"); continue }
+            let .Some((v, g)) = grid_of(e) else { f.g.notes.push("$EXTENSION: a version or a mode that isn't known, so its plain mesh is shown"); continue }
             // as in Needle's runtime, a grid that rays go through stays at rest, next to the bones. Squares move with them
             let deep = g.shown == .Volume || g.shown == .Screen
             let still = skinned && deep
             g.bones = skinned && g.shown == .Squares
             let listed = g.sparse && deep
-            let look = gltf.NeedleLook { numbers: needle_look.wide(v), texture0: f.exact(e.atlas), texture1: if g.normals { f.exact(e.normal_atlas) } else { .None }, texture2: if g.dressed { f.exact(e.orm_atlas) } else { .None }, texture3: if listed { f.exact(e.index_atlas) } else { .None } }
-            if look.texture0 is .None || g.normals && look.texture1 is .None || g.dressed && look.texture2 is .None || listed && look.texture3 is .None { f.g.notes.push("$VOXELS: a picture is missing, so its plain mesh is shown"); continue }
+            let look = gltf.NeedleLook { numbers: needle_look.to_f64(v), texture0: f.exact(e.atlas), texture1: if g.normals { f.exact(e.normal_atlas) } else { .None }, texture2: if g.dressed { f.exact(e.orm_atlas) } else { .None }, texture3: if listed { f.exact(e.index_atlas) } else { .None } }
+            if look.texture0 is .None || g.normals && look.texture1 is .None || g.dressed && look.texture2 is .None || listed && look.texture3 is .None { f.g.notes.push("$EXTENSION: a picture is missing, so its plain mesh is shown"); continue }
             if g.shown == .Shell {
                 let m = match parts[k].material { .Some(x) => if x.at < f.g.materials.len() { f.g.materials[x.at].clone() } else { gltf.Material {} }, .None => gltf.Material {} }
                 let material = f.dressed(move m, g.text(), move look)
@@ -187,8 +188,8 @@ pub fn open(mut f: needle_look.File) {
             }
             let cells: Option<Vec<[f32; 5]>> = .None
             let corners: Option<Vec<u32>> = .None
-            if g.bones { corners = ridden(f, parts[k]); if corners is .None { f.g.notes.push("$VOXELS: its shell doesn't say which cells it belongs to, so its plain mesh is shown"); continue } }
-            else if g.shown == .Squares { cells = listed_cells(f, e, parts[k], v); if cells is .None { f.g.notes.push("$VOXELS: its cells can't be read, so its plain mesh is shown"); continue } }
+            if g.bones { corners = ridden(f, parts[k]); if corners is .None { f.g.notes.push("$EXTENSION: its shell doesn't say which cells it belongs to, so its plain mesh is shown"); continue } }
+            else if g.shown == .Squares { cells = listed_cells(f, e, parts[k], v); if cells is .None { f.g.notes.push("$EXTENSION: its cells can't be read, so its plain mesh is shown"); continue } }
             // the triangles that rays meet
             let surface: Option<needle_look.Surface> = .None
             if !g.bones && f.open_picture is .Some(_) {
@@ -223,7 +224,7 @@ pub fn open(mut f: needle_look.File) {
             let (mesh, node) = (gltf.MeshId { at: f.g.meshes.len() }, gltf.NodeId { at: f.g.nodes.len() })
             for s in 0..f.g.scenes.len() {
                 let there = false
-                for (n, _) in f.g.placed(gltf.SceneId { at: s }) { if f.g.nodes[n.at].mesh == .Some(gltf.MeshId { at: i }) { there = true } }
+                for (n, _) in f.g.world_matrices(gltf.SceneId { at: s }) { if f.g.nodes[n.at].mesh == .Some(gltf.MeshId { at: i }) { there = true } }
                 if there { f.g.scenes[s].nodes.push(node) }
             }
             f.g.nodes.push(gltf.Node { name: "pixel impostor", mesh: .Some(mesh) })
@@ -234,4 +235,4 @@ pub fn open(mut f: needle_look.File) {
     }
 }
 /// The part without its extensions, in another material
-priv fn gltf.Primitive.bare(p: gltf.Primitive, m: gltf.MaterialId) -> gltf.Primitive { gltf.Primitive { attributes: p.attributes.clone(), indices: p.indices, mode: p.mode, targets: p.targets.clone(), material: .Some(m), more: [x.clone() for x in p.more if x.place == .Key] } }
+priv fn gltf.Primitive.bare(p: gltf.Primitive, m: gltf.MaterialId) -> gltf.Primitive { gltf.Primitive { attributes: p.attributes.clone(), indices: p.indices, mode: p.mode, targets: p.targets.clone(), material: .Some(m), untyped: [x.clone() for x in p.untyped if x.place == .Key] } }

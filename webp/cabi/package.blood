@@ -4,5 +4,5 @@ Package {
     version: "0.1.0"
     src: "."
     deps: [Dep { name: "blood_webp" }]
-    ffi: Ffi { symbols: ["vp8", "webp", "rows"], common: Link { ld_flags: ["--allow-undefined"] } }
+    ffi: Ffi { symbols: ["webp_decode_vp8", "webp_decode", "rows"], common: Link { ld_flags: ["--allow-undefined"] } }
 }

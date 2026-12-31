@@ -1,62 +1,61 @@
 /// What Needle's effects have in common: materials with shaders of their own, which name them in the extension NEEDLE_look. After three-mesh-effects 0.4.0 by Needle (MIT, see NOTICE.md)
 namespace needle_look
 
-/// What a shader for a material calculates. helpers: functions for both, reads: those that read textures, so only for pixels. noise: functions of materialx/noise.blood
-pub struct Text { vertex: str = "", pixel: str = "", ray: str = "", helpers: str = "", reads: str = "", noise: Vec<str> = [], sets: Vec<(u32, u32)> = [], uses: u32 = 0, moves: bool = true }
+/// The WGSL of a material. helpers: functions for the vertex and pixel shader. reads: functions that read textures, for the pixel shader only. noise: names of functions in materialx/noise.blood
+pub struct Shader { vertex: str = "", pixel: str = "", ray: str = "", helpers: str = "", reads: str = "", noise: Vec<str> = [], sets: Vec<(u32, u32)> = [], uses: u32 = 0, moves: bool = true }
 
-/// As the renderers take it
-pub fn Text.graph(t: Text) -> materialx.Graph { materialx.Graph { ray: if t.ray != "" { t.ray.clone() } else { t.pixel.clone() }, pixel: t.pixel.clone(), vertex: t.vertex.clone(), helpers: "${materialx.noise(t.noise)}${t.helpers}", reads: t.reads.clone(), sets: t.sets.clone(), data: [], uses: t.uses, moves: t.moves } }
+/// The shader as renderers take it
+pub fn Shader.graph(t: Shader) -> materialx.Graph { materialx.Graph { ray: if t.ray != "" { t.ray.clone() } else { t.pixel.clone() }, pixel: t.pixel.clone(), vertex: t.vertex.clone(), helpers: "${materialx.noise(t.noise)}${t.helpers}", reads: t.reads.clone(), sets: t.sets.clone(), data: [], uses: t.uses, moves: t.moves } }
 
-/// A glTF file whose effects are opened. looks: shaders that its materials got, counted from 1. g.notes gets what isn't shown as the file wants it. open_picture: reads a PNG or something else, for programs
-/// with rays: impostors then also get the surfaces that they stand for. clear: the sampler for pictures with numbers
-pub struct File { g: gltf.Gltf, looks: Vec<materialx.Graph> = [], open_picture: Option<fn([u8], mut Picture) -> bool> = .None, clear: Option<gltf.SamplerId> = .None }
+/// A glTF file while its effects are expanded into meshes and materials. looks: the shaders of its materials, counted from 1. open_picture: a decoder for images. Renderers with ray tracing pass one, so that impostors get real surfaces. clear: a sampler for textures that hold data. Whatever can't be shown exactly gets a note in g.notes
+pub struct Scene { g: gltf.Gltf, looks: Vec<materialx.Graph> = [], open_picture: Option<fn([u8], mut Picture) -> bool> = .None, clear: Option<gltf.SamplerId> = .None }
 
 /// A material is drawn as always, or only with rays, or never with them
 pub const WITH_RAYS: u64 = 1
 pub const WITHOUT_RAYS: u64 = 2
 
 /// The number of a shader, from 1 on
-pub fn File.look(mut f: File, move g: materialx.Graph) -> u64 {
+pub fn Scene.look(mut f: Scene, move g: materialx.Graph) -> u64 {
     for i in 0..f.looks.len() { if f.looks[i].like(g) { return i + 1 } }
     f.looks.push(move g)
     f.looks.len()
 }
 /// Adds a material with this shader. how: what the shader reads
-pub fn File.dressed(mut f: File, move m: gltf.Material, t: Text, move how: gltf.NeedleLook) -> gltf.MaterialId {
+pub fn Scene.dressed(mut f: Scene, move m: gltf.Material, t: Shader, move how: gltf.NeedleLook) -> gltf.MaterialId {
     how.look = f.look(t.graph())
     m.needle_look = .Some(move how)
     f.g.materials.push(move m)
     gltf.MaterialId { at: f.g.materials.len() - 1 }
 }
 /// A texture as a material names it. exact: depth and the like is packed into several channels, which blocks or a smaller size would mix
-pub fn slot(t: gltf.TextureId, exact: bool) -> gltf.TextureInfo { gltf.TextureInfo { index: t, more: if exact { [gltf.Extra { place: .Key, name: "exact", value: .Bool { value: true } }] } else { [] } } }
+pub fn texture_info(t: gltf.TextureId, exact: bool) -> gltf.TextureInfo { gltf.TextureInfo { index: t, untyped: if exact { [gltf.Untyped { place: .Key, name: "exact", value: .Bool { value: true } }] } else { [] } } }
 /// A texture of the file, but read without smaller versions of it and without repeating. None: the file doesn't have it
-pub fn File.exact(mut f: File, of: Option<gltf.TextureInfo>) -> Option<gltf.TextureInfo> {
+pub fn Scene.exact(mut f: Scene, of: Option<gltf.TextureInfo>) -> Option<gltf.TextureInfo> {
     let .Some(x) = of else { return .None }
     if x.index.at >= f.g.textures.len() { return .None }
     let t = f.g.textures[x.index.at].clone()
-    t.more = [e.clone() for e in t.more if e.name != "sampler"]
+    t.untyped = [e.clone() for e in t.untyped if e.name != "sampler"]
     t.sampler = .Some(f.clear ?? { f.g.samplers.push(gltf.Sampler { mag_filter: .Some(.Linear), min_filter: .Some(.Linear), wrap_s: .Clamp, wrap_t: .Clamp }); gltf.SamplerId { at: f.g.samplers.len() - 1 } })
     f.clear = t.sampler
     f.g.textures.push(move t)
-    .Some(slot(gltf.TextureId { at: f.g.textures.len() - 1 }, true))
+    .Some(texture_info(gltf.TextureId { at: f.g.textures.len() - 1 }, true))
 }
 /// The mesh gets other parts. Its extensions go: better levels of it would take their place
-pub fn File.replace(mut f: File, mesh: u64, move parts: Vec<gltf.Primitive>) {
-    let gltf.Mesh { name, weights, more, .. } = std.mem.replace(mut f.g.meshes[mesh], gltf.Mesh {})
-    f.g.meshes[mesh] = gltf.Mesh { name, weights, primitives: move parts, more: [x.clone() for x in more if x.place == .Key] }
+pub fn Scene.replace(mut f: Scene, mesh: u64, move parts: Vec<gltf.Primitive>) {
+    let gltf.Mesh { name, weights, untyped, .. } = std.mem.replace(mut f.g.meshes[mesh], gltf.Mesh {})
+    f.g.meshes[mesh] = gltf.Mesh { name, weights, primitives: move parts, untyped: [x.clone() for x in untyped if x.place == .Key] }
 }
 
 /// If a thing has an extension whose fields can't be read, so that it's only JSON
-pub fn damaged(more: Vec<gltf.Extra>, name: str) -> bool { gltf.extra(more, .Extension, name).is_some() }
+pub fn is_unreadable(more: Vec<gltf.Untyped>, name: str) -> bool { gltf.find_untyped(more, .Extension, name).is_some() }
 
 /// The numbers of an accessor, if it has `parts` for each entry
-pub fn File.numbers(f: File, i: Option<gltf.AccessorId>, parts: u64) -> Option<Vec<f32>> {
+pub fn Scene.numbers(f: Scene, i: Option<gltf.AccessorId>, parts: u64) -> Option<Vec<f32>> {
     let .Some(a) = i else { return .None }
-    if a.at >= f.g.accessors.len() || f.g.accessors[a.at].kind.parts() != parts { .None } else { f.g.reals(a) }
+    if a.at >= f.g.accessors.len() || f.g.accessors[a.at].kind.component_count() != parts { .None } else { f.g.accessor_f32(a) }
 }
 
-pub fn put(mut to: Vec<f32>, more: [f32]) { for x in more { to.push(x) } }
-pub fn bits(mut to: Vec<u32>, more: [f32]) { for x in more { to.push(x.to_bits()) } }
-pub fn wide(x: [f32]) -> Vec<f64> { [v.to_f64() for v in x] }
-pub fn narrow(x: [f64]) -> Vec<f32> { [v.to_f32() for v in x] }
+pub fn push_f32(mut to: Vec<f32>, more: [f32]) { for x in more { to.push(x) } }
+pub fn push_bits(mut to: Vec<u32>, more: [f32]) { for x in more { to.push(x.to_bits()) } }
+pub fn to_f64(x: [f32]) -> Vec<f64> { [v.to_f64() for v in x] }
+pub fn to_f32(x: [f64]) -> Vec<f32> { [v.to_f32() for v in x] }

@@ -46,9 +46,9 @@ const OWN = [
   ['NEEDLE_look', 'material', {look: {...INT, default: 0}, stands: {...INT, default: 0}, across: {...REAL, default: 4}, numbers: REALS, texture0: INFO, texture1: INFO, texture2: INFO, texture3: INFO, texture4: INFO}],
 ]
 /** Extensions that have no indices, or only to things of their own, and are kept as JSON */
-export const PLAIN = ['KHR_xmp', 'NEEDLE_progressive', 'NEEDLE_progressive_mesh_settings', 'NEEDLE_mesh_compression']
+export const EXTENSIONS_WITHOUT_REFERENCES = ['KHR_xmp', 'NEEDLE_progressive', 'NEEDLE_progressive_mesh_settings', 'NEEDLE_mesh_compression']
 /** Extensions that point to things in ways of their own: with one of them, nothing gets a new number */
-export const OPAQUE = ['KHR_interactivity']
+export const EXTENSIONS_WITH_OTHER_REFERENCES = ['KHR_interactivity']
 
 const ENUMS = { // names for lists of values. The others are called like their type and property
   'Accessor.componentType': 'ComponentType', 'AccessorSparseIndices.componentType': 'ComponentType', 'Accessor.type': 'ElementType', 'Sampler.wrapS': 'Wrap', 'Sampler.wrapT': 'Wrap', 'Sampler.magFilter': 'Filter', 'Sampler.minFilter': 'Filter',
@@ -144,7 +144,7 @@ export function types(folder) {
   }
   for (const group of ['Khronos', 'Vendor', 'Archived']) for (const ext of readdirSync(join(folder, 'extensions/2.0', group)).sort()) {
     if (group === 'Vendor' && !/^(EXT|MSFT|ADOBE|CESIUM|GODOT)_/.test(ext) || group === 'Archived' && ext !== 'KHR_materials_pbrSpecularGlossiness') continue
-    const dir = join(folder, 'extensions/2.0', group, ext, 'schema'); if (!existsSync(dir)) { if (!PLAIN.includes(ext)) PLAIN.push(ext); continue }
+    const dir = join(folder, 'extensions/2.0', group, ext, 'schema'); if (!existsSync(dir)) { if (!EXTENSIONS_WITHOUT_REFERENCES.includes(ext)) EXTENSIONS_WITHOUT_REFERENCES.push(ext); continue }
     const files = readdirSync(dir).filter(f => f.endsWith(ext + '.schema.json')).sort()
     for (const f of files) {
       const s = JSON.parse(readFileSync(join(dir, f))), at = f.slice(0, Math.max(0, f.length - ext.length - '.schema.json'.length - 1))
@@ -154,5 +154,5 @@ export function types(folder) {
     }
   }
   for (const [ext, at, properties] of OWN) extend(ext, at, {type: 'object', $ref: 'glTFProperty.schema.json', properties}, core)
-  return {types: [...all.values()], enums: [...enums.values()], extensions: exts, plain: PLAIN, opaque: OPAQUE, lists: LISTS}
+  return {types: [...all.values()], enums: [...enums.values()], extensions: exts, plain: EXTENSIONS_WITHOUT_REFERENCES, opaque: EXTENSIONS_WITH_OTHER_REFERENCES, lists: LISTS}
 }

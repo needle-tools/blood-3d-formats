@@ -2,10 +2,10 @@ namespace gltf_validate
 
 // The first bytes of pictures
 
-/// Like `gltf.mime_of`, but for the whole signature of PNG, and for DDS. The original needs 14 bytes too
+/// Like `gltf.image_mime_type`, but for the whole signature of PNG, and for DDS. The original needs 14 bytes too
 priv fn kind_of(b: [u8]) -> str {
     if b.len() < 14 { return "" }
-    let s = gltf.mime_of(b)
+    let s = gltf.image_mime_type(b)
     if s == "image/png" && std.bytes.load_u32_be(b, 4) != 0x0d0a1a0a { "" } else if s.is_empty() && std.bytes.load_u32_be(b, 0) == 0x44445320 { "image/vnd-ms.dds" } else { s }
 }
 @derive(Copy, Eq) priv enum State { Fine, Short, Broken }

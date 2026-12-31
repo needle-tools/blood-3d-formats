@@ -199,7 +199,7 @@ priv fn to_rgb(c: [f32]) -> Vec<f32> {
 /// What is written: `lines` before the results, the functions they need, and the numbers they read
 priv struct Writer { ray: bool, text: Vec<str>, lines: str, needs: Vec<str>, data: Vec<f32>, place: Map<u32, u32>, uses: Vec<u32>, near: Vec<bool> }
 /// text: sets w8, w9 and so on, one for each of `results`, from the vertex `i` and the numbers from word `p` on. helpers: functions it calls. data: those numbers
-pub struct Written { pub text: str, pub helpers: Vec<str>, pub data: Vec<f32> }
+struct Written { pub text: str, pub helpers: Vec<str>, pub data: Vec<f32> }
 
 priv fn literal(v: f32) -> str {
     let x = if v != v { 0.0f32 } else if v > 3.4e38 { 3.4e38f32 } else if v < -3.4e38 { -3.4e38f32 } else { v }

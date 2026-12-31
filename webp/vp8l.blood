@@ -6,7 +6,7 @@ namespace blood_webp
 priv const LENGTH_ORDER: [u8; 19] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
 
 /// The file isn't a WebP this can read. `at` is about where that showed.
-pub struct Broken { at: u64 }
+struct Damaged { at: u64 }
 
 /// Reads bits, lowest first. `held` has at least `count` of them ready. Past the end it finds zeros and
 /// counts them.
@@ -723,7 +723,7 @@ priv struct PixelReader { s: Source, w: u64, n: u64, tile: u64, across: u64, whi
 
 /// Read `w` x `h` pixels to `out`. `main` is set for the picture itself, which may use several groups of codes.
 @overflow(wrap)
-priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mut d: Desk, mut out: [u8]) fails { Broken } {
+priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mut d: Desk, mut out: [u8]) fails { Damaged } {
     let r = open_pixels(mut from, data, w, h, main, mut d)?
     read_part(mut r, data, d, mut out, w * h)?
     from = r.s
@@ -731,11 +731,11 @@ priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mu
 
 /// Read all that comes before `w` x `h` pixels. The codes stay in `d`.
 @overflow(wrap)
-priv fn open_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mut d: Desk) -> PixelReader fails { Broken } {
+priv fn open_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mut d: Desk) -> PixelReader fails { Damaged } {
     let cache_bits: u64 = 0
     if vp8l_take(mut from, data, 1) == 1 {
         cache_bits = vp8l_take(mut from, data, 4).to_u64()
-        if cache_bits < 1 || cache_bits > 11 { fail Broken { at: from.at } }
+        if cache_bits < 1 || cache_bits > 11 { fail Damaged { at: from.at } }
     }
     let tile: u64 = 0
     let across: u64 = 1
@@ -771,7 +771,7 @@ priv fn open_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mu
         for c in 0..5u64 {
             g.first[c] = d.used
             let wide = read_code(mut from, data, if c == 0 { green } else if c == 4 { 40 } else { 256 }, k, mut d)
-            if wide == NO_CODE || ran_out(from) { fail Broken { at: from.at } }
+            if wide == NO_CODE || ran_out(from) { fail Damaged { at: from.at } }
             g.wide[c] = wide
             if c < 4 { mean += d.mean }
             if c == 0 { other = d.other; hits += d.hits }
@@ -799,7 +799,7 @@ priv fn open_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mu
 
 /// Read on up to pixel `to`, which starts a row or is the end. A copy may go past it.
 @overflow(wrap)
-priv fn read_part(mut r: PixelReader, data: [u8], d: Desk, mut out: [u8], to: u64) fails { Broken } {
+priv fn read_part(mut r: PixelReader, data: [u8], d: Desk, mut out: [u8], to: u64) fails { Damaged } {
     // Copies stay in registers.
     let s = r.s
     let i = r.i
@@ -839,7 +839,7 @@ priv fn read_part(mut r: PixelReader, data: [u8], d: Desk, mut out: [u8], to: u6
             one = d.main.view_of()[g.main..g.main + mask + 1]
             if g.kind == HALVES { two = d.main.view_of()[g.main + mask + 1..g.main + mask + 257] }
             if g.kind == COLOURS { one = d.main.view_of()[g.main..g.main + 3 * mask + 3] }
-            if ran_out(s) { fail Broken { at: s.at } }
+            if ran_out(s) { fail Damaged { at: s.at } }
         }
         // Go on until an entry is something else, which `e` then is. Bits are filled up for a few at a time.
         let e: u32 = 0
@@ -903,13 +903,13 @@ priv fn read_part(mut r: PixelReader, data: [u8], d: Desk, mut out: [u8], to: u6
         fill_in(mut s, data)
         let code = vp8l_value(mut s, vp8l_symbol(mut s, t, g.first[4], g.wide[4]))
         let far = distance_of(code, w)
-        if far > i || length > n - i { fail Broken { at: s.at } }
+        if far > i || length > n - i { fail Damaged { at: s.at } }
         repeat(mut out, i, far, length)
         if cached && far > 1 { cache_pixels(mut cache, shift, out, i, i + length) }
         i += length
-        if ran_out(s) { fail Broken { at: s.at } }
+        if ran_out(s) { fail Damaged { at: s.at } }
     }
-    if ran_out(s) { fail Broken { at: s.at } }
+    if ran_out(s) { fail Damaged { at: s.at } }
     r.s = s
     r.i = i
     r.row = row
@@ -1414,7 +1414,7 @@ priv struct Opened { w: u64, changes: Vec<Change>, desk: Desk, reader: PixelRead
 /// Read the transforms and codes of a `VP8L` stream. The pixels become RGBA if `swap` is set, and else have
 /// alpha in the top byte, then red, green and blue.
 @overflow(wrap)
-priv fn open_stream(mut s: Source, data: [u8], w: u64, h: u64, swap: bool) -> Opened fails { Broken } {
+priv fn open_stream(mut s: Source, data: [u8], w: u64, h: u64, swap: bool) -> Opened fails { Damaged } {
     let changes: Vec<Change> = []
     let desk = Desk { tables: Vec.filled(2048, 0u32), used: 0, main: Vec.filled(1024, 0u32), found: Vec.filled(2328, 0u32), order: Vec.filled(2328, 0u32), mean: 0, other: 0, hits: 0 }
     let seen: u32 = 0
@@ -1422,7 +1422,7 @@ priv fn open_stream(mut s: Source, data: [u8], w: u64, h: u64, swap: bool) -> Op
     if swap { changes.push(Change { kind: SWAP, bits: 0, w, data: [] }) }
     while vp8l_take(mut s, data, 1) == 1 {
         let kind = vp8l_take(mut s, data, 2)
-        if seen & (1u32 << kind) != 0 { fail Broken { at: s.at } }
+        if seen & (1u32 << kind) != 0 { fail Damaged { at: s.at } }
         seen |= 1u32 << kind
         if kind == 2 { changes.push(Change { kind, bits: 0, w: now, data: [] }); continue }
         if kind < 2 {
@@ -1454,13 +1454,13 @@ priv fn open_stream(mut s: Source, data: [u8], w: u64, h: u64, swap: bool) -> Op
 
 /// Decode the payload of a `VP8L` chunk, from its transforms on.
 @overflow(wrap)
-priv fn read_stream(mut s: Source, data: [u8], w: u64, h: u64, swap: bool, mut px: [u8]) fails { Broken } {
+priv fn read_stream(mut s: Source, data: [u8], w: u64, h: u64, swap: bool, mut px: [u8]) fails { Damaged } {
     let o = open_stream(mut s, data, w, h, swap)?
     finish_stream(mut o, data, w, h, mut px)?
 }
 
 @overflow(wrap)
-priv fn finish_stream(mut o: Opened, data: [u8], w: u64, h: u64, mut px: [u8]) fails { Broken } {
+priv fn finish_stream(mut o: Opened, data: [u8], w: u64, h: u64, mut px: [u8]) fails { Damaged } {
     let now = o.w
     // Packed pixels go to the end, where unpacking doesn't run into them.
     let start = (w - now) * h * 4
@@ -1491,7 +1491,7 @@ priv fn only_green(o: Opened) -> bool {
 
 /// The green of such a picture. `out` has a byte per pixel.
 @overflow(wrap)
-priv fn read_green(mut o: Opened, data: [u8], w: u64, h: u64, mut out: [u8]) fails { Broken } {
+priv fn read_green(mut o: Opened, data: [u8], w: u64, h: u64, mut out: [u8]) fails { Damaged } {
     let now = o.w
     // Packed pixels go to the end, as in finish_stream
     let start = (w - now) * h
@@ -1518,7 +1518,7 @@ priv fn read_green(mut o: Opened, data: [u8], w: u64, h: u64, mut out: [u8]) fai
 
 @inline(never)
 @overflow(wrap)
-priv fn green_bytes(r: PixelReader, data: [u8], d: Desk, mut out: [u8]) fails { Broken } {
+priv fn green_bytes(r: PixelReader, data: [u8], d: Desk, mut out: [u8]) fails { Damaged } {
     let s = r.s
     let w = r.w
     let n = r.n
@@ -1529,7 +1529,7 @@ priv fn green_bytes(r: PixelReader, data: [u8], d: Desk, mut out: [u8]) fails { 
     let stop: u64 = 0
     while i < n {
         if i >= stop {
-            if ran_out(s) { fail Broken { at: s.at } }
+            if ran_out(s) { fail Damaged { at: s.at } }
             stop = if i + 65536 < n { i + 65536 } else { n }
             if r.groups.len() > 1 {
                 let y = i / w
@@ -1564,14 +1564,14 @@ priv fn green_bytes(r: PixelReader, data: [u8], d: Desk, mut out: [u8]) fails { 
         fill_in(mut s, data)
         let code = vp8l_value(mut s, vp8l_symbol(mut s, t, g.first[4], g.wide[4]))
         let far = distance_of(code, w)
-        if far > i || length > n - i || ran_out(s) { fail Broken { at: s.at } }
+        if far > i || length > n - i || ran_out(s) { fail Damaged { at: s.at } }
         let end = i + length
         if far >= 16 && end + 16 <= n { while i < end { std.simd.u8x16.store(std.simd.u8x16.load(out, i - far), mut out, i); i += 16 } }
         else if far == 1 && end + 16 <= n { let all = std.simd.u8x16.splat(out[i - 1]); while i < end { std.simd.u8x16.store(all, mut out, i); i += 16 } }
         else { while i < end { out[i] = out[i - far]; i += 1 } }
         i = end
     }
-    if ran_out(s) { fail Broken { at: s.at } }
+    if ran_out(s) { fail Damaged { at: s.at } }
 }
 
 /// How far back a distance code points.
@@ -1586,18 +1586,18 @@ priv fn distance_of(code: u64, w: u64) -> u64 {
 
 /// Check the start of a `VP8L` payload.
 @overflow(wrap)
-priv fn open_lossless(data: [u8], w: u64, h: u64) -> Source fails { Broken } {
+priv fn open_lossless(data: [u8], w: u64, h: u64) -> Source fails { Damaged } {
     let s = Source { at: 0, held: 0, count: 0, missing: 0 }
-    if vp8l_take(mut s, data, 8) != 0x2f { fail Broken { at: 0 } }
-    if vp8l_take(mut s, data, 14).to_u64() + 1 != w || vp8l_take(mut s, data, 14).to_u64() + 1 != h { fail Broken { at: 1 } }
+    if vp8l_take(mut s, data, 8) != 0x2f { fail Damaged { at: 0 } }
+    if vp8l_take(mut s, data, 14).to_u64() + 1 != w || vp8l_take(mut s, data, 14).to_u64() + 1 != h { fail Damaged { at: 1 } }
     // Whether there's any transparency; the pixels say so themselves.
     let _ = vp8l_take(mut s, data, 1)
-    if vp8l_take(mut s, data, 3) != 0 { fail Broken { at: 4 } }
+    if vp8l_take(mut s, data, 3) != 0 { fail Damaged { at: 4 } }
     s
 }
 
 /// Decode a whole `VP8L` payload to RGBA.
-priv fn read_lossless(data: [u8], w: u64, h: u64, mut px: [u8]) fails { Broken } {
+priv fn read_lossless(data: [u8], w: u64, h: u64, mut px: [u8]) fails { Damaged } {
     let s = open_lossless(data, w, h)?
     read_stream(mut s, data, w, h, true, mut px)?
 }

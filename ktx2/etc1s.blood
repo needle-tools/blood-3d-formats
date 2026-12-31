@@ -127,11 +127,11 @@ priv fn read_codes(d: [u8], mut b: Bits) -> Option<Codes> {
 
 /// colors: red | green << 8 | blue << 16 with 5 bits each, | row of the table << 24. patterns: two bits per pixel, row by row. The rest is for the blocks:
 /// predictions, distances, patterns and runs
-pub struct Book { colors: Vec<u32>, patterns: Vec<u32>, predictions: Codes, distances: Codes, choices: Codes, runs: Codes, recent: u64 }
+struct Book { colors: Vec<u32>, patterns: Vec<u32>, predictions: Codes, distances: Codes, choices: Codes, runs: Codes, recent: u64 }
 
 /// colors, patterns, tables: the three parts of the global data
 @overflow(wrap)
-pub fn read_book(ends: [u8], count: u64, selectors: [u8], pattern_count: u64, tables: [u8]) -> Option<Book> {
+fn read_book(ends: [u8], count: u64, selectors: [u8], pattern_count: u64, tables: [u8]) -> Option<Book> {
     if count == 0 || pattern_count == 0 { return .None }
     let b = Bits { p: 0 }
     let low = read_codes(ends, mut b)?
@@ -206,7 +206,7 @@ priv fn pieces(d: [u8], mut b: Bits, n: u64) -> u64 {
 
 /// One picture of `across` x `down` blocks: for each, the number of its color | that of its pattern << 16
 @overflow(wrap)
-pub fn read_blocks(d: [u8], k: Book, across: u64, down: u64, mut out: [u32]) -> bool {
+fn read_blocks(d: [u8], k: Book, across: u64, down: u64, mut out: [u32]) -> bool {
     if out.len() < across * down { return false }
     let b = Bits { p: 0 }
     let end = d.len() * 8
@@ -298,7 +298,7 @@ pub const GREEN: u32 = 2
 
 /// blocks: as from read_blocks. other: those of the second picture
 @overflow(wrap)
-pub fn etc1s_to_rgba(k: Book, blocks: [u32], other: [u32], second: u32, across: u64, down: u64, mut out: [u8], at: u64) {
+fn etc1s_to_rgba(k: Book, blocks: [u32], other: [u32], second: u32, across: u64, down: u64, mut out: [u8], at: u64) {
     // four pixels for each color
     let table: Vec<u32> = Vec.with_capacity<u32>(k.colors.len() * 4)
     for i in 0..k.colors.len() {
@@ -433,7 +433,7 @@ priv fn with_picks(r: u64, v: [i32; 4]) -> u64 {
 
 /// Without a second picture 8 bytes per block: exactly the same pixels. With alpha 16, where only alpha may be off a little
 @overflow(wrap)
-pub fn etc1s_to_etc2(k: Book, blocks: [u32], other: [u32], second: u32, mut out: [u8], at: u64) {
+fn etc1s_to_etc2(k: Book, blocks: [u32], other: [u32], second: u32, mut out: [u8], at: u64) {
     let heads: Vec<u64> = Vec.with_capacity<u64>(k.colors.len())
     for i in 0..k.colors.len() {
         let c = k.colors[i].to_u64()
@@ -599,7 +599,7 @@ priv fn quarters(used: u64, way: u64) -> u64 {
 
 /// A picture as BC7
 @overflow(wrap)
-pub fn etc1s_to_bc7(k: Book, blocks: [u32], other: [u32], second: u32, mut out: [u8], at: u64) {
+fn etc1s_to_bc7(k: Book, blocks: [u32], other: [u32], second: u32, mut out: [u8], at: u64) {
     // for a color and a set of used values: the best line. Known ones are not 0
     let known: Vec<u64> = Vec.filled(k.colors.len() * 16, 0u64)
     if second != ALPHA {

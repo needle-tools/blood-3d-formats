@@ -1,4 +1,4 @@
-/// `gltf_load`: turns the JSON of a glTF 2.0 file into a flat plan that a GPU can draw from.
+/// `gltf_load`: turns the JSON of a glTF 2.0 file into a GPU scene, one buffer that shaders and renderers read.
 Package {
     name: "gltf_load"
     version: "0.1.0"

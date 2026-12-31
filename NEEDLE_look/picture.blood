@@ -16,13 +16,13 @@ pub fn Surface.corner(mut s: Surface, at: [f32; 3], n: [f32; 3], more: [f32; 4])
 pub fn Surface.count(s: Surface) -> u32 { (s.words.len() / 10).to_u32() }
 
 /// The picture of a texture, if the file has it inside
-pub fn File.picture(f: File, t: gltf.TextureInfo) -> Option<Picture> {
+pub fn Scene.picture(f: Scene, t: gltf.TextureInfo) -> Option<Picture> {
     let .Some(open) = f.open_picture else { return .None }
     if t.index.at >= f.g.textures.len() { return .None }
-    let .Some(i) = f.g.textures[t.index.at].picture() else { return .None }
+    let .Some(i) = f.g.textures[t.index.at].image() else { return .None }
     if i.at >= f.g.images.len() { return .None }
     let .Some(v) = f.g.images[i.at].buffer_view else { return .None }
-    let .Some(d) = f.g.view(v) else { return .None }
+    let .Some(d) = f.g.buffer_view_bytes(v) else { return .None }
     let x = Picture { width: 0u32, height: 0u32, rgba: [] }
     if open(d, mut x) && x.width != 0u32 && x.height != 0u32 && x.rgba.len() == x.width.to_u64() * x.height.to_u64() * 4 { .Some(move x) } else { .None }
 }
@@ -33,7 +33,7 @@ pub fn Picture.at(p: Picture, x: u64, y: u64) -> u64 { (std.num.min(y, p.height.
 pub fn Picture.word(p: Picture, wide: u64, i: u64) -> u32 { let k = p.at(i % wide, i / wide); p.rgba[k].to_u32() | p.rgba[k + 1].to_u32() << 8u32 | p.rgba[k + 2].to_u32() << 16u32 | p.rgba[k + 3].to_u32() << 24u32 }
 
 /// Adds the triangles to the file, as a part of a mesh
-pub fn Surface.write(s: Surface, mut f: File, material: gltf.MaterialId) -> gltf.Primitive { f.g.add_part(s.words, [("POSITION", .Vec3), ("NORMAL", .Vec3), ("TEXCOORD_0", .Vec2), ("TEXCOORD_1", .Vec2)], s.low, s.high, s.indices, material) }
+pub fn Surface.write(s: Surface, mut f: Scene, material: gltf.MaterialId) -> gltf.Primitive { f.g.add_primitive(s.words, [("POSITION", .Vec3), ("NORMAL", .Vec3), ("TEXCOORD_0", .Vec2), ("TEXCOORD_1", .Vec2)], s.low, s.high, s.indices, material) }
 
 /// The axis, right and up of a side, as fb_side() has them
 pub const SIDE: [[[f32; 3]; 3]; 6] = [

@@ -2,8 +2,8 @@ namespace blood_etc2
 
 /// Blocks -> R G B A, 8 bits each, the top row first. Alpha is 255 if there is none, and channels that are missing are 0. 11 bits are rounded.
 /// None if there are fewer blocks than the size needs
-pub fn etc2_decode(blocks: [u8], width: u64, height: u64, format: Format) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
-    if width > 65536 || height > 65536 || blocks.len() < etc2_size(width, height, format) { return .None }
+pub fn decode(blocks: [u8], width: u64, height: u64, format: Format) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    if width > 65536 || height > 65536 || blocks.len() < encoded_len(width, height, format) { return .None }
     let out = std.Vec.zeroed_u8(width * height * 4)
     if out.len() == 0 { return .Some(out) }
     let line = (width + 3) / 4 * format.bytes()

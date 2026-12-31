@@ -5,5 +5,5 @@ Package {
     src: "."
     caps: []
     deps: [Dep { name: "blood_hdr" }]
-    ffi: Ffi { symbols: ["rgbe"] }
+    ffi: Ffi { symbols: ["hdr_decode_rows"] }
 }

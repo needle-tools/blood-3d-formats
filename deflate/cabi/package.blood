@@ -5,5 +5,5 @@ Package {
     src: "."
     caps: []
     deps: [Dep { name: "blood_deflate" }]
-    ffi: Ffi { symbols: ["inflate", "inflate_part", "resolve"] }
+    ffi: Ffi { symbols: ["inflate", "inflate_partial", "inflate_fill_placeholders"] }
 }

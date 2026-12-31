@@ -1,7 +1,8 @@
 /// NEEDLE_hull_effect: a scene whose meshes are only the shell of an object, and are drawn as ice, flames and so on. {"version": 1, "mode": "ice", "values": {"frost": 0.5}}
 namespace needle_hull_effect
 
-pub const HULL: str = "NEEDLE_hull_effect"
+/// Name of the extension
+pub const EXTENSION: str = "NEEDLE_hull_effect"
 
 /// A number of a mode: the mode, its name, the least, the most, and what it is if the file doesn't say
 priv const NUMBERS: [(str, str, f64, f64, f64); 78] = [
@@ -41,7 +42,7 @@ struct Room { middle: [f32; 3], half: [f32; 3], size: f32 }
 priv enum Way { Kept, Smooth, Fine, Edges, Nodes, Curtains }
 /// One layer of an effect. base: its material without the shader. move_: along the normals, and reach: how far a shader can take a point, both in the units of the scene.
 /// rise: how far up it can take one besides. turned: seen from inside
-priv struct Layer { way: Way, look: Option<needle_look.Text>, numbers: Vec<f32> = [], base: gltf.Material, move_: f32 = 0.0, reach: f32 = 0.0, rise: f32 = 0.0, turned: bool = false }
+priv struct Layer { way: Way, look: Option<needle_look.Shader>, numbers: Vec<f32> = [], base: gltf.Material, move_: f32 = 0.0, reach: f32 = 0.0, rise: f32 = 0.0, turned: bool = false }
 
 @inline(never) priv fn matte(c: [f32; 3] = [1.0; 3]) -> gltf.Material { gltf.Material { pbr_metallic_roughness: .Some(gltf.PbrMetallicRoughness { base_color_factor: [c[0].to_f64(), c[1].to_f64(), c[2].to_f64(), 1.0], metallic_factor: 0.0 }) } }
 /// Light that isn't shaded, over what is behind it
@@ -71,7 +72,7 @@ priv fn layers(mode: str, v: Values, room: Room) -> Vec<Layer> {
             r
         }
         "ice" => {
-            needle_look.put(mut n, [v.at("frost"), v.at("facets"), v.at("thickness") * d])
+            needle_look.push_f32(mut n, [v.at("frost"), v.at("facets"), v.at("thickness") * d])
             let m = glass(1.31, v.at("thickness") * d)
             if m.khr_materials_volume is .Some(x) { m.khr_materials_volume = .Some(gltf.KhrMaterialsVolume { attenuation_distance: .Some((d * 3.2).to_f64()), attenuation_color: [0.502886, 0.83077, 0.913099], ..x.clone() }) }
             m.khr_materials_clearcoat = .Some(gltf.KhrMaterialsClearcoat { clearcoat_factor: 1.0, clearcoat_roughness_factor: 0.08 })
@@ -79,61 +80,61 @@ priv fn layers(mode: str, v: Values, room: Room) -> Vec<Layer> {
             [Layer { way: .Smooth, look: .Some(ice()), numbers: move n, base: move m }]
         }
         "heat-haze" => {
-            needle_look.put(mut n, [v.at("strength"), v.at("detail"), v.at("speed")])
+            needle_look.push_f32(mut n, [v.at("strength"), v.at("detail"), v.at("speed")])
             let m = glass(1.04, v.at("thickness") * d)
             m.pbr_metallic_roughness = .Some(gltf.PbrMetallicRoughness { metallic_factor: 0.0, roughness_factor: 0.0 })
             m.khr_materials_specular = .Some(gltf.KhrMaterialsSpecular { specular_factor: 0.0 })
             [Layer { way: .Smooth, look: .Some(heat_haze()), numbers: move n, base: move m }]
         }
         "lava" => {
-            needle_look.put(mut n, [v.at("noise"), v.at("transition")]); needle_look.put(mut n, v.color("color"))
-            needle_look.put(mut n, [v.at("fill"), v.at("detail"), v.at("cracks"), v.at("glow"), v.at("speed"), tall])
+            needle_look.push_f32(mut n, [v.at("noise"), v.at("transition")]); needle_look.push_f32(mut n, v.color("color"))
+            needle_look.push_f32(mut n, [v.at("fill"), v.at("detail"), v.at("cracks"), v.at("glow"), v.at("speed"), tall])
             let m = matte()
             m.emissive_factor = [1.0; 3]
             m.alpha_mode = .Mask
             [Layer { way: .Kept, look: .Some(lava()), numbers: move n, base: move m, move_: d * 0.001 }]
         }
         "ivy" => {
-            needle_look.put(mut n, [v.at("noise"), v.at("transition")]); needle_look.put(mut n, v.color("color"))
-            needle_look.put(mut n, [v.at("growth"), v.at("detail"), v.at("leafSize"), v.at("speed"), tall])
+            needle_look.push_f32(mut n, [v.at("noise"), v.at("transition")]); needle_look.push_f32(mut n, v.color("color"))
+            needle_look.push_f32(mut n, [v.at("growth"), v.at("detail"), v.at("leafSize"), v.at("speed"), tall])
             [Layer { way: .Kept, look: .Some(ivy()), numbers: move n, base: gltf.Material { alpha_mode: .Mask, alpha_cutoff: 0.1, double_sided: true, ..matte() } }]
         }
         "shroud" => {
-            needle_look.put(mut n, v.color("color"))
-            needle_look.put(mut n, [v.at("coverage"), v.at("detail"), v.at("depth"), v.at("amplitude"), v.at("fresnel"), v.at("speed"), v.at("opacity")])
+            needle_look.push_f32(mut n, v.color("color"))
+            needle_look.push_f32(mut n, [v.at("coverage"), v.at("detail"), v.at("depth"), v.at("amplitude"), v.at("fresnel"), v.at("speed"), v.at("opacity")])
             let r: Vec<Layer> = []
             for layer in [1.0f32, 0.0] { let x = n.clone(); x.push(layer); r.push(Layer { way: .Fine, look: .Some(shroud()), numbers: move x, base: veil(), reach: (v.at("depth") * 1.5 + v.at("amplitude")) * d }) }
             r
         }
         "force-field" => {
-            needle_look.put(mut n, v.color("color"))
-            needle_look.put(mut n, [v.at("density"), v.at("speed"), v.at("glow"), v.at("detail"), v.at("noise"), v.at("fresnel")])
+            needle_look.push_f32(mut n, v.color("color"))
+            needle_look.push_f32(mut n, [v.at("density"), v.at("speed"), v.at("glow"), v.at("detail"), v.at("noise"), v.at("fresnel")])
             let r: Vec<Layer> = []
             for layer in [1.0f32, 0.0] { let x = n.clone(); x.push(layer); r.push(Layer { way: .Fine, look: .Some(force_field()), numbers: move x, base: gltf.Material { double_sided: true, ..veil() }, reach: (v.at("noise") * 0.035 + 0.032) * d }) }
             r
         }
         "flames" => {
-            needle_look.put(mut n, [floor, v.at("radialUp"), v.at("upThreshold"), v.at("height"), v.at("speed"), v.at("scale")])
-            for c in ["color", "warmColor", "hotColor"] { needle_look.put(mut n, v.color(c)) }
+            needle_look.push_f32(mut n, [floor, v.at("radialUp"), v.at("upThreshold"), v.at("height"), v.at("speed"), v.at("scale")])
+            for c in ["color", "warmColor", "hotColor"] { needle_look.push_f32(mut n, v.color(c)) }
             [Layer { way: .Fine, look: .Some(flames()), numbers: move n, base: veil(), reach: v.at("height") * v.at("radialUp") * d, rise: v.at("height") * d, turned: true }]
         }
         "aura" => {
-            needle_look.put(mut n, [floor, v.at("radialUp"), v.at("upThreshold"), v.at("height"), v.at("speed"), v.at("scale"), v.at("wanderSpeed"), v.at("bendStrength"), v.at("bendSpeed"), v.at("fresnel"), v.at("opacity")])
+            needle_look.push_f32(mut n, [floor, v.at("radialUp"), v.at("upThreshold"), v.at("height"), v.at("speed"), v.at("scale"), v.at("wanderSpeed"), v.at("bendStrength"), v.at("bendSpeed"), v.at("fresnel"), v.at("opacity")])
             [Layer { way: .Fine, look: .Some(aura()), numbers: move n, base: veil(v.color("color")), reach: v.at("height") * (v.at("radialUp") + 0.2 + v.at("bendStrength")) * d, rise: v.at("height") * d, turned: true }]
         }
         "godrays" => {
-            needle_look.put(mut n, [v.at("azimuth") * turn, v.at("elevation") * turn, (v.at("angle") * turn).tan(), v.at("length"), v.at("opacity"), v.at("fresnel")])
+            needle_look.push_f32(mut n, [v.at("azimuth") * turn, v.at("elevation") * turn, (v.at("angle") * turn).tan(), v.at("length"), v.at("opacity"), v.at("fresnel")])
             [Layer { way: .Curtains, look: .Some(godrays()), numbers: move n, base: gltf.Material { double_sided: true, ..veil() }, reach: v.at("length") * (1.0 + 0.5 * (v.at("angle") * turn).tan()) * d }]
         }
         "wind-frosted" => {
-            needle_look.put(mut n, [v.at("azimuth") * turn, v.at("elevation") * turn, v.at("coverage"), v.at("normalOffset"), v.at("height"), v.at("scale")])
+            needle_look.push_f32(mut n, [v.at("azimuth") * turn, v.at("elevation") * turn, v.at("coverage"), v.at("normalOffset"), v.at("height"), v.at("scale")])
             [Layer { way: .Fine, look: .Some(wind_frosted()), numbers: move n, base: glass(1.31, d * 0.1), reach: (v.at("height") + v.at("normalOffset")) * d }]
         }
         _ => {
             // tech-cage
             let c = v.color("color")
-            needle_look.put(mut n, c)
-            needle_look.put(mut n, [v.at("amplitude"), v.at("speed")])
+            needle_look.push_f32(mut n, c)
+            needle_look.push_f32(mut n, [v.at("amplitude"), v.at("speed")])
             let balls = n.clone()
             balls.push(v.at("nodeSize"))
             n.push(v.at("width"))
@@ -161,7 +162,7 @@ priv fn Shape.ready(s: Shape, way: Way, at: [f64; 16]) -> Shape {
 }
 
 /// Writes a shape as a part of a mesh. at: where it is. grow, rise: how much larger its box has to be, since a shader moves it
-priv fn Shape.write(s: Shape, mut f: needle_look.File, material: gltf.MaterialId, room: Room, at: [f64; 16], look: Option<view needle_look.Text>, move_: f32, grow: f32, rise: f32) -> gltf.Primitive {
+priv fn Shape.write(s: Shape, mut f: needle_look.Scene, material: gltf.MaterialId, room: Room, at: [f64; 16], look: Option<view needle_look.Shader>, move_: f32, grow: f32, rise: f32) -> gltf.Primitive {
     let (n, skin, words) = (s.place.len(), s.joints.len() != 0, Vec.new<u32>())
     // the vertices say what the shader reads. Without color, those that want it get the normal at rest
     let shaded = look.is_some()
@@ -184,32 +185,32 @@ priv fn Shape.write(s: Shape, mut f: needle_look.File, material: gltf.MaterialId
             if k > 1e-12 { p = plus(p, u, (move_.to_f64() / k).to_f32()) }
         }
         for k in 0..3u64 { low[k] = low[k].min(p[k] - more + up[k].min(0.0)); high[k] = high[k].max(p[k] + more + up[k].max(0.0)) }
-        needle_look.bits(mut words, p)
-        needle_look.bits(mut words, s.up[i])
-        if shaded { for k in 0..3u64 { needle_look.bits(mut words, [(s.rest[i][k] - room.middle[k]) / room.size]) }; needle_look.bits(mut words, [if s.far.len() != 0 { s.far[i] } else { 0.0f32 }]) }
-        if tint { needle_look.bits(mut words, if s.color.len() != 0 { s.color[i] } else { s.out[i] }) }
-        if s.along.len() != 0 { needle_look.bits(mut words, s.along[i]); needle_look.bits(mut words, [1.0f32]) }
-        if skin { let j = s.joints[i]; words.push(j[0] | j[1] << 16u32); words.push(j[2] | j[3] << 16u32); needle_look.bits(mut words, s.weights[i]) }
+        needle_look.push_bits(mut words, p)
+        needle_look.push_bits(mut words, s.up[i])
+        if shaded { for k in 0..3u64 { needle_look.push_bits(mut words, [(s.rest[i][k] - room.middle[k]) / room.size]) }; needle_look.push_bits(mut words, [if s.far.len() != 0 { s.far[i] } else { 0.0f32 }]) }
+        if tint { needle_look.push_bits(mut words, if s.color.len() != 0 { s.color[i] } else { s.out[i] }) }
+        if s.along.len() != 0 { needle_look.push_bits(mut words, s.along[i]); needle_look.push_bits(mut words, [1.0f32]) }
+        if skin { let j = s.joints[i]; words.push(j[0] | j[1] << 16u32); words.push(j[2] | j[3] << 16u32); needle_look.push_bits(mut words, s.weights[i]) }
     }
     let parts: Vec<(str, gltf.ElementType)> = [("POSITION", .Vec3), ("NORMAL", .Vec3)]
     if shaded { parts.push(("TEXCOORD_0", .Vec2)); parts.push(("TEXCOORD_1", .Vec2)) }
     if tint { parts.push(("COLOR_0", .Vec3)) }
     if s.along.len() != 0 { parts.push(("TANGENT", .Vec4)) }
     if skin { parts.push(("JOINTS_0", .Vec4)); parts.push(("WEIGHTS_0", .Vec4)) }
-    f.g.add_part(words, parts, low, high, s.index, material)
+    f.g.add_primitive(words, parts, low, high, s.index, material)
 }
 
-/// Gives the scenes that have the effect their layers. What can't be read stays as the file has it
-pub fn open(mut f: needle_look.File) {
+/// Replaces hull effects such as ice and flames with the meshes and materials that draw them. Effects that can't be read stay as they are, with a note
+pub fn expand(mut f: needle_look.Scene) {
     for i in 0..f.g.scenes.len() {
-        let .Some(x) = f.g.scenes[i].needle_hull_effect else { if needle_look.damaged(f.g.scenes[i].more, HULL) { f.g.notes.push("$HULL can't be read, so the file is shown without it") }; continue }
+        let .Some(x) = f.g.scenes[i].needle_hull_effect else { if needle_look.is_unreadable(f.g.scenes[i].untyped, EXTENSION) { f.g.notes.push("$EXTENSION can't be read, so the file is shown without it") }; continue }
         let mode = x.mode.clone()
         let known = if x.version == .Some(1) { Values.read(mode, x.values) } else { Option<Values>.None }
-        let .Some(values) = known else { f.g.notes.push("$HULL: $mode isn't known, so the file is shown without it"); continue }
+        let .Some(values) = known else { f.g.notes.push("$EXTENSION: $mode isn't known, so the file is shown without it"); continue }
         // the parts of the hull
         let (stands, shapes, low, high) = (Vec.new<(u64, [f64; 16])>(), Vec.new<Vec<Shape>>(), [f32.INFINITY; 3], [0.0f32 - f32.INFINITY; 3])
         let fine = true
-        for (n, at) in f.g.placed(gltf.SceneId { at: i }) {
+        for (n, at) in f.g.world_matrices(gltf.SceneId { at: i }) {
             let node: view gltf.Node = f.g.nodes[n.at]
             let .Some(m) = node.mesh else { continue }
             let own: Vec<Shape> = []
@@ -218,7 +219,7 @@ pub fn open(mut f: needle_look.File) {
             stands.push((n.at, at))
             shapes.push(move own)
         }
-        if !fine || !(low[0] <= high[0]) { f.g.notes.push("$HULL: the hull can't be read, so the file is shown without $mode"); continue }
+        if !fine || !(low[0] <= high[0]) { f.g.notes.push("$EXTENSION: the hull can't be read, so the file is shown without $mode"); continue }
         let room = Room { middle: [0.0; 3], half: [0.0; 3], size: 0.0 }
         for k in 0..3u64 { room.middle[k] = (low[k] + high[k]) * 0.5; room.half[k] = (high[k] - low[k]) * 0.5 }
         room.size = (long(room.half) * 2.0).max(1e-5)
@@ -228,11 +229,11 @@ pub fn open(mut f: needle_look.File) {
         for y in move layers(mode, values, room) {
             let Layer { way, look, numbers, base, move_, reach, rise, turned } = move y
             base.name = mode.clone()
-            let material = match look { .Some(t) => f.dressed(move base, t, gltf.NeedleLook { numbers: needle_look.wide(numbers) }), .None => { f.g.materials.push(move base); gltf.MaterialId { at: f.g.materials.len() - 1 } } }
+            let material = match look { .Some(t) => f.dressed(move base, t, gltf.NeedleLook { numbers: needle_look.to_f64(numbers) }), .None => { f.g.materials.push(move base); gltf.MaterialId { at: f.g.materials.len() - 1 } } }
             for n in 0..stands.len() { for s in shapes[n] {
                 let ready = s.ready(way, stands[n].1)
                 if turned { ready.turn() }
-                let t: Option<view needle_look.Text> = match look { .Some(q) => .Some(q), .None => .None }
+                let t: Option<view needle_look.Shader> = match look { .Some(q) => .Some(q), .None => .None }
                 parts[n].push(ready.write(mut f, material, room, stands[n].1, t, move_, reach, rise))
             } }
         }

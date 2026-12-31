@@ -1,4 +1,4 @@
 namespace blood_hdr.cabi
 
-@export("rgbe")
-pub fn rgbe(src: [u8], at: u32, used_bytes: u32, w: u32, h: u32, mut line: [u8], mut out: [u8]) -> u32 { blood_hdr.rgbe(src, at, used_bytes, w, h, mut line, mut out) }
+@export("hdr_decode_rows")
+pub fn decode_rows(src: [u8], at: u32, used_bytes: u32, w: u32, h: u32, mut line: [u8], mut out: [u8]) -> u32 { blood_hdr.decode_rows(src, at, used_bytes, w, h, mut line, mut out) }

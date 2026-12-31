@@ -1,7 +1,8 @@
 /// NEEDLE_mesh_impostor: an object as pictures from many sides, which a card shows that turns to the camera. Each picture also has depth, so that rays find the right place in it
 namespace needle_mesh_impostor
 
-pub const IMPOSTOR: str = "NEEDLE_mesh_impostor"
+/// Name of the extension
+pub const EXTENSION: str = "NEEDLE_mesh_impostor"
 
 // After three-mesh-effects 0.4.0 by Needle (MIT, see NOTICE.md). Its numbers:
 // 0 pictures in a row, 1 pixels of one, 2 pixels around it that are free, 3 radius, 4 mapping (0 the upper half, 1 all sides, 2 one side), 5-7 that side, 8-10 and 11-13 the box, 14 the alpha that counts,
@@ -83,7 +84,7 @@ if(dot(n,n)>0.){w300=normalize(X*n.x+Y*n.y+cross(X,Y)*n.z*select(1.,-1.,(i.id.y&
 
 /// How the pictures are packed. Compact: normals with roughness and metal, depth with occlusion and outline, light at the right of the colour
 priv struct Layout { compact: bool, glow: bool, orm: bool, sdf: bool }
-priv fn impostor(l: Layout) -> needle_look.Text {
+priv fn impostor(l: Layout) -> needle_look.Shader {
     let deep = if l.compact { "t2" } else { "t1" }
     let unpack = if l.compact { "let b=floor(x.rg*255.+.5);return (b.x*4.+floor(b.y/85.+.5))/1023.;" } else { "let b=floor(x.ba*255.+.5);return (b.x*256.+b.y)/65535.;" }
     let wide = if l.compact && l.glow { ".5" } else { "1." }
@@ -93,7 +94,7 @@ priv fn impostor(l: Layout) -> needle_look.Text {
     if l.glow { rest.push(if l.compact { "let tg=fx_mip(vec2f(t.x*.5+.5,t.y),vec2f(textureDimensions(t0)),cells,px,p);z.glow=textureSampleLevel(t0,s0,tg.xy,tg.z).rgb;" } else { "let tg=fx_mip(t,vec2f(textureDimensions(t4)),vec2f(N),px,p);z.glow=textureSampleLevel(t4,s4,tg.xy,tg.z).rgb;" }) }
     let sets: Vec<(u32, u32)> = [(0, 3), (3, 1), (8, 1), (9, 1), (11, 1), (materialx.NORMAL_WORD, 3)]
     if l.glow { sets.push((4, 3)) }
-    needle_look.Text {
+    needle_look.Shader {
         vertex: CARD.clone(), helpers: BASIS.clone(), pixel: SHOW.replace("GLOW", if l.glow { "w4=a.glow*t.x+b.glow*t.y+h.glow*t.z;" } else { "" }),
         reads: "${FIND.replace("DEEP", deep).replace("UNPACK", unpack).replace("WIDE", wide).replace("REST", rest)}fn fx_none()->FxShot{return FxShot();}\n", sets, moves: false
     }
@@ -117,39 +118,39 @@ priv fn described(e: gltf.NeedleMeshImpostor) -> Option<(Vec<f32>, Layout)> {
     let d = e.capture_direction ?? [0.0, 1.0, 0.0]
     let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-6)
     for x in d { v.push((x / l).to_f32()) }
-    needle_look.put(mut v, needle_look.narrow(e.bounds_min ?? [0.0 - r; 3]))
-    needle_look.put(mut v, needle_look.narrow(e.bounds_max ?? [r; 3]))
-    needle_look.put(mut v, [least.to_f32(), (e.blend_zone ?? 1.0).clamp(0.35, 1.0).to_f32(), (steps * 4).to_f32(), steps.to_f32()])
+    needle_look.push_f32(mut v, needle_look.to_f32(e.bounds_min ?? [0.0 - r; 3]))
+    needle_look.push_f32(mut v, needle_look.to_f32(e.bounds_max ?? [r; 3]))
+    needle_look.push_f32(mut v, [least.to_f32(), (e.blend_zone ?? 1.0).clamp(0.35, 1.0).to_f32(), (steps * 4).to_f32(), steps.to_f32()])
     let m: [f64; 3] = match e.material { .Some(x) => [x.occlusion ?? 1.0, x.roughness ?? 1.0, x.metalness ?? 0.0], .None => [1.0, 1.0, 0.0] }
-    needle_look.put(mut v, needle_look.narrow(m))
+    needle_look.push_f32(mut v, needle_look.to_f32(m))
     for k in 0..n * n { if !(e.view_bounds[k * 4 + 2] > e.view_bounds[k * 4] && e.view_bounds[k * 4 + 3] > e.view_bounds[k * 4 + 1]) { return .None } }
-    needle_look.put(mut v, needle_look.narrow(e.view_bounds))
+    needle_look.push_f32(mut v, needle_look.to_f32(e.view_bounds))
     .Some((move v, Layout { compact, glow, orm: e.has("material"), sdf }))
 }
 priv fn gltf.NeedleMeshImpostor.has(e: gltf.NeedleMeshImpostor, name: str) -> bool { e.slot(name, false).is_some() }
-priv fn gltf.NeedleMeshImpostor.slot(e: gltf.NeedleMeshImpostor, name: str, exact: bool) -> Option<gltf.TextureInfo> { for (k, t) in e.textures { if k == name { return .Some(needle_look.slot(t.index, exact)) } }; .None }
+priv fn gltf.NeedleMeshImpostor.slot(e: gltf.NeedleMeshImpostor, name: str, exact: bool) -> Option<gltf.TextureInfo> { for (k, t) in e.textures { if k == name { return .Some(needle_look.texture_info(t.index, exact)) } }; .None }
 
-/// Gives the parts of the meshes that are impostors a card and its shader. What isn't known stays the mesh that the file has instead
-pub fn open(mut f: needle_look.File) {
+/// Replaces octahedral impostors with the meshes and materials that draw them. Damaged ones stay as they are, with a note
+pub fn expand(mut f: needle_look.Scene) {
     let card: Option<gltf.Primitive> = .None
     for i in 0..f.g.meshes.len() {
         let (parts, mine) = (std.mem.take(mut f.g.meshes[i].primitives), false)
         for p in mut parts {
-            let .Some(e) = p.needle_mesh_impostor else { if needle_look.damaged(p.more, IMPOSTOR) { f.g.notes.push("$IMPOSTOR: a version or a mode that isn't known, so its plain mesh is shown") }; continue }
-            let .Some((numbers, how)) = described(e) else { f.g.notes.push("$IMPOSTOR: a version or a mode that isn't known, so its plain mesh is shown"); continue }
-            let look = gltf.NeedleLook { across: numbers[0].to_f64(), numbers: needle_look.wide(numbers), texture0: e.slot("baseColor", false), texture1: e.slot("normalDepth", !how.compact), texture2: if how.compact { e.slot("geometry", true) } else { e.slot("material", false) }, texture4: if how.glow && !how.compact { e.slot("emissive", false) } else { .None } }
+            let .Some(e) = p.needle_mesh_impostor else { if needle_look.is_unreadable(p.untyped, EXTENSION) { f.g.notes.push("$EXTENSION: a version or a mode that isn't known, so its plain mesh is shown") }; continue }
+            let .Some((numbers, how)) = described(e) else { f.g.notes.push("$EXTENSION: a version or a mode that isn't known, so its plain mesh is shown"); continue }
+            let look = gltf.NeedleLook { across: numbers[0].to_f64(), numbers: needle_look.to_f64(numbers), texture0: e.slot("baseColor", false), texture1: e.slot("normalDepth", !how.compact), texture2: if how.compact { e.slot("geometry", true) } else { e.slot("material", false) }, texture4: if how.glow && !how.compact { e.slot("emissive", false) } else { .None } }
             let material = f.dressed(gltf.Material { name: "impostor", alpha_mode: .Mask, double_sided: true, pbr_metallic_roughness: .Some(gltf.PbrMetallicRoughness {}), emissive_factor: [if how.glow { 1.0 } else { 0.0 }; 3] }, impostor(how), move look)
             // two triangles for all of them, whose corners are only in uv
             let own = match card { .Some(c) => c.clone(), .None => {
                 let words: Vec<u32> = []
-                for (x, y) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] { needle_look.bits(mut words, [0.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, x, y]) }
-                f.g.add_part(words, [("POSITION", .Vec3), ("NORMAL", .Vec3), ("TANGENT", .Vec4), ("TEXCOORD_0", .Vec2)], [0.0; 3], [0.0; 3], [0u32, 1, 2, 0, 2, 3], material)
+                for (x, y) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] { needle_look.push_bits(mut words, [0.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, x, y]) }
+                f.g.add_primitive(words, [("POSITION", .Vec3), ("NORMAL", .Vec3), ("TANGENT", .Vec4), ("TEXCOORD_0", .Vec2)], [0.0; 3], [0.0; 3], [0u32, 1, 2, 0, 2, 3], material)
             } }
             if card is .None { card = .Some(own.clone()) }
             // each has a box of its own
             let a = f.g.accessors[own.attributes[0].1.at].clone()
-            a.min = needle_look.wide(numbers[8..11])
-            a.max = needle_look.wide(numbers[11..14])
+            a.min = needle_look.to_f64(numbers[8..11])
+            a.max = needle_look.to_f64(numbers[11..14])
             own.attributes[0].1 = gltf.AccessorId { at: f.g.accessors.len() }
             f.g.accessors.push(move a)
             own.material = .Some(material)

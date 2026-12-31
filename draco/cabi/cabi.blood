@@ -1,5 +1,5 @@
 namespace blood_draco.cabi
 
-/// blood_draco.unpack
-@export("draco_unpack")
-pub fn unpack(data: [u8], wishes: [u32], mut out: [u8]) -> u32 { blood_draco.unpack(data, wishes, mut out) }
+/// blood_draco.decode_into
+@export("draco_decode")
+pub fn decode_into(data: [u8], wishes: [u32], mut out: [u8]) -> u32 { blood_draco.decode_into(data, wishes, mut out) }
