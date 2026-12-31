@@ -1,0 +1,148 @@
+namespace blood_avif
+
+// Film grain: noise that was taken out before encoding and is made anew here. Follows section 7.18.3 of the AV1 specification.
+
+struct Random { r: u32 }
+@inline(always) @overflow(wrap)
+fn Random.next(mut x: Random, bits: u32) -> u32 {
+    let r = x.r
+    x.r = (r >> 1) | (((r ^ (r >> 1) ^ (r >> 3) ^ (r >> 12)) & 1) << 15)
+    (x.r >> (16 - bits)) & ((1u32 << bits) - 1)
+}
+fn round_off(x: i32, by: u32) -> i32 { if by == 0 { x } else { (x + (1i32 << (by - 1).to_i32())) >> by.to_i32() } }
+/// How strong the noise is for each brightness
+fn strengths(points: [[u8; 2]], n: u64) -> [i32; 257] {
+    let t = [0i32; 257]
+    if n == 0 { return t }
+    for x in 0..points[0][0].to_u64() { t[x] = points[0][1].to_i32() }
+    for i in 0..n - 1 {
+        let (x0, y0) = (points[i][0].to_i32(), points[i][1].to_i32())
+        let dx = points[i + 1][0].to_i32() - x0
+        if dx <= 0 { continue }
+        let d = (points[i + 1][1].to_i32() - y0) * ((65536 + (dx >> 1)) / dx)
+        for x in 0..dx { t[(x0 + x).to_u64()] = y0 + ((x * d + 32768) >> 16) }
+    }
+    for x in points[n - 1][0].to_u64()..257 { t[x] = points[n - 1][1].to_i32() }
+    t
+}
+@inline(always) @overflow(wrap)
+fn strength(t: [i32; 257], v: i32, up: u32) -> i32 {
+    let x = (v >> up.to_i32()).to_u64()
+    if up == 0 || x == 255 { t[x] } else { t[x] + round_off((t[x + 1] - t[x]) * (v & ((1i32 << up.to_i32()) - 1)), up) }
+}
+struct Noise { v: Vec<i32>, w: u64, h: u64 }
+fn Noise.new(g: Grain, seed: u32, w: u64, h: u64, some: bool, depth: u32) -> Noise {
+    let n = Noise { v: Vec.filled(w * h, 0i32), w, h }
+    let r = Random { r: seed }
+    if some { for i in 0..w * h { n.v[i] = round_off(GAUSSIAN[r.next(11).to_u64()].to_i32(), 12 - depth + g.scale_shift) } }
+    n
+}
+/// Makes the noise less independent of its neighbours, and of the noise of brightness for colour
+@overflow(wrap)
+fn Noise.join(mut n: Noise, g: Grain, around: [i32], luma: Option<Noise>, sx: u64, sy: u64, depth: u32) {
+    let lag = g.lag.to_u64()
+    let center = 128i32 << (depth - 8).to_i32()
+    for y in 3..n.h { for x in 3..n.w - 3 {
+        let s = 0i32
+        let k: u64 = 0
+        for dy in 0..lag + 1 { for dx in 0..2 * lag + 1 {
+            if dy == lag && dx == lag { break }
+            s += n.v[(y + dy - lag) * n.w + x + dx - lag] * around[k]
+            k += 1
+        } }
+        if luma is .Some(l) {
+            let v = 0i32
+            for i in 0..sy + 1 { for j in 0..sx + 1 { v += l.v[(((y - 3) << sy.to_u32()) + 3 + i) * l.w + ((x - 3) << sx.to_u32()) + 3 + j] } }
+            s += round_off(v, (sx + sy).to_u32()) * around[k]
+        }
+        n.v[y * n.w + x] = within(n.v[y * n.w + x] + round_off(s, g.shift), 0 - center, center - 1)
+    } }
+}
+/// Adds the grain to a finished picture
+fn add_grain(mut p: [Plane; 3], g: Shared, grain: Grain, identity: bool) needs { std.tasks.Tasks } {
+    let depth = g.s.depth
+    let up = (depth - 8).to_i32()
+    let center = 128i32 << up
+    let mono = g.s.mono
+    let y_noise = Noise.new(grain, grain.seed, 82, 73, grain.points_y > 0, depth)
+    if grain.points_y > 0 { y_noise.join(grain, grain.around_y[..], .None, 0, 0, depth) }
+    let (cw, ch) = (if g.sx == 1 { 44u64 } else { 82u64 }, if g.sy == 1 { 38u64 } else { 73u64 })
+    let u_noise = Noise.new(grain, grain.seed ^ 0xb524, cw, ch, grain.points_u > 0 || grain.from_luma, depth)
+    let v_noise = Noise.new(grain, grain.seed ^ 0x49d8, cw, ch, grain.points_v > 0 || grain.from_luma, depth)
+    if !mono {
+        u_noise.join(grain, grain.around_u[..], if grain.points_y > 0 { .Some(y_noise.clone()) } else { .None }, g.sx.to_u64(), g.sy.to_u64(), depth)
+        v_noise.join(grain, grain.around_v[..], if grain.points_y > 0 { .Some(y_noise.clone()) } else { .None }, g.sx.to_u64(), g.sy.to_u64(), depth)
+    }
+    let (w, h) = (g.f.up_width.to_u64(), g.f.height.to_u64())
+    let min = if grain.narrow { 16i32 << up } else { 0 }
+    let max_y = if grain.narrow { 235i32 << up } else { (256i32 << up) - 1 }
+    let max_uv = if grain.narrow && !identity { 240i32 << up } else { max_y }
+    let y_of = strengths(grain.y[..], grain.points_y.to_u64())
+    let luma = p[0].px.clone()
+    let (l_at, l_stride) = (p[0].at, p[0].stride)
+    for i in 0..if mono { 1u64 } else { 3u64 } {
+        let (sx, sy) = if i > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
+        let points = if i == 0 || grain.from_luma { grain.points_y } else if i == 1 { grain.points_u } else { grain.points_v }
+        if points == 0 { continue }
+        let noise = if i == 0 { y_noise.clone() } else if i == 1 { u_noise.clone() } else { v_noise.clone() }
+        let of = if i == 0 || grain.from_luma { y_of } else if i == 1 { strengths(grain.u[..], points.to_u64()) } else { strengths(grain.v[..], points.to_u64()) }
+        let mult = if i == 1 { grain.mult_u } else { grain.mult_v }
+        let (pw, ph) = ((w + sx.to_u64()) >> sx, (h + sy.to_u64()) >> sy)
+        let (stride, at) = (p[i].stride, p[i].at)
+        let left = at % stride
+        let start = at - left
+        let lines = 32u64 >> sy
+        std.tasks.par_for_chunks_mut(mut p[i].px[start..start + ph * stride], lines * stride) { k, mut part =>
+            let stripe = noise.stripe(grain, k, pw, w, sx, sy, center)
+            let rows = part.len() / stride
+            if grain.overlap && k > 0 {
+                // the last rows of the stripe before go over into this one
+                let last = noise.stripe(grain, k - 1, pw, w, sx, sy, center)
+                for r in 0..least(rows, 2u64 >> sy) {
+                    let (a, b): (i32, i32) = if sy == 1 { (23, 22) } else if r == 0 { (27, 17) } else { (17, 27) }
+                    for x in 0..pw { stripe[r * pw + x] = within((last[(lines + r) * pw + x] * a + stripe[r * pw + x] * b + 16) >> 5, 0 - center, center - 1) }
+                }
+            }
+            for r in 0..rows { for x in 0..pw {
+                let o = r * stride + left + x
+                let v = part[o].to_i32()
+                let base = v
+                if i > 0 {
+                    let a = l_at + ((k * lines + r) << sy) * l_stride
+                    let lx = x << sx
+                    let y = luma[a + lx].to_i32()
+                    if sx == 1 { y = (y + luma[a + least(lx + 1, w - 1)].to_i32() + 1) >> 1 }
+                    base = if grain.from_luma { y } else { within(((y * mult[1] + v * mult[0]) >> 6) + mult[2] * (1i32 << up), 0, (256i32 << up) - 1) }
+                }
+                part[o] = within(v + round_off(strength(of, base, up.to_u32()) * stripe[r * pw + x], grain.scaling), min, if i == 0 { max_y } else { max_uv }).to_i16()
+            } }
+        }
+    }
+}
+/// The noise of 32 rows of the picture and two more, put together from random parts
+@overflow(wrap)
+fn Noise.stripe(n: Noise, g: Grain, k: u64, pw: u64, w: u64, sx: u32, sy: u32, center: i32) -> Vec<i32> {
+    let rows = 34u64 >> sy
+    let out = Vec.filled(pw * rows, 0i32)
+    let r = Random { r: g.seed ^ (((k * 37 + 178) & 255) << 8).to_u32() ^ ((k * 173 + 105) & 255).to_u32() }
+    let x: u64 = 0
+    while x < (w + 1) / 2 {
+        let v = r.next(8).to_u64()
+        let (ox, oy) = (v >> 4, v & 15)
+        let from_x = if sx == 1 { 6 + ox } else { 9 + ox * 2 }
+        let from_y = if sy == 1 { 6 + oy } else { 9 + oy * 2 }
+        let to = if sx == 1 { x } else { x * 2 }
+        for i in 0..rows { for j in 0..34u64 >> sx {
+            if to + j >= pw { break }
+            let v = n.v[(from_y + i) * n.w + from_x + j]
+            let o = i * pw + to + j
+            if g.overlap && x > 0 && j < 2u64 >> sx {
+                let (a, b): (i32, i32) = if sx == 1 { (23, 22) } else if j == 0 { (27, 17) } else { (17, 27) }
+                v = within((out[o] * a + v * b + 16) >> 5, 0 - center, center - 1)
+            }
+            out[o] = v
+        } }
+        x += 16
+    }
+    out
+}

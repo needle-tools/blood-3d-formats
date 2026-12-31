@@ -1,0 +1,133 @@
+namespace blood_avif
+
+// The arithmetic coder of AV1. Follows section 8.2 of the AV1 specification.
+
+/// Reads the symbols of a tile, and has its probabilities
+struct Symbols {
+    data: view [u8], at: u64, end: u64
+    /// the next bits, inverted, the first one on top; how many of them there are; and the size of the interval
+    value: u64, have: i32, range: u32
+    adapt: bool, p: [i16; 8192]
+}
+
+/// The probabilities that a picture starts with
+fn first_probabilities(q: i32) -> [i16; 8192] {
+    let p = [0i16; 8192]
+    std.slice.copy_from(mut p[..START.len()], START[..])
+    let one = AT_END - AT_COEFS
+    let from = one * (if q <= 20 { 0u64 } else if q <= 60 { 1 } else if q <= 120 { 2 } else { 3 })
+    std.slice.copy_from(mut p[AT_COEFS..AT_END], START_COEFS[from..from + one])
+    p
+}
+fn Symbols.open(data: [u8], p: [i16; 8192], adapt: bool) -> Symbols from { data } {
+    let s = Symbols { data, at: 0, end: data.len(), value: 0, have: 1, range: 32768, adapt, p }
+    s.fill()
+    s
+}
+@inline(never)
+@overflow(wrap)
+fn Symbols.fill(mut s: Symbols) {
+    let (at, have, value): (u64, i32, u64) = (s.at, s.have, s.value)
+    if s.end - at >= 8 {
+        let w = std.bytes.load_u64_be(s.data, at) ^ 0xffffffffffffffff
+        value |= w >> have.to_u32()
+        let n = (64 - have) >> 3
+        at += n.to_u64()
+        have += n * 8
+    } else {
+        // behind the end there are zeros
+        while have <= 56 {
+            let b = 255u64
+            if at < s.end { b = 255 - s.data[at].to_u64(); at += 1 }
+            value |= b << (56 - have).to_u32()
+            have += 8
+        }
+    }
+    s.at = at
+    s.have = have
+    s.value = value
+}
+/// The last steps of reading a symbol: its interval becomes the whole one
+@inline(always) @overflow(wrap)
+fn Symbols.narrow(mut s: Symbols, cur: u32, size: u32) {
+    let d = size.leading_zeros() - 16
+    s.range = size << d
+    s.value = (s.value - (cur.to_u64() << 48)) << d
+    s.have -= d.to_i32()
+    if s.have < 16 { s.fill() }
+}
+@inline(always) @overflow(wrap)
+fn Symbols.read(mut s: Symbols, at: u64, n: u32) -> u32 {
+    let v = (s.value >> 48).to_u32()
+    let r = s.range >> 8
+    let prev = s.range
+    let k = 0u32
+    let cur = 0u32
+    while true {
+        cur = ((r * (s.p[(at + k.to_u64()) & 8191].to_u32() >> 6)) >> 1) + 4 * (n - 1 - k)
+        if v >= cur { break }
+        prev = cur
+        k += 1
+    }
+    s.narrow(cur, prev - cur)
+    k
+}
+/// Makes the symbol that was just read more likely
+@inline(always) @overflow(wrap)
+fn learn(mut p: [i16; 8192], at: u64, n: u32, k: u32) {
+    let places: u64 = if n == 2 { 2 } else if n <= 4 { 4 } else if n <= 8 { 8 } else { 16 }
+    let last = (at + places - 1) & 8191
+    let count = p[last].to_u32()
+    let rate = 3 + (count >> 4) + (if n >= 4 { 2u32 } else { 1u32 })
+    if places <= 4 {
+        for i in 0..places - 1 {
+            let c = p[(at + i) & 8191].to_u32()
+            p[(at + i) & 8191] = (if i < k.to_u64() { c + ((32768 - c) >> rate) } else { c - (c >> rate) }).to_i16()
+        }
+    } else {
+        // the same for 8 or 16 at once. The count is changed as well, but written again below
+        if places == 8 {
+            let c = std.simd.i16x8.load_slice(p[..], at & 8184)
+            let up = c + ((std.simd.i16x8.wrapping_sub(std.simd.i16x8.splat(-32768i16), c) >> std.simd.i16x8.splat(rate.to_i16())) & std.simd.i16x8.splat((65535u32 >> rate).to_i16()))
+            let down = c - (c >> std.simd.i16x8.splat(rate.to_i16()))
+            let before = std.simd.i16x8.from_array([0i16, 1, 2, 3, 4, 5, 6, 7]) < std.simd.i16x8.splat(k.to_i16())
+            std.simd.i16x8.store_slice(std.simd.i16x8.select(before, up, down), mut p[..], at & 8184)
+        } else {
+            let c = std.simd.i16x16.load_slice(p[..], at & 8176)
+            let up = c + ((std.simd.i16x16.wrapping_sub(std.simd.i16x16.splat(-32768i16), c) >> std.simd.i16x16.splat(rate.to_i16())) & std.simd.i16x16.splat((65535u32 >> rate).to_i16()))
+            let down = c - (c >> std.simd.i16x16.splat(rate.to_i16()))
+            let before = std.simd.i16x16.from_array([0i16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]) < std.simd.i16x16.splat(k.to_i16())
+            std.simd.i16x16.store_slice(std.simd.i16x16.select(before, up, down), mut p[..], at & 8176)
+        }
+    }
+    p[last] = (count + (if count < 32 { 1u32 } else { 0u32 })).to_i16()
+}
+/// A symbol with `n` values. All its probabilities are in the list at `at`
+@overflow(wrap)
+fn Symbols.get(mut s: Symbols, at: u64, n: u32) -> u32 { let k = s.read(at, n); if s.adapt { learn(mut s.p, at, n, k) }; k }
+@inline(always) @overflow(wrap)
+fn Symbols.flag(mut s: Symbols, at: u64) -> bool { let k = s.read(at, 2); if s.adapt { learn(mut s.p, at, 2, k) }; k == 1 }
+@inline(always) @overflow(wrap)
+fn Symbols.four(mut s: Symbols, at: u64) -> u32 { let k = s.read(at, 4); if s.adapt { learn(mut s.p, at, 4, k) }; k }
+/// A bit that is as likely 0 as 1
+@inline(always) @overflow(wrap)
+fn Symbols.bit(mut s: Symbols) -> u32 {
+    let cur = ((s.range >> 8) << 7) + 4
+    if (s.value >> 48).to_u32() >= cur { s.narrow(cur, s.range - cur); 0 } else { s.narrow(0, cur); 1 }
+}
+@overflow(wrap)
+fn Symbols.bits(mut s: Symbols, n: u32) -> u32 { let v = 0u32; for _ in 0..n { v = v << 1 | s.bit() }; v }
+/// A symbol for which 1 has the chance `p` of 32768
+@overflow(wrap)
+fn Symbols.chance(mut s: Symbols, p: u32) -> bool {
+    let cur = (((s.range >> 8) * (p >> 6)) >> 1) + 4
+    if (s.value >> 48).to_u32() >= cur { s.narrow(cur, s.range - cur); false } else { s.narrow(0, cur); true }
+}
+/// A number below `n`, all about equally likely
+@overflow(wrap)
+fn Symbols.below(mut s: Symbols, n: u32) -> u32 {
+    let w = 32 - n.leading_zeros()
+    let m = (1u32 << w) - n
+    let v = s.bits(w - 1)
+    if v < m { v } else { (v << 1) - m + s.bit() }
+}

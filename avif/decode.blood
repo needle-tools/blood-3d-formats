@@ -1,0 +1,66 @@
+namespace blood_avif
+
+// From a coded picture to its planes
+
+/// Decodes a picture: up to three planes, with grain if the file asks for it
+fn Coded.decode(x: Coded, data: [u8], grain: bool, filters: u32) -> [Plane; 3] needs { std.tasks.Tasks } fails { Bad } {
+    let g = Shared.new(x.sequence, x.frame)
+    let n = (g.f.tile_rows.len() - 1) * (g.f.tile_cols.len() - 1)
+    if x.tiles.len() != n { fail broken("tiles") }
+    let across = g.f.tile_cols.len() - 1
+    let p = Picture.new(g)
+    // tiles are independent. A row of them at a time, so there is not much more than the picture in memory
+    let row: u64 = 0
+    while row < g.f.tile_rows.len() - 1 {
+        // as many rows as keep all threads busy
+        let more = least(g.f.tile_rows.len() - 1 - row, (std.tasks.Tasks.width() + across - 1) / across)
+        let which = Vec.with_capacity(more * across)
+        for i in 0..more * across { which.push(row * across + i) }
+        let done = std.tasks.par_map_dynamic(which, 1) { i =>
+            read_tile(g, data[x.tiles[i].0..x.tiles[i].0 + x.tiles[i].1], i / across, i % across)
+        }
+        for d in done { if !d.good { fail broken("a tile") }; p.add(g, d) }
+        row += more
+    }
+    if filters & 1 != 0 { p.smooth_edges(g) }
+    let f = g.f
+    let restored = f.restore[0] | f.restore[1] | f.restore[2] != 0 && filters & 4 != 0
+    let rough = p.p.clone()
+    let clean = if f.cdef_on && filters & 2 != 0 { p.dering(g) } else { rough.clone() }
+    if f.denom != 8 {
+        for i in 0..g.planes {
+            let (sx, sy) = if i > 0 { (g.sx.to_u64(), g.sy.to_u64()) } else { (0u64, 0u64) }
+            let (from, wide, high) = ((f.width.to_u64() + sx) >> sx.to_u32(), (f.up_width.to_u64() + sx) >> sx.to_u32(), (f.height.to_u64() + sy) >> sy.to_u32())
+            clean[i] = clean[i].widen(from, wide, high, g.s.depth)
+            if restored { rough[i] = rough[i].widen(from, wide, high, g.s.depth) }
+        }
+    }
+    if restored {
+        for i in 0..g.planes {
+            if f.restore[i] == 0 { continue }
+            let (sx, sy) = if i > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
+            clean[i] = restore(clean[i], rough[i], p.units[i], f.unit[i], (f.up_width.to_u64() + sx.to_u64()) >> sx, (f.height.to_u64() + sy.to_u64()) >> sy, sy, g.s.depth)
+        }
+    }
+    if grain { if f.grain is .Some(n) { add_grain(mut clean, g, n, g.s.matrix == 0) } }
+    clean
+}
+
+/// What a program that compares with others needs: the coded data of the main picture, and its planes one after the other
+pub fn raw_planes(file: [u8], grain: bool, filters: u32) -> (Vec<u8>, Vec<u8>, u32) needs { std.tasks.Tasks } fails { Bad } {
+    let b = Boxes.open(file)?
+    let at = b.find(b.primary) ?? 0
+    let data = b.data(file, b.items[at])?
+    let x = Coded.open(data[..], b.items[at].point.to_u64(), b.items[at].layer, 1u64 << 30)?
+    let p = x.decode(data[..], grain, filters)?
+    let out: Vec<u8> = []
+    for i in 0..if x.sequence.mono { 1u64 } else { 3u64 } {
+        let (sx, sy) = if i > 0 { (if x.sequence.half_x { 1u64 } else { 0 }, if x.sequence.half_y { 1u64 } else { 0 }) } else { (0u64, 0u64) }
+        for y in 0..(x.frame.height.to_u64() + sy) >> sy.to_u32() { for k in 0..(x.frame.up_width.to_u64() + sx) >> sx.to_u32() {
+            let v = p[i].px[p[i].at + y * p[i].stride + k]
+            out.push((v & 255).to_u8())
+            if x.sequence.depth > 8 { out.push((v >> 8).to_u8()) }
+        } }
+    }
+    (move data, move out, x.sequence.depth)
+}

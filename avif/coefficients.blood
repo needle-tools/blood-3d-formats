@@ -1,0 +1,190 @@
+namespace blood_avif
+
+// Reads the coefficients of a transform. Follows sections 5.11.39 and 8.3.2 of the AV1 specification.
+
+/// What an intra or a copied block may use, by set: none, 7 types, 5 types; none, 16, 12, 2
+const TYPES_OF: [[u8; 16]; 6] = [
+    [9, 0, 10, 11, 3, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0], [9, 0, 3, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    [9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 4, 5, 3, 6, 7, 8], [9, 10, 11, 0, 1, 2, 4, 5, 3, 6, 7, 8, 0, 0, 0, 0], [9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0; 16]
+]
+/// The transform that belongs to a way of predicting colour
+const TYPE_OF_MODE: [u8; 14] = [0, 1, 2, 0, 3, 1, 2, 2, 1, 3, 1, 2, 3, 0]
+
+/// 0 none, 1 with 7 types, 2 with 5; for copied blocks 3 with 16, 4 with 12, 5 with 2
+fn type_set(tx: u64, copied: bool, few: bool) -> u64 {
+    let (small, large) = (TX_SQR[tx], TX_SQR_UP[tx])
+    if large > 3u8 { return 0 }
+    if copied { return if few || large == 3u8 { 5 } else if small == 2u8 { 4 } else { 3 } }
+    if large == 3u8 { 0 } else if few || small == 2u8 { 2 } else { 1 }
+}
+fn in_set(set: u64, kind: u64) -> bool {
+    if kind == 0 { return true }
+    if set == 0 { return false }
+    if set == 1 { kind <= 3 || (kind >= 9 && kind <= 11) } else if set == 2 { kind <= 3 || kind == 9 } else if set == 3 { true } else if set == 4 { kind < 12 } else { kind == 9 }
+}
+/// 0 for transforms in both directions or none, 1 for one across, 2 for one down
+fn class_of(kind: u64) -> u64 { if kind < 10 { 0 } else if kind & 1 == 1 { 1 } else { 2 } }
+
+/// The sizes of all but the last coefficient, from high to low frequencies
+@inline(always) @overflow(wrap)
+fn Tile.read_levels(mut t: Tile, scan: [u16], base: [u8], more: [u8], class: u64, count: u64, at_base: u64, at_more: u64) {
+    let c = count
+    while c > 0 {
+        c -= 1
+        let i = scan[c].to_u64()
+        let mag = t.low[(i + 1) & 2047].to_u32() + t.low[(i + 36) & 2047].to_u32()
+        if class == 0 { mag += t.low[(i + 37) & 2047].to_u32() + t.low[(i + 2) & 2047].to_u32() + t.low[(i + 72) & 2047].to_u32() }
+        else if class == 1 { mag += t.low[(i + 72) & 2047].to_u32() + t.low[(i + 108) & 2047].to_u32() + t.low[(i + 144) & 2047].to_u32() }
+        else { mag += t.low[(i + 2) & 2047].to_u32() + t.low[(i + 3) & 2047].to_u32() + t.low[(i + 4) & 2047].to_u32() }
+        let x = (mag + 1) >> 1
+        x = (if x > 4 { 4 } else { x }) + base[i].to_u32()
+        if class == 0 && i == 0 { x = 0 }
+        let v = t.c.four(at_base + x.to_u64() * 4)
+        if v == 0 { continue }
+        t.low[i & 2047] = v.to_u8()
+        if v == 3 { v = t.read_more(i, more, class, at_more) }
+        t.lev[i & 2047] = v.to_u8()
+    }
+}
+/// What comes on top of 3, up to 12
+@inline(always) @overflow(wrap)
+fn Tile.read_more(mut t: Tile, i: u64, more: [u8], class: u64, at_more: u64) -> u32 {
+    let mag = t.lev[(i + 1) & 2047].to_u32() + t.lev[(i + 36) & 2047].to_u32() + t.lev[(i + (if class == 0 { 37 } else if class == 1 { 72 } else { 2 })) & 2047].to_u32()
+    let x = (mag + 1) >> 1
+    let at = at_more + ((if x > 6 { 6 } else { x }) + (if i == 0 { 0 } else { more[i].to_u32() })).to_u64() * 4
+    let v = 3u32
+    for _ in 0..4 { let k = t.c.four(at); v += k; if k < 3 { break } }
+    v
+}
+/// A number that is written with as many zeros in front as it has bits
+@overflow(wrap)
+fn Symbols.long(mut c: Symbols) -> u32 {
+    let n = 0u32
+    while c.bit() == 0 { n += 1; if n == 20 { return 0 } }
+    (1u32 << n) | c.bits(n)
+}
+@overflow(wrap)
+fn Tile.coefficients(mut t: Tile, g: Shared, b: Block, p: u64, tx: u64, row: u64, col: u64, w4: u64, h4: u64, at: u64) {
+    let (sx, sy) = if p > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
+    let side = row & 31
+    // What is around
+    let (above, left): (u32, u32) = (0u32, 0u32)
+    let sign = 0i32
+    if p == 0 {
+        for i in 0..w4 { let v = t.up_level[0][col + i].to_u32(); if v & 63 > above { above = v & 63 }; sign += SIGNS[(v >> 6).to_u64()] }
+        for i in 0..h4 { let v = t.left_level[0][(side + i) & 31].to_u32(); if v & 63 > left { left = v & 63 }; sign += SIGNS[(v >> 6).to_u64()] }
+    } else {
+        for i in 0..w4 { let v = t.up_level[p][col + i].to_u32(); above |= v; sign += SIGNS[(v >> 6).to_u64()] }
+        for i in 0..h4 { let v = t.left_level[p][(side + i) & 31].to_u32(); left |= v; sign += SIGNS[(v >> 6).to_u64()] }
+    }
+    let x: u64 = 0
+    if p == 0 {
+        let (least_, most_) = if above < left { (above, left) } else { (left, above) }
+        x = if b.w4 == w4 && b.h4 == h4 { 0 } else if most_ == 0 { 1 } else if least_ == 0 { if most_ > 3 { 3 } else { 2 } } else if most_ <= 3 { 4 } else if least_ <= 3 { 5 } else { 6 }
+    } else {
+        x = 7 + (if above != 0 { 1u64 } else { 0u64 }) + (if left != 0 { 1u64 } else { 0u64 })
+        if most(b.w4 >> sx, 1) * most(b.h4 >> sy, 1) > w4 * h4 { x += 3 }
+    }
+    let size = ((TX_SQR[tx].to_u64() + TX_SQR_UP[tx].to_u64()) + 1) >> 1
+    let colour: u64 = if p > 0 { 1 } else { 0 }
+    let state = 0u8
+    if t.c.flag(AT_ALL_ZERO + (size * 13 + x) * 2) {
+        if p == 0 && b.copied { t.set_types(row, col, w4, h4, 0) }
+    } else {
+        let kind = t.kind_of(g, b, p, tx, row, col)
+        if p == 0 && b.copied { t.set_types(row, col, w4, h4, kind.to_u8()) }
+        state = t.read_all(g, b, p, tx, kind, size, colour, if sign < 0 { 1 } else if sign > 0 { 2 } else { 0 }, at)
+    }
+    // nothing is outside of the picture
+    let (seen_w, seen_h) = (least(w4, (t.cols >> sx) - col), least(h4, (t.rows >> sy) - row))
+    put(mut t.up_level[p], col, seen_w, state)
+    if seen_w < w4 { put(mut t.up_level[p], col + seen_w, w4 - seen_w, 0) }
+    put32(mut t.left_level[p], side, seen_h, state)
+    if seen_h < h4 { put32(mut t.left_level[p], side + seen_h, h4 - seen_h, 0) }
+}
+priv const SIGNS: [i32; 4] = [0, -1, 1, 0]
+@overflow(wrap)
+fn Tile.set_types(mut t: Tile, row: u64, col: u64, w4: u64, h4: u64, kind: u8) { for y in 0..h4 { for x in 0..w4 { t.types[((row + y) & 31) * 32 + ((col + x) & 31)] = kind } } }
+@overflow(wrap)
+fn Tile.kind_of(mut t: Tile, g: Shared, b: Block, p: u64, tx: u64, row: u64, col: u64) -> u64 {
+    let set = type_set(tx, b.copied, g.f.few_types)
+    if b.exact || set == 0 { return 0 }
+    if p > 0 {
+        let kind = if b.copied { t.types[(most(b.row, row << g.sy) & 31) * 32 + (most(b.col, col << g.sx) & 31)].to_u64() } else { TYPE_OF_MODE[b.mode_uv].to_u64() }
+        return if in_set(set, kind) { kind } else { 0 }
+    }
+    if g.f.q_of(b.segment, g.f.q) == 0 { return 0 }
+    let small = TX_SQR[tx].to_u64()
+    if b.copied {
+        let k = if set == 3 { t.c.get(AT_TYPE_16 + small * 16, 16) } else if set == 4 { t.c.get(AT_TYPE_12, 12) } else { t.c.get(AT_TYPE_2 + small * 2, 2) }
+        return TYPES_OF[set - 1][k.to_u64()].to_u64()
+    }
+    let mode = if b.filter < 5 { [0u64, 1, 2, 6, 0][b.filter] } else { b.mode }
+    let k = if set == 1 { t.c.get(AT_TYPE_7 + (small * 13 + mode) * 8, 7) } else { t.c.get(AT_TYPE_5 + (small * 13 + mode) * 8, 5) }
+    TYPES_OF[set - 1][k.to_u64()].to_u64()
+}
+/// Reads the coefficients of a transform that has some, and adds what they stand for. Answers what blocks beside it have to know
+@overflow(wrap)
+fn Tile.read_all(mut t: Tile, g: Shared, b: Block, p: u64, tx: u64, kind: u64, size: u64, colour: u64, sign: u64, at: u64) -> u8 {
+    let (w, h) = coded_size(tx)
+    let class = class_of(kind)
+    // where the last one is
+    let log = (w * h).trailing_zeros().to_u32() - 4
+    let flat: u64 = if class == 0 { 0 } else { 1 }
+    let end = if log == 0 { t.c.get(AT_END_16 + (colour * 2 + flat) * 8, 5) } else if log == 1 { t.c.get(AT_END_32 + (colour * 2 + flat) * 8, 6) } else if log == 2 { t.c.get(AT_END_64 + (colour * 2 + flat) * 8, 7) }
+        else if log == 3 { t.c.get(AT_END_128 + (colour * 2 + flat) * 8, 8) } else if log == 4 { t.c.get(AT_END_256 + (colour * 2 + flat) * 16, 9) } else if log == 5 { t.c.get(AT_END_512 + colour * 16, 10) } else { t.c.get(AT_END_1024 + colour * 16, 11) }
+    let count: u64 = end.to_u64() + 1
+    if end > 1 {
+        let n = end - 1
+        count = (1u64 << n) + 1
+        if t.c.flag(AT_END_EXTRA + ((size * 2 + colour) * 9 + (end - 2).to_u64()) * 2) { count += 1u64 << (n - 1) }
+        count += t.c.bits(n - 1).to_u64()
+    }
+    let from = g.scan_at[class * 19 + tx]
+    let scan = g.scans[from..from + w * h]
+    let last = scan[count - 1].to_u64()
+    let shape = if class > 0 { 2 + class } else if TX_W_LOG2[tx] == TX_H_LOG2[tx] { 0 } else if TX_W_LOG2[tx] < TX_H_LOG2[tx] { 1 } else { 2 }
+    let base = g.base[shape * COEFS..(shape + 1) * COEFS]
+    let more = g.more[class * COEFS..(class + 1) * COEFS]
+    let at_base = AT_BASE + (size * 2 + colour) * 42 * 4
+    let at_more = AT_MORE + ((if size > 3 { 3 } else { size }) * 2 + colour) * 21 * 4
+    let c = count - 1
+    let x: u64 = if c == 0 { 0 } else if c <= w * h / 8 { 1 } else if c <= w * h / 4 { 2 } else { 3 }
+    let v = t.c.get(AT_BASE_END + ((size * 2 + colour) * 4 + x) * 4, 3) + 1
+    t.low[last & 2047] = v.to_u8()
+    if v == 3 { v = t.read_more(last, more, class, at_more) }
+    t.lev[last & 2047] = v.to_u8()
+    if class == 0 { t.read_levels(scan, base, more, 0, c, at_base, at_more) } else if class == 1 { t.read_levels(scan, base, more, 1, c, at_base, at_more) } else { t.read_levels(scan, base, more, 2, c, at_base, at_more) }
+
+    // signs, and what is beyond 14
+    let depth = g.s.depth
+    let limit = (1u64 << (7 + depth)) - 1
+    let area = (1u64 << TX_W_LOG2[tx].to_u32()) * (1u64 << TX_H_LOG2[tx].to_u32())
+    let less: u32 = if area > 1024 { 2 } else if area > 256 { 1 } else { 0 }
+    let weighted = g.weights.len() > 0 && kind < 9 && !b.exact && g.f.matrices[p] < 15
+    let weigh = (p * 19 + tx) * COEFS
+    let sum = 0u32
+    let state = 0u8
+    let step = t.steps[p][0].to_u64()
+    for c in 0..count {
+        let i = scan[c].to_u64()
+        let v = t.lev[i & 2047].to_u32()
+        if v > 0 {
+            let below = if c == 0 { t.c.flag(AT_DC_SIGN + (colour * 3 + sign) * 2) } else { t.c.bit() == 1 }
+            if v > 14 { v = (t.c.long() + 14) & 0xfffff }
+            if i == 0 && v > 0 { state = if below { 64 } else { 128 } }
+            sum += v
+            let q = if weighted { (step * g.weights[weigh + i].to_u64() + 16) >> 5 } else { step }
+            let d = ((v.to_u64() * q) & 0xffffff) >> less
+            t.coefs[i] = if below { 0 - (if d > limit + 1 { limit + 1 } else { d }).to_i32() } else { (if d > limit { limit } else { d }).to_i32() }
+            t.lev[i & 2047] = 0
+            t.low[i & 2047] = 0
+        }
+        step = t.steps[p][1].to_u64()
+    }
+    // how many rows and columns can have something in them
+    let (x, y) = (last / COLUMN, last % COLUMN)
+    let (cols, rows) = if class == 0 { (least(w, x + y + 1), least(h, x + y + 1)) } else if class == 1 { (x + 1, h) } else { (w, y + 1) }
+    if b.exact { inverse_exact(mut t.px[p][..], at, t.stride[p], mut t.coefs, depth) } else { inverse(mut t.px[p][..], at, t.stride[p], mut t.coefs, mut t.tmp, tx, kind, depth, if count == 1 { 1 } else { cols }, if count == 1 { 1 } else { rows }) }
+    state | (if sum > 63 { 63 } else { sum }).to_u8()
+}

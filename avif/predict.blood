@@ -1,0 +1,253 @@
+namespace blood_avif
+
+// Prediction of a block from the pixels around it. Follows section 7.11 of the AV1 specification.
+// Everything works on 8 pixels at once and may write up to 7 pixels too far to the right, where nothing is decoded yet.
+
+/// Where the pixels above and to the left of a block start in `Edge`. Before that is the corner
+const EDGE: u64 = 32
+/// The pixels around a block, with a lot of room behind them
+struct Edge { top: [i16; 416], left: [i16; 416] }
+
+@inline(always) fn all8(x: i32) -> simd<i16, 8> { std.simd.i16x8.splat(x.to_i16()) }
+@inline(always) fn all32(x: i32) -> simd<i32, 8> { std.simd.i32x8.splat(x) }
+@inline(always) fn at8(x: [i16], at: u64) -> simd<i16, 8> { std.simd.i16x8.load_slice(x, at) }
+@inline(always) fn wide(x: simd<i16, 8>) -> simd<i32, 8> { std.simd.i32x8.widen_i16(x) }
+/// The numbers have to fit into 16 bits
+@inline(always) @overflow(wrap)
+fn narrow(v: simd<i32, 8>) -> simd<i16, 8> {
+    let a = std.simd.i32x8.to_array(v)
+    std.simd.i16x8.from_array([a[0].to_i16(), a[1].to_i16(), a[2].to_i16(), a[3].to_i16(), a[4].to_i16(), a[5].to_i16(), a[6].to_i16(), a[7].to_i16()])
+}
+@inline(always) fn abs8(x: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.max(x, all8(0) - x) }
+@inline(always) fn clip8(x: simd<i16, 8>, top: i32) -> simd<i16, 8> { std.simd.i16x8.min(std.simd.i16x8.max(x, all8(0)), all8(top)) }
+
+@overflow(wrap)
+fn fill_block(mut px: [i16], at: u64, stride: u64, w: u64, h: u64, v: i32) {
+    let all = all8(v)
+    for y in 0..h { let x: u64 = 0; while x < w { std.simd.i16x8.store_slice(all, mut px, at + y * stride + x); x += 8 } }
+}
+@overflow(wrap)
+fn predict_dc(mut px: [i16], at: u64, stride: u64, w: u64, h: u64, e: Edge, left: bool, above: bool, depth: u32) {
+    let sum = 0i32
+    if left { for i in 0..h { sum += e.left[EDGE + i].to_i32() } }
+    if above { for i in 0..w { sum += e.top[EDGE + i].to_i32() } }
+    let n = (if left { h } else { 0 } + if above { w } else { 0 }).to_i32()
+    fill_block(mut px, at, stride, w, h, if n == 0 { (1u32 << (depth - 1)).to_i32() } else { (sum + (n >> 1)) / n })
+}
+@overflow(wrap)
+fn predict_paeth(mut px: [i16], at: u64, stride: u64, w: u64, h: u64, e: Edge) {
+    let corner = all8(e.top[EDGE - 1].to_i32())
+    for y in 0..h {
+        let left = all8(e.left[EDGE + y].to_i32())
+        let x: u64 = 0
+        while x < w {
+            let top = at8(e.top[..], EDGE + x)
+            let a = abs8(top - corner)
+            let b = abs8(left - corner)
+            let c = abs8((top - corner) + (left - corner))
+            let other = std.simd.i16x8.select(b <= c, top, corner)
+            std.simd.i16x8.store_slice(std.simd.i16x8.select((a <= b) & (a <= c), left, other), mut px, at + y * stride + x)
+            x += 8
+        }
+    }
+}
+fn smooth_weights(n: u64) -> [i16; 72] {
+    let r = [0i16; 72]
+    for i in 0..n { r[i] = (if n == 4 { SMOOTH_4[i] } else if n == 8 { SMOOTH_8[i] } else if n == 16 { SMOOTH_16[i] } else if n == 32 { SMOOTH_32[i] } else { SMOOTH_64[i] }).to_i16() }
+    r
+}
+/// `mode` is 9 for both directions, 10 for down, 11 for across
+@overflow(wrap)
+fn predict_smooth(mut px: [i16], at: u64, stride: u64, w: u64, h: u64, e: Edge, mode: u32) {
+    let across = smooth_weights(w)
+    let down = smooth_weights(h)
+    let right = e.top[EDGE + w - 1].to_i32()
+    let below = e.left[EDGE + h - 1].to_i32()
+    for y in 0..h {
+        let left = e.left[EDGE + y].to_i32()
+        let wy = down[y].to_i32()
+        let x: u64 = 0
+        while x < w {
+            let v = if mode == 11 { (wide(at8(across[..], x)) * all32(left - right) + all32(256 * right + 128)) >> all32(8) }
+                else if mode == 10 { (wide(at8(e.top[..], EDGE + x)) * all32(wy) + all32((256 - wy) * below + 128)) >> all32(8) }
+                else { (wide(at8(across[..], x)) * all32(left - right) + wide(at8(e.top[..], EDGE + x)) * all32(wy) + all32((256 - wy) * below + 256 * right + 256)) >> all32(9) }
+            std.simd.i16x8.store_slice(narrow(v), mut px, at + y * stride + x)
+            x += 8
+        }
+    }
+}
+/// Predicts 4x2 pixels at a time from the 7 around them
+@overflow(wrap)
+fn predict_filter(mut px: [i16], at: u64, stride: u64, w: u64, h: u64, e: Edge, mode: u64, top: i32) {
+    let taps: [simd<i32, 8>; 7] = [all32(0); 7]
+    for t in 0..7u64 { let a = [0i32; 8]; for i in 0..8u64 { a[i] = FILTER_TAPS[mode * 56 + i * 7 + t].to_i32() }; taps[t] = std.simd.i32x8.from_array(a) }
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            let p = [0i32; 7]
+            let o = at + y * stride + x
+            for i in 0..5u64 { p[i] = (if y == 0 { e.top[EDGE + x + i - 1] } else if x == 0 && i == 0 { e.left[EDGE + y - 1] } else { px[o - stride + i - 1] }).to_i32() }
+            p[5] = (if x == 0 { e.left[EDGE + y] } else { px[o - 1] }).to_i32()
+            p[6] = (if x == 0 { e.left[EDGE + y + 1] } else { px[o + stride - 1] }).to_i32()
+            let sum = all32(0)
+            for i in 0..7u64 { sum = sum + taps[i] * all32(p[i]) }
+            // rounded away from zero, which is only different for what is cut off below
+            let v = std.simd.i32x8.to_array(std.simd.i32x8.min(std.simd.i32x8.max((sum + all32(8)) >> all32(4), all32(0)), all32(top)))
+            for i in 0..4u64 { px[o + i] = v[i].to_i16(); px[o + stride + i] = v[i + 4].to_i16() }
+            x += 4
+        }
+        y += 2
+    }
+}
+
+fn edge_strength(size: u64, smooth: bool, angle: i32) -> u64 {
+    let d = if angle < 0 { 0 - angle } else { angle }
+    if smooth {
+        if size <= 8 { if d >= 64 { 2 } else if d >= 40 { 1 } else { 0 } }
+        else if size <= 16 { if d >= 48 { 2 } else if d >= 20 { 1 } else { 0 } }
+        else if size <= 24 { if d >= 4 { 3 } else { 0 } } else { 3 }
+    } else {
+        if size <= 8 { if d >= 56 { 1 } else { 0 } }
+        else if size <= 16 { if d >= 40 { 1 } else { 0 } }
+        else if size <= 24 { if d >= 32 { 3 } else if d >= 16 { 2 } else if d >= 8 { 1 } else { 0 } }
+        else if size <= 32 { if d >= 32 { 3 } else if d >= 4 { 2 } else { 1 } } else { 3 }
+    }
+}
+@overflow(wrap)
+fn smooth_edge(mut x: [i16; 416], n: u64, strength: u64) {
+    if strength == 0 { return }
+    let k = [[0i32, 4, 8], [0i32, 5, 6], [2i32, 4, 4]][strength - 1]
+    let old = x
+    let first = EDGE - 1
+    let last = first + n - 1
+    // the ends are repeated
+    old[first - 1] = old[first]
+    old[last + 1] = old[last]
+    old[last + 2] = old[last]
+    let i = first + 1
+    while i <= last {
+        let v = wide(at8(old[..], i)) * all32(k[2]) + (wide(at8(old[..], i - 1)) + wide(at8(old[..], i + 1))) * all32(k[1]) + (wide(at8(old[..], i - 2)) + wide(at8(old[..], i + 2))) * all32(k[0])
+        let r = std.simd.i16x8.to_array(narrow((v + all32(8)) >> all32(4)))
+        for j in 0..least(8, last + 1 - i) { x[i + j] = r[j] }
+        i += 8
+    }
+}
+@overflow(wrap)
+fn double_edge(mut x: [i16; 416], n: u64, top: i32) {
+    let old = [0i32; 24]
+    for i in 0..n + 1 { old[i + 1] = x[EDGE + i - 1].to_i32() }
+    old[0] = old[1]
+    old[n + 2] = old[n + 1]
+    x[EDGE - 2] = old[0].to_i16()
+    for i in 0..n {
+        x[EDGE + 2 * i - 1] = within((9 * (old[i + 1] + old[i + 2]) - old[i] - old[i + 3] + 8) >> 4, 0, top).to_i16()
+        x[EDGE + 2 * i] = old[i + 2].to_i16()
+    }
+}
+/// A row of pixels between those in `x` from `base` on, `s` 32nds of the way to the next. `gap` is 2 when there are pixels in between
+@inline(always) @overflow(wrap)
+fn between(x: [i16; 416], base: u64, s: i32, w: u64, gap: u64, deep: bool, mut px: [i16], to: u64) {
+    if gap == 2 {
+        for j in 0..w { let b = base + 2 * j; px[to + j] = ((x[b].to_i32() * (32 - s) + x[b + 1].to_i32() * s + 16) >> 5).to_i16() }
+        return
+    }
+    let j: u64 = 0
+    while j < w {
+        let a = at8(x[..], base + j)
+        let b = at8(x[..], base + j + 1)
+        let v = if deep { narrow((wide(a) * all32(32 - s) + wide(b) * all32(s) + all32(16)) >> all32(5)) } else { (a * all8(32 - s) + b * all8(s) + all8(16)) >> all8(5) }
+        std.simd.i16x8.store_slice(v, mut px, to + j)
+        j += 8
+    }
+}
+/// Turns a block around its diagonal: rows of `from`, which are 64 apart, become columns
+@overflow(wrap)
+fn turned(from: [i16; 4104], mut px: [i16], at: u64, stride: u64, w: u64, h: u64) {
+    for y in 0..h { let o = at + y * stride; for x in 0..w { px[o + x] = from[(x * 64 + y) & 4095] } }
+}
+/// Pixels that are continued at an angle. `smooth` says that a neighbour is smooth. `room` is how many pixels there are to the right and below in the picture
+@overflow(wrap)
+fn predict_angle(mut px: [i16], at: u64, stride: u64, w: u64, h: u64, mut e: Edge, angle: i32, left: bool, above: bool, filter: bool, smooth: bool, room: (u64, u64), depth: u32) {
+    let top = (1u32 << depth).to_i32() - 1
+    let (up_above, up_left): (i32, i32) = (0i32, 0i32)
+    if angle == 90 { for y in 0..h { let x: u64 = 0; while x < w { std.simd.i16x8.store_slice(at8(e.top[..], EDGE + x), mut px, at + y * stride + x); x += 8 } }; return }
+    if angle == 180 { for y in 0..h { let v = all8(e.left[EDGE + y].to_i32()); let x: u64 = 0; while x < w { std.simd.i16x8.store_slice(v, mut px, at + y * stride + x); x += 8 } }; return }
+    let size = w + h
+    if filter {
+        if angle > 90 && angle < 180 && size >= 24 {
+            let c = ((e.left[EDGE].to_i32() * 5 + e.top[EDGE - 1].to_i32() * 6 + e.top[EDGE].to_i32() * 5 + 8) >> 4).to_i16()
+            e.left[EDGE - 1] = c
+            e.top[EDGE - 1] = c
+        }
+        if above { smooth_edge(mut e.top, least(w, room.0) + (if angle < 90 { h } else { 0 }) + 1, edge_strength(size, smooth, angle - 90)) }
+        if left { smooth_edge(mut e.left, least(h, room.1) + (if angle > 180 { w } else { 0 }) + 1, edge_strength(size, smooth, angle - 180)) }
+        let few: u64 = if smooth { 8 } else { 16 }
+        let (a, b): (i32, i32) = (std.i32.abs(angle - 90), std.i32.abs(angle - 180))
+        if a < 40 && size <= few { up_above = 1; double_edge(mut e.top, w + (if angle < 90 { h } else { 0 }), top) }
+        if b < 40 && size <= few { up_left = 1; double_edge(mut e.left, h + (if angle > 180 { w } else { 0 }), top) }
+    }
+    let deep = depth > 10
+    if angle < 90 {
+        let dx = SLOPES[angle.to_u64()].to_i32()
+        let last = (size - 1) << up_above.to_u32()
+        let end = e.top[EDGE + last]
+        for i in 1..w + 17 { e.top[EDGE + last + i] = end }
+        for y in 0..h {
+            let idx = (y.to_i32() + 1) * dx
+            let base = (idx >> (6 - up_above)).to_u64()
+            if base >= last { fill_block(mut px, at + y * stride, stride, w, h - y, end.to_i32()); break }
+            between(e.top, EDGE + base, ((idx << up_above) >> 1) & 31, w, 1u64 << up_above.to_u32(), deep, mut px, at + y * stride)
+        }
+    } else if angle > 180 {
+        let dy = SLOPES[(270 - angle).to_u64()].to_i32()
+        let last = (size - 1) << up_left.to_u32()
+        let end = e.left[EDGE + last]
+        for i in 1..h + 17 { e.left[EDGE + last + i] = end }
+        let t = [0i16; 4104]
+        for x in 0..w {
+            let idx = (x.to_i32() + 1) * dy
+            let base = least((idx >> (6 - up_left)).to_u64(), last)
+            between(e.left, EDGE + base, ((idx << up_left) >> 1) & 31, h, 1u64 << up_left.to_u32(), deep, mut t[..], x * 64)
+        }
+        turned(t, mut px, at, stride, w, h)
+    } else {
+        let dx = SLOPES[(180 - angle).to_u64()].to_i32()
+        let dy = SLOPES[(angle - 90).to_u64()].to_i32()
+        // what comes from the left, by columns
+        let t = [0i16; 4104]
+        for x in 0..w {
+            let idx = 0 - (x.to_i32() + 1) * dy
+            // rows from here on come from the left edge: the others lie below the start of the array
+            let base = idx >> (6 - up_left)
+            let skip = most(0, (if base < -16 { ((-16 - base) >> up_left).to_u64() } else { 0 }))
+            if skip >= h { continue }
+            between(e.left, (EDGE.to_i32() + base).to_u64() + (skip << up_left.to_u32()), ((idx << up_left) >> 1) & 31, h - skip, 1u64 << up_left.to_u32(), deep, mut t[..], x * 64 + skip)
+        }
+        for y in 0..h {
+            let idx = 0 - (y.to_i32() + 1) * dx
+            let base = idx >> (6 - up_above)
+            let o = at + y * stride
+            // the first pixel that comes from above
+            let first = if base >= 0 - (1i32 << up_above) { 0u64 } else { least(w, ((0 - (1i32 << up_above) - base + (1i32 << up_above) - 1) >> up_above).to_u64()) }
+            if first < w { between(e.top, (EDGE.to_i32() + base).to_u64() + (first << up_above.to_u32()), ((idx << up_above) >> 1) & 31, w - first, 1u64 << up_above.to_u32(), deep, mut px, o + first) }
+            for x in 0..first { px[o + x] = t[(x * 64 + y) & 4095] }
+        }
+    }
+}
+
+/// Adds the pattern of the brightness to colour that is predicted as flat. `l` has the brightness minus its average, in eighths, 32 to a row
+@overflow(wrap)
+fn add_brightness(mut px: [i16], at: u64, stride: u64, w: u64, h: u64, l: [i16; 1024], alpha: i32, top: i32) {
+    for y in 0..h {
+        let x: u64 = 0
+        while x < w {
+            let v = wide(at8(l[..], y * 32 + x)) * all32(alpha)
+            let up = (std.simd.i32x8.max(v, all32(0) - v) + all32(32)) >> all32(6)
+            let o = at + y * stride + x
+            let r = wide(at8(px, o)) + std.simd.i32x8.select(v < all32(0), all32(0) - up, up)
+            std.simd.i16x8.store_slice(narrow(std.simd.i32x8.min(std.simd.i32x8.max(r, all32(0)), all32(top))), mut px, o)
+            x += 8
+        }
+    }
+}

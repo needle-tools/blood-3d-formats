@@ -1,0 +1,175 @@
+namespace blood_avif
+
+// The inverse transforms: from coefficients to what is added to the prediction. Follows section 7.13 of the AV1 specification.
+// Coefficients lie by columns, COLUMN apart, so that 8 rows can be read at once.
+
+/// How far apart columns of coefficients are: 32, and room for what looks at the next ones
+const COLUMN: u64 = 36
+const COEFS: u64 = 1304
+
+@inline(always) @overflow(wrap)
+fn rounded(x: simd<i32, 8>, by: i32) -> simd<i32, 8> { (x + all32((1u32 << by.to_u32() >> 1).to_i32())) >> all32(by) }
+@inline(always) @overflow(wrap)
+fn rot(mut t: [simd<i32, 8>; 64], a: u64, b: u64, c: i32, s: i32) {
+    let x = t[a] * all32(c) - t[b] * all32(s)
+    let y = t[a] * all32(s) + t[b] * all32(c)
+    t[a] = rounded(x, 12)
+    t[b] = rounded(y, 12)
+}
+@inline(always) @overflow(wrap)
+fn rot_swap(mut t: [simd<i32, 8>; 64], a: u64, b: u64, c: i32, s: i32) {
+    let x = t[a] * all32(c) - t[b] * all32(s)
+    let y = t[a] * all32(s) + t[b] * all32(c)
+    t[b] = rounded(x, 12)
+    t[a] = rounded(y, 12)
+}
+@inline(always) @overflow(wrap)
+fn limited(x: simd<i32, 8>, top: i32) -> simd<i32, 8> { std.simd.i32x8.max(std.simd.i32x8.min(x, all32(top)), all32(0 - top - 1)) }
+@inline(always) @overflow(wrap)
+fn both(mut t: [simd<i32, 8>; 64], a: u64, b: u64, top: i32) {
+    let (x, y): (simd<i32, 8>, simd<i32, 8>) = (t[a], t[b])
+    t[a] = limited(x + y, top)
+    t[b] = limited(x - y, top)
+}
+@inline(always) @overflow(wrap)
+fn adst4(mut t: [simd<i32, 8>; 64]) {
+    let (a, b, c, d): (simd<i32, 8>, simd<i32, 8>, simd<i32, 8>, simd<i32, 8>) = (t[0], t[1], t[2], t[3])
+    let x = a * all32(1321) + c * all32(3803) + d * all32(2482)
+    let y = a * all32(2482) - c * all32(1321) - d * all32(3803)
+    let z = b * all32(3344)
+    t[0] = rounded(x + z, 12)
+    t[1] = rounded(y + z, 12)
+    t[2] = rounded((a - c + d) * all32(3344), 12)
+    t[3] = rounded(x + y - z, 12)
+}
+
+/// Where the values of a transform go before its steps. `kind` is 0 for a DCT, 1 for an ADST, 2 the same turned around, 3 for none
+fn order_of(kind: u32, log: u32, i: u64) -> u64 {
+    let n = 1u64 << log
+    if kind == 0 { (i.to_u32().reverse_bits() >> (32 - log)).to_u64() }
+    else if (kind == 1 || kind == 2) && log > 2 { if i & 1 == 1 { i - 1 } else { n - i - 1 } }
+    else { i }
+}
+priv const ORDER_8: [u8; 8] = [0, 4, 6, 2, 3, 7, 5, 1]
+priv const ORDER_16: [u8; 16] = [0, 8, 12, 4, 6, 14, 10, 2, 3, 11, 15, 7, 5, 13, 9, 1]
+/// Eight inverse transforms at once. The values are already in order
+@inline(never) @overflow(wrap)
+fn transform(mut t: [simd<i32, 8>; 64], kind: u32, log: u32, top: i32) {
+    if kind == 0 {
+        if log == 2 { dct4(mut t, top) } else if log == 3 { dct8(mut t, top) } else if log == 4 { dct16(mut t, top) } else if log == 5 { dct32(mut t, top) } else { dct64(mut t, top) }
+    } else if kind == 3 {
+        let n = 1u64 << log
+        if log == 2 { for i in 0..n { t[i] = rounded(t[i] * all32(5793), 12) } }
+        else if log == 3 { for i in 0..n { t[i] = t[i] + t[i] } }
+        else if log == 4 { for i in 0..n { t[i] = rounded(t[i] * all32(11586), 12) } }
+        else { for i in 0..n { t[i] = t[i] << all32(2) } }
+    } else if log == 2 { adst4(mut t) }
+    else if log == 3 {
+        adst8(mut t, top)
+        let o = t
+        for i in 0..8u64 { let v = o[ORDER_8[i].to_u64()]; t[i] = if i & 1 == 1 { all32(0) - v } else { v } }
+    } else {
+        adst16(mut t, top)
+        let o = t
+        for i in 0..16u64 { let v = o[ORDER_16[i].to_u64()]; t[i] = if i & 1 == 1 { all32(0) - v } else { v } }
+    }
+}
+/// The transform of rows (0) and of columns (1) for each type
+const ACROSS: [u8; 16] = [0, 0, 1, 1, 0, 2, 2, 2, 1, 3, 3, 0, 3, 1, 3, 2]
+const DOWN: [u8; 16] = [0, 1, 0, 1, 2, 0, 2, 1, 2, 3, 0, 3, 1, 3, 2, 3]
+priv const ROW_SHIFT: [u8; 19] = [0, 1, 2, 2, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2]
+
+/// Swaps rows and columns of 8x8 values
+@inline(always)
+fn turn8(r: [simd<i32, 8>; 8]) -> [simd<i32, 8>; 8] {
+    let a = [[0i32; 8]; 8]
+    for i in 0..8u64 { a[i] = std.simd.i32x8.to_array(r[i]) }
+    let o = r
+    for i in 0..8u64 { o[i] = std.simd.i32x8.from_array([a[0][i], a[1][i], a[2][i], a[3][i], a[4][i], a[5][i], a[6][i], a[7][i]]) }
+    o
+}
+@inline(always) @overflow(wrap)
+fn add8(mut px: [i16], at: u64, v: simd<i32, 8>, top: i32) {
+    std.simd.i16x8.store_slice(narrow(std.simd.i32x8.max(std.simd.i32x8.min(wide(at8(px, at)) + v, all32(top)), all32(0))), mut px, at)
+}
+/// The transform for lossless blocks of 4x4
+@overflow(wrap)
+fn inverse_exact(mut px: [i16], at: u64, stride: u64, mut coefs: [i32; 1304], depth: u32) {
+    let t = [0i32; 16]
+    let limit = if depth > 10 { 1i32 << 17 } else { 1i32 << 15 }
+    for pass in 0..2u64 {
+        let old = t
+        for i in 0..4u64 {
+            let (a, c, d, b): (i32, i32, i32, i32) = if pass == 0 { (coefs[i] >> 2, coefs[COLUMN + i] >> 2, coefs[2 * COLUMN + i] >> 2, coefs[3 * COLUMN + i] >> 2) } else { (old[i], old[4 + i], old[8 + i], old[12 + i]) }
+            a += c
+            d -= b
+            let e = (a - d) >> 1
+            b = e - b
+            c = e - c
+            a -= b
+            d += c
+            // turned, so that the second pass goes down
+            let r = [a, b, c, d]
+            for k in 0..4u64 { t[i * 4 + k] = within(r[k], 0 - limit, limit - 1) }
+        }
+    }
+    let top = (1u32 << depth).to_i32() - 1
+    for y in 0..4u64 { for x in 0..4u64 { let o = at + y * stride + x; px[o] = within(px[o].to_i32() + t[x * 4 + y], 0, top).to_i16(); coefs[x * COLUMN + y] = 0 } }
+}
+/// Adds what the coefficients stand for to the prediction, and clears them. `kind` is the type of the transform, `cols` and `rows` are how many have anything in them
+@overflow(wrap)
+fn inverse(mut px: [i16], at: u64, stride: u64, mut coefs: [i32; 1304], mut tmp: [i32; 4160], tx: u64, kind: u64, depth: u32, cols: u64, rows: u64) {
+    let (lw, lh): (u32, u32) = (TX_W_LOG2[tx].to_u32(), TX_H_LOG2[tx].to_u32())
+    let (w, h): (u64, u64) = (1u64 << lw, 1u64 << lh)
+    let top = (1u32 << depth).to_i32() - 1
+    let slim = lw + 1 == lh || lh + 1 == lw
+    let shift = ROW_SHIFT[tx].to_i32()
+    let row_top = (1u32 << (depth + 7)).to_i32() - 1
+    let col_top = if depth > 10 { (1u32 << (depth + 5)).to_i32() - 1 } else { 32767i32 }
+    if kind == 0 && cols == 1 && rows == 1 {
+        let v = coefs[0]
+        coefs[0] = 0
+        if slim { v = (v * 2896 + 2048) >> 12 }
+        v = (v * 2896 + 2048) >> 12
+        v = within((v + ((1i32 << shift) >> 1)) >> shift, 0 - col_top - 1, col_top)
+        v = (((v * 2896 + 2048) >> 12) + 8) >> 4
+        // beside 4 columns there can be a copied block already
+        let all = if w == 4 { let x = v.to_i16(); std.simd.i16x8.from_array([x, x, x, x, 0, 0, 0, 0]) } else { all8(v) }
+        let high = all8(top)
+        for y in 0..h {
+            let x: u64 = 0
+            while x < w { let o = at + y * stride + x; std.simd.i16x8.store_slice(std.simd.i16x8.max(std.simd.i16x8.min(std.simd.i16x8.sat_add(at8(px, o), all), high), all8(0)), mut px, o); x += 8 }
+        }
+        return
+    }
+    let (across, down): (u32, u32) = (ACROSS[kind].to_u32(), DOWN[kind].to_u32())
+    let t: [simd<i32, 8>; 64] = [all32(0); 64]
+    let r: u64 = 0
+    while r < rows {
+        for i in 0..w {
+            let j = order_of(across, lw, i)
+            t[i] = if j < cols { std.simd.i32x8.load_slice(coefs[..], j * COLUMN + r) } else { all32(0) }
+            if slim { t[i] = rounded(t[i] * all32(2896), 12) }
+        }
+        transform(mut t, across, lw, row_top)
+        for i in 0..w { std.simd.i32x8.store_slice(limited(rounded(t[i], shift), col_top), mut tmp[..], i * 64 + r) }
+        for i in 0..cols { std.simd.i32x8.store_slice(all32(0), mut coefs[..], i * COLUMN + r) }
+        r += 8
+    }
+    let rows_of: [simd<i32, 8>; 64] = [all32(0); 64]
+    let c: u64 = 0
+    while c < w {
+        r = 0
+        while r < rows {
+            let part: [simd<i32, 8>; 8] = [all32(0); 8]
+            for k in 0..least(8, w) { let from = if across == 2 { w - 1 - c - k } else { c + k }; part[k] = std.simd.i32x8.load_slice(tmp[..], from * 64 + r) }
+            let o = turn8(part)
+            for k in 0..8u64 { rows_of[r + k] = o[k] }
+            r += 8
+        }
+        for i in 0..h { t[i] = rows_of[order_of(down, lh, i)] }
+        transform(mut t, down, lh, col_top)
+        for y in 0..h { add8(mut px, at + y * stride + c, rounded(t[if down == 2 { h - 1 - y } else { y }], 4), top) }
+        c += 8
+    }
+}

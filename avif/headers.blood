@@ -1,0 +1,478 @@
+namespace blood_avif
+
+// The headers of an AV1 picture. Follows sections 5.5 and 5.9 of the AV1 specification.
+
+/// Why a file can't be read, or a picture can't be written, as a sentence
+pub struct Bad { why: str }
+
+priv fn broken(what: str) -> Bad { Bad { why: "the AVIF file has $what" } }
+
+/// Reads single bits. Behind the end there are zeros, `past` says that it got there
+pub struct Bits { priv data: view [u8], priv at: u64, priv end: u64 }
+
+pub fn Bits.of(data: [u8]) -> Bits from { data } { Bits { data, at: 0, end: data.len() * 8 } }
+fn Bits.past(b: Bits) -> bool { b.at > b.end }
+fn Bits.one(mut b: Bits) -> bool { b.get(1) == 1 }
+@overflow(wrap)
+fn Bits.get(mut b: Bits, n: u32) -> u32 {
+    let v = 0u32
+    for _ in 0..n {
+        v = v << 1
+        if b.at < b.end { v |= (b.data[b.at >> 3].to_u32() >> (7 - (b.at & 7)).to_u32()) & 1 }
+        b.at += 1
+    }
+    v
+}
+/// A signed number of `n` bits
+@overflow(wrap)
+fn Bits.signed(mut b: Bits, n: u32) -> i32 { let v = b.get(n); if (v >> (n - 1)) & 1 == 1 { v.to_i32() - (1u32 << n).to_i32() } else { v.to_i32() } }
+/// A number below `n`, all about equally likely
+fn Bits.below(mut b: Bits, n: u32) -> u32 {
+    let w = 32 - n.leading_zeros()
+    let m = (1u32 << w) - n
+    let v = b.get(w - 1)
+    if v < m { v } else { (v << 1) - m + b.get(1) }
+}
+fn Bits.long(mut b: Bits) {
+    let zeros = 0u32
+    while zeros < 32 && !b.one() { if b.past() { return }; zeros += 1 }
+    if zeros < 32 { let _ = b.get(zeros) }
+}
+fn Bits.align(mut b: Bits) { b.at = (b.at + 7) & ~7u64 }
+
+/// What all pictures of a stream have in common
+pub struct Sequence {
+    profile: u32, width: u32, height: u32
+    priv short: bool, priv width_bits: u32, priv height_bits: u32, priv frame_ids: bool, priv id_step_bits: u32, priv id_bits: u32
+    priv order: bool, priv order_bits: u32, priv screen: u32, priv whole_vectors: u32
+    priv clock: bool, priv even: bool, priv time_bits: u32, priv removal_bits: u32
+    /// operating points: the layers that each has, and whether it comes with numbers for its decoder
+    points: Vec<u32>, priv timed: Vec<bool>
+    priv big_blocks: bool, priv filter_intra: bool, priv edge_filter: bool, priv superres: bool, priv cdef: bool, priv restoration: bool, priv grain: bool, priv separate: bool
+    /// 8, 10 or 12 bits; no colour; the numbers of CICP; whether the whole range is used, instead of 16 to 235
+    depth: u32, mono: bool, primaries: u32, transfer: u32, matrix: u32, full: bool
+    /// whether there's half as much colour across and down; 1: colour sits beside the left column, 2: at its first pixel
+    half_x: bool, half_y: bool, position: u32
+}
+
+pub fn Sequence.read(mut b: Bits) -> Sequence fails { Bad } {
+    let profile = b.get(3)
+    if profile > 2 { fail broken("an unknown profile") }
+    b.one()
+    let s = Sequence { profile, width: 0, height: 0, short: b.one(), width_bits: 0, height_bits: 0, frame_ids: false, id_step_bits: 0, id_bits: 0, order: false, order_bits: 0, screen: 2, whole_vectors: 2, clock: false, even: false, time_bits: 0, removal_bits: 0, points: [], timed: [], big_blocks: false, filter_intra: false, edge_filter: false, superres: false, cdef: false, restoration: false, grain: false, separate: false, depth: 8, mono: false, primaries: 2, transfer: 2, matrix: 2, full: false, half_x: true, half_y: true, position: 0 }
+    if s.short { b.get(5); s.points.push(0); s.timed.push(false) } else {
+        let delay_bits = 0u32
+        if b.one() {
+            b.get(32); b.get(32)
+            s.even = b.one()
+            if s.even { b.long() }
+            s.clock = b.one()
+            if s.clock { delay_bits = b.get(5) + 1; b.get(32); s.removal_bits = b.get(5) + 1; s.time_bits = b.get(5) + 1 }
+        }
+        let delays = b.one()
+        for _ in 0..b.get(5) + 1 {
+            s.points.push(b.get(12))
+            if b.get(5) > 7 { b.one() }
+            let timed = s.clock && b.one()
+            if timed { b.get(delay_bits); b.get(delay_bits); b.one() }
+            s.timed.push(timed)
+            if delays && b.one() { b.get(4) }
+        }
+    }
+    s.width_bits = b.get(4) + 1
+    s.height_bits = b.get(4) + 1
+    s.width = b.get(s.width_bits) + 1
+    s.height = b.get(s.height_bits) + 1
+    if !s.short { s.frame_ids = b.one() }
+    if s.frame_ids { s.id_step_bits = b.get(4) + 2; s.id_bits = b.get(3) + 1 + s.id_step_bits }
+    s.big_blocks = b.one()
+    s.filter_intra = b.one()
+    s.edge_filter = b.one()
+    if !s.short {
+        b.get(4)
+        s.order = b.one()
+        if s.order { b.get(2) }
+        if !b.one() { s.screen = b.get(1) }
+        if s.screen > 0 { if !b.one() { s.whole_vectors = b.get(1) } }
+        if s.order { s.order_bits = b.get(3) + 1 }
+    }
+    s.superres = b.one()
+    s.cdef = b.one()
+    s.restoration = b.one()
+    s.read_colour(mut b)
+    s.grain = b.one()
+    if b.past() { fail broken("a header that is cut short") }
+    s
+}
+fn Sequence.read_colour(mut s: Sequence, mut b: Bits) {
+    let high = b.one()
+    s.depth = if s.profile == 2 && high { if b.one() { 12 } else { 10 } } else if high { 10 } else { 8 }
+    s.mono = s.profile != 1 && b.one()
+    if b.one() { s.primaries = b.get(8); s.transfer = b.get(8); s.matrix = b.get(8) }
+    if s.mono { s.full = b.one(); return }
+    if s.primaries == 1 && s.transfer == 13 && s.matrix == 0 { s.full = true; s.half_x = false; s.half_y = false } else {
+        s.full = b.one()
+        if s.profile == 1 { s.half_x = false; s.half_y = false }
+        else if s.profile == 2 {
+            if s.depth == 12 { s.half_x = b.one(); s.half_y = s.half_x && b.one() } else { s.half_y = false }
+        }
+        if s.half_x && s.half_y { s.position = b.get(2) }
+    }
+    s.separate = b.one()
+}
+
+/// Grain that is added to a decoded picture
+@derive(Copy)
+pub struct Grain {
+    seed: u32, points_y: u32, points_u: u32, points_v: u32, from_luma: bool, scaling: u32, lag: u32, shift: u32, scale_shift: u32
+    y: [[u8; 2]; 14], u: [[u8; 2]; 10], v: [[u8; 2]; 10], around_y: [i32; 24], around_u: [i32; 25], around_v: [i32; 25]
+    mult_u: [i32; 3], mult_v: [i32; 3], overlap: bool, narrow: bool
+}
+
+/// The header of a picture
+pub struct Frame {
+    /// the size of what is coded, which is narrower with superres; the size of the picture; in blocks of 4 pixels
+    priv width: u32, up_width: u32, height: u32, priv cols: u64, priv rows: u64, priv denom: u32
+    priv fixed: bool, priv screen: bool, priv copies: bool
+    /// where tiles start, and the size of the picture as the last one
+    priv tile_cols: Vec<u64>, priv tile_rows: Vec<u64>, priv tile_bits: u32, priv size_bytes: u32
+    /// quantizer: the index and what is added for Y DC, U DC, U AC, V DC, V AC; the matrices for Y, U and V, 15 is none
+    priv q: i32, priv q_dc: [i32; 3], priv q_ac: [i32; 3], priv matrices: [u32; 3]
+    priv segmented: bool, priv seg_first: bool, priv seg_last: u32, priv seg_on: [[bool; 8]; 8], priv seg: [[i32; 8]; 8]
+    priv lossless: [bool; 8], priv all_lossless: bool
+    priv delta_q: bool, priv delta_q_shift: u32, priv delta_lf: bool, priv delta_lf_shift: u32, priv delta_lf_each: bool
+    priv lf: [i32; 4], priv sharp: i32, priv lf_delta: bool, priv lf_ref: i32
+    priv damping: i32, priv cdef_bits: u32, priv cdef_y: [[i32; 2]; 8], priv cdef_uv: [[i32; 2]; 8], priv cdef_on: bool
+    /// 0 none, 1 Wiener, 2 self-guided, 3 each unit says which
+    priv restore: [u32; 3], priv unit: [u64; 3]
+    priv select_tx: bool, priv few_types: bool, grain: Option<Grain>
+}
+
+/// A header that has nothing special in it. The rest is filled in while reading or writing
+fn Frame.plain(up_width: u32, height: u32) -> Frame {
+    let f = Frame { width: up_width, up_width, height, cols: 0, rows: 0, denom: 8, fixed: false, screen: false, copies: false, tile_cols: [], tile_rows: [], tile_bits: 0, size_bytes: 0, q: 0, q_dc: [0i32; 3], q_ac: [0i32; 3], matrices: [15u32; 3], segmented: false, seg_first: false, seg_last: 0, seg_on: [[false; 8]; 8], seg: [[0i32; 8]; 8], lossless: [false; 8], all_lossless: false, delta_q: false, delta_q_shift: 0, delta_lf: false, delta_lf_shift: 0, delta_lf_each: false, lf: [0i32; 4], sharp: 0, lf_delta: false, lf_ref: 1, damping: 3, cdef_bits: 0, cdef_y: [[0i32; 2]; 8], cdef_uv: [[0i32; 2]; 8], cdef_on: false, restore: [0u32; 3], unit: [64u64; 3], select_tx: false, few_types: false, grain: .None }
+    f.count_blocks()
+    f
+}
+fn Frame.count_blocks(mut f: Frame) { f.cols = 2 * ((f.width.to_u64() + 7) >> 3); f.rows = 2 * ((f.height.to_u64() + 7) >> 3) }
+
+/// Reads the header of a picture that doesn't refer to others. `layers` are the temporal and the spatial layer that it is in
+fn Frame.read(s: Sequence, mut b: Bits, layers: (u32, u32), limit: u64) -> Frame fails { Bad } {
+    let key = true
+    let shown = true
+    let showable = false
+    let careful = true
+    if !s.short {
+        if b.one() { fail broken("a repeated picture, which can't be read") }
+        let kind = b.get(2)
+        if kind == 1 || kind == 3 { fail Bad { why: "this AVIF file predicts one picture from another, which can't be read" } }
+        key = kind == 0
+        shown = b.one()
+        if shown && s.clock && !s.even { b.get(s.time_bits) }
+        if !shown { showable = b.one() } else { showable = !key }
+        if !(key && shown) { careful = b.one() }
+    }
+    let fixed = b.one()
+    let screen = if s.screen == 2 { b.one() } else { s.screen == 1 }
+    if screen && s.whole_vectors == 2 { b.one() }
+    if s.frame_ids { b.get(s.id_bits) }
+    let other_size = !s.short && b.one()
+    b.get(s.order_bits)
+    if s.clock && b.one() {
+        for i in 0..s.points.len() {
+            if s.timed[i] {
+                let p = s.points[i]
+                if p == 0 || ((p >> layers.0) & 1 == 1 && (p >> (layers.1 + 8)) & 1 == 1) { b.get(s.removal_bits) }
+            }
+        }
+    }
+    if !(key && shown) { if b.get(8) != 255 && careful && s.order { for _ in 0..8 { b.get(s.order_bits) } } }
+    let up_width = s.width
+    let height = s.height
+    if other_size { up_width = b.get(s.width_bits) + 1; height = b.get(s.height_bits) + 1 }
+    if up_width.to_u64() * height.to_u64() > limit { fail Bad { why: "the picture has more pixels than the limit" } }
+    let f = Frame.plain(up_width, height)
+    f.fixed = fixed
+    f.screen = screen
+    if s.superres && b.one() {
+        f.denom = b.get(3) + 9
+        f.width = (up_width * 8 + f.denom / 2) / f.denom
+        f.count_blocks()
+    }
+    if b.one() { b.get(32) }
+    f.copies = screen && f.width == up_width && b.one()
+    if !s.short && !fixed { b.one() }
+    f.read_tiles(s, mut b)
+    f.read_quantizer(s, mut b)
+    f.read_segments(mut b)
+    f.delta_q = f.q > 0 && b.one()
+    if f.delta_q {
+        f.delta_q_shift = b.get(2)
+        f.delta_lf = !f.copies && b.one()
+        if f.delta_lf { f.delta_lf_shift = b.get(2); f.delta_lf_each = b.one() }
+    }
+    f.find_lossless()
+    f.read_filters(s, mut b)
+    f.select_tx = !f.all_lossless && b.one()
+    f.few_types = b.one()
+    if s.grain && (shown || showable) && b.one() { f.grain = .Some(Grain.read(s, mut b)?) }
+    if b.past() { fail broken("a header that is cut short") }
+    f
+}
+/// The index of the quantizer in a segment, before blocks change it
+fn Frame.q_of(f: Frame, segment: u64, now: i32) -> i32 { if f.segmented && f.seg_on[segment][0] { within(now + f.seg[segment][0], 0, 255) } else { now } }
+fn Frame.find_lossless(mut f: Frame) {
+    let plain = f.q_dc[0] == 0 && f.q_dc[1] == 0 && f.q_dc[2] == 0 && f.q_ac[1] == 0 && f.q_ac[2] == 0
+    f.all_lossless = true
+    for i in 0..8u64 { f.lossless[i] = plain && f.q_of(i, f.q) == 0; if !f.lossless[i] { f.all_lossless = false } }
+}
+/// The smallest k for which `size << k` reaches `target`
+fn log2_to(size: u64, target: u64) -> u32 { let k = 0u32; while (size << k) < target { k += 1 }; k }
+/// What the format allows for tiles: the least and the most splits across, the most down, and the least of both together
+fn Frame.tile_limits(f: Frame, shift: u32) -> (u32, u32, u32, u32) {
+    let cols = (f.cols + (1u64 << shift) - 1) >> shift
+    let rows = (f.rows + (1u64 << shift) - 1) >> shift
+    let across = log2_to(4096u64 >> (shift + 2), cols)
+    let all = log2_to((4096u64 * 2304) >> (2 * shift + 4), rows * cols)
+    (across, log2_to(1, least(cols, 64)), log2_to(1, least(rows, 64)), if all > across { all } else { across })
+}
+fn Frame.even_tiles(mut f: Frame, shift: u32, across: u32, down: u32) {
+    let cols = (f.cols + (1u64 << shift) - 1) >> shift
+    let rows = (f.rows + (1u64 << shift) - 1) >> shift
+    f.tile_cols = []
+    f.tile_rows = []
+    let step = (cols + (1u64 << across) - 1) >> across
+    let i: u64 = 0
+    while i < cols { f.tile_cols.push(i << shift); i += step }
+    f.tile_cols.push(f.cols)
+    step = (rows + (1u64 << down) - 1) >> down
+    i = 0
+    while i < rows { f.tile_rows.push(i << shift); i += step }
+    f.tile_rows.push(f.rows)
+}
+fn Frame.read_tiles(mut f: Frame, s: Sequence, mut b: Bits) {
+    let shift = if s.big_blocks { 5u32 } else { 4u32 }
+    let (least_across, most_across, most_down, least_all) = f.tile_limits(shift)
+    let across = least_across
+    let down = 0u32
+    if b.one() {
+        while across < most_across && b.one() { across += 1 }
+        down = if least_all > across { least_all - across } else { 0 }
+        while down < most_down && b.one() { down += 1 }
+        f.even_tiles(shift, across, down)
+    } else {
+        let cols = (f.cols + (1u64 << shift) - 1) >> shift
+        let rows = (f.rows + (1u64 << shift) - 1) >> shift
+        let widest: u64 = 0
+        let i: u64 = 0
+        while i < cols {
+            f.tile_cols.push(i << shift)
+            let n = b.below(least(cols - i, 4096u64 >> (shift + 2)).to_u32()).to_u64() + 1
+            widest = most(widest, n)
+            i += n
+        }
+        f.tile_cols.push(f.cols)
+        let area = if least_all > 0 { (rows * cols) >> (least_all + 1) } else { rows * cols }
+        let tallest = most(area / widest, 1)
+        i = 0
+        while i < rows { f.tile_rows.push(i << shift); i += b.below(least(rows - i, tallest).to_u32()).to_u64() + 1 }
+        f.tile_rows.push(f.rows)
+        across = log2_to(1, f.tile_cols.len() - 1)
+        down = log2_to(1, f.tile_rows.len() - 1)
+    }
+    f.tile_bits = across + down
+    if f.tile_bits > 0 { b.get(f.tile_bits); f.size_bytes = b.get(2) + 1 }
+}
+fn Bits.delta(mut b: Bits) -> i32 { if b.one() { b.signed(7) } else { 0 } }
+fn Frame.read_quantizer(mut f: Frame, s: Sequence, mut b: Bits) {
+    f.q = b.get(8).to_i32()
+    f.q_dc[0] = b.delta()
+    if !s.mono {
+        let apart = s.separate && b.one()
+        f.q_dc[1] = b.delta()
+        f.q_ac[1] = b.delta()
+        if apart { f.q_dc[2] = b.delta(); f.q_ac[2] = b.delta() } else { f.q_dc[2] = f.q_dc[1]; f.q_ac[2] = f.q_ac[1] }
+    }
+    if b.one() {
+        f.matrices[0] = b.get(4)
+        f.matrices[1] = b.get(4)
+        f.matrices[2] = if s.separate { b.get(4) } else { f.matrices[1] }
+    }
+}
+fn Frame.read_segments(mut f: Frame, mut b: Bits) {
+    f.segmented = b.one()
+    if !f.segmented { return }
+    for i in 0..8u64 { for k in 0..8u64 {
+        if !b.one() { continue }
+        f.seg_on[i][k] = true
+        f.seg_last = i.to_u32()
+        if k >= 5 { f.seg_first = true }
+        f.seg[i][k] = if k == 0 { within(b.signed(9), -255, 255) } else if k < 5 { within(b.signed(7), -63, 63) } else if k == 5 { b.get(3).to_i32() } else { 0 }
+    } }
+}
+fn Frame.read_filters(mut f: Frame, s: Sequence, mut b: Bits) {
+    let off = f.all_lossless || f.copies
+    if !off {
+        f.lf[0] = b.get(6).to_i32()
+        f.lf[1] = b.get(6).to_i32()
+        if !s.mono && (f.lf[0] > 0 || f.lf[1] > 0) { f.lf[2] = b.get(6).to_i32(); f.lf[3] = b.get(6).to_i32() }
+        f.sharp = b.get(3).to_i32()
+        f.lf_delta = b.one()
+        if f.lf_delta && b.one() { for i in 0..10u64 { if b.one() { let v = b.signed(7); if i == 0 { f.lf_ref = v } } } }
+    }
+    if !off && s.cdef {
+        f.cdef_on = true
+        f.damping = b.get(2).to_i32() + 3
+        f.cdef_bits = b.get(2)
+        for i in 0..1u64 << f.cdef_bits {
+            f.cdef_y[i] = [b.get(4).to_i32(), b.get(2).to_i32()]
+            if f.cdef_y[i][1] == 3 { f.cdef_y[i][1] = 4 }
+            if !s.mono { f.cdef_uv[i] = [b.get(4).to_i32(), b.get(2).to_i32()]; if f.cdef_uv[i][1] == 3 { f.cdef_uv[i][1] = 4 } }
+        }
+    }
+    if (f.all_lossless && f.width == f.up_width) || f.copies || !s.restoration { return }
+    let any = false
+    let colour = false
+    for i in 0..if s.mono { 1u64 } else { 3u64 } {
+        f.restore[i] = [0u32, 3u32, 1u32, 2u32][b.get(2).to_u64()]
+        if f.restore[i] > 0 { any = true; if i > 0 { colour = true } }
+    }
+    if !any { return }
+    let shift = b.get(1)
+    if s.big_blocks { shift += 1 } else if shift == 1 { shift += b.get(1) }
+    let less = if s.half_x && s.half_y && colour { b.get(1) } else { 0 }
+    f.unit = [64u64 << shift, (64u64 << shift) >> less, (64u64 << shift) >> less]
+}
+fn Grain.read(s: Sequence, mut b: Bits) -> Grain fails { Bad } {
+    let g = Grain { seed: b.get(16), points_y: b.get(4), points_u: 0, points_v: 0, from_luma: false, scaling: 0, lag: 0, shift: 0, scale_shift: 0, y: [[0u8; 2]; 14], u: [[0u8; 2]; 10], v: [[0u8; 2]; 10], around_y: [0i32; 24], around_u: [0i32; 25], around_v: [0i32; 25], mult_u: [0i32; 3], mult_v: [0i32; 3], overlap: false, narrow: false }
+    if g.points_y > 14 { fail broken("too many points for film grain") }
+    for i in 0..g.points_y.to_u64() { g.y[i] = [b.get(8).to_u8(), b.get(8).to_u8()] }
+    g.from_luma = !s.mono && b.one()
+    if !(s.mono || g.from_luma || (s.half_x && s.half_y && g.points_y == 0)) {
+        g.points_u = b.get(4)
+        if g.points_u > 10 { fail broken("too many points for film grain") }
+        for i in 0..g.points_u.to_u64() { g.u[i] = [b.get(8).to_u8(), b.get(8).to_u8()] }
+        g.points_v = b.get(4)
+        if g.points_v > 10 { fail broken("too many points for film grain") }
+        for i in 0..g.points_v.to_u64() { g.v[i] = [b.get(8).to_u8(), b.get(8).to_u8()] }
+    }
+    // each next point has to be further up
+    for i in 1..most(g.points_y.to_u64(), 1) { if g.y[i][0] <= g.y[i - 1][0] { fail broken("points for film grain out of order") } }
+    for i in 1..most(g.points_u.to_u64(), 1) { if g.u[i][0] <= g.u[i - 1][0] { fail broken("points for film grain out of order") } }
+    for i in 1..most(g.points_v.to_u64(), 1) { if g.v[i][0] <= g.v[i - 1][0] { fail broken("points for film grain out of order") } }
+    g.scaling = b.get(2) + 8
+    g.lag = b.get(2)
+    let n = 2 * g.lag.to_u64() * (g.lag.to_u64() + 1)
+    let more = n
+    if g.points_y > 0 { for i in 0..n { g.around_y[i] = b.get(8).to_i32() - 128 }; more = n + 1 }
+    if g.from_luma || g.points_u > 0 { for i in 0..more { g.around_u[i] = b.get(8).to_i32() - 128 } }
+    if g.from_luma || g.points_v > 0 { for i in 0..more { g.around_v[i] = b.get(8).to_i32() - 128 } }
+    g.shift = b.get(2) + 6
+    g.scale_shift = b.get(2)
+    if g.points_u > 0 { g.mult_u = [b.get(8).to_i32() - 128, b.get(8).to_i32() - 128, b.get(9).to_i32() - 256] }
+    if g.points_v > 0 { g.mult_v = [b.get(8).to_i32() - 128, b.get(8).to_i32() - 128, b.get(9).to_i32() - 256] }
+    g.overlap = b.one()
+    g.narrow = b.one()
+    g
+}
+
+/// One picture of a stream: its headers, and where the data of each tile is
+pub struct Coded { sequence: Sequence, frame: Frame, tiles: Vec<(u64, u64)> }
+
+/// A number of up to 8 bytes with 7 bits each
+fn short_number(x: [u8], at: u64) -> (u64, u64) fails { Bad } {
+    let v: u64 = 0
+    for i in 0..8u64 {
+        if at + i >= x.len() { fail broken("a part that is cut short") }
+        v |= (x[at + i].to_u64() & 127) << (i * 7).to_u32()
+        if x[at + i] < 128u8 { return (v, at + i + 1) }
+    }
+    fail broken("a part with a damaged size")
+}
+/// Finds the picture in the data of an image. `point` is the operating point, and `layer` the spatial layer to show, or else the highest one.
+/// `limit` is for the pixels of a picture.
+pub fn Coded.open(x: [u8], point: u64, layer: Option<u32>, limit: u64) -> Coded fails { Bad } {
+    let at: u64 = 0
+    let sequence: Option<Sequence> = .None
+    let found: Option<Coded> = .None
+    let frame: Option<Frame> = .None
+    let tiles: Vec<(u64, u64)> = []
+    let picked = 0u32
+    while at < x.len() {
+        let head = x[at].to_u32()
+        let kind = (head >> 3) & 15
+        if head >> 7 == 1 { fail broken("a damaged part") }
+        at += 1
+        let layers = (0u32, 0u32)
+        if head & 4 != 0 {
+            if at >= x.len() { fail broken("a part that is cut short") }
+            layers = (x[at].to_u32() >> 5, (x[at].to_u32() >> 3) & 3)
+            at += 1
+        }
+        let size = x.len() - at
+        if head & 2 != 0 { let (n, next) = short_number(x, at)?; at = next; size = n }
+        if size > x.len() - at { fail broken("a part that is cut short") }
+        let end = at + size
+        let start = at
+        at = end
+        if kind == 1 {
+            let b = Bits.of(x[start..end])
+            let s = Sequence.read(mut b)?
+            if point >= s.points.len() { fail broken("no such operating point") }
+            picked = s.points[point]
+            sequence = .Some(s)
+            continue
+        }
+        if kind != 2 && picked != 0 && head & 4 != 0 && ((picked >> layers.0) & 1 == 0 || (picked >> (layers.1 + 8)) & 1 == 0) { continue }
+        if kind == 2 && found is .Some(_) { break }
+        if kind != 3 && kind != 4 && kind != 6 { continue }
+        let .Some(s) = sequence else { fail broken("no header") }
+        let from = start
+        if kind != 4 && frame is .None {
+            if layer is .Some(want) { if layers.1 > want { break } }
+            let b = Bits.of(x[start..end])
+            frame = .Some(Frame.read(s, mut b, layers, limit)?)
+            tiles = []
+            b.align()
+            from = start + (b.at >> 3)
+        }
+        if kind == 3 { continue }
+        let .Some(f) = frame else { fail broken("a picture without a header") }
+        // a group of tiles
+        let count = (f.tile_cols.len() - 1) * (f.tile_rows.len() - 1)
+        let first: u64 = 0
+        let last = count - 1
+        if count > 1 {
+            let b = Bits.of(x[from..end])
+            if b.one() { first = b.get(f.tile_bits).to_u64(); last = b.get(f.tile_bits).to_u64() }
+            b.align()
+            from += b.at >> 3
+        }
+        if first != tiles.len() || last < first || last >= count || from > end { fail broken("tiles out of order") }
+        for i in first..last + 1 {
+            let n = end - from
+            if i < last {
+                let bytes = f.size_bytes.to_u64()
+                if n < bytes { fail broken("a tile that is cut short") }
+                n = 1
+                for k in 0..bytes { n += x[from + k].to_u64() << (k * 8).to_u32() }
+                from += bytes
+            }
+            if n == 0 || n > end - from { fail broken("a tile that is cut short") }
+            tiles.push((from, n))
+            from += n
+        }
+        if tiles.len() == count {
+            let done = std.mem.replace(mut frame, .None)
+            if done is .Some(whole) { found = .Some(Coded { sequence: s.clone(), frame: whole.clone(), tiles: tiles.clone() }) }
+        }
+    }
+    let .Some(c) = found else { fail broken("no whole picture") }
+    move c
+}
+
+@inline(always) fn lo(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+@inline(always) fn hi(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+@inline(always) fn within(x: i32, a: i32, b: i32) -> i32 { if x < a { a } else if x > b { b } else { x } }
+@inline(always) fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+@inline(always) fn most(a: u64, b: u64) -> u64 { if a > b { a } else { b } }

@@ -1,0 +1,915 @@
+namespace blood_avif
+
+// Reads the blocks of a tile and rebuilds its pixels, without the filters that follow. Follows section 5.11 of the AV1 specification.
+// Positions are counted from the start of the tile, in units of 4 pixels, unless it says pixels.
+
+/// What is the same for all tiles of a picture
+struct Shared {
+    s: Sequence, f: Frame, sx: u32, sy: u32, planes: u64
+    /// the order of coefficients: [kind * 19 + transform size] is where it starts in `scans`. Kinds are 0: diagonal, 1: for transforms across, 2: down
+    scan_at: Vec<u64>, scans: Vec<u16>
+    /// contexts by position: for diagonal scans of square, tall and wide blocks, then for the two others
+    base: Vec<u8>, more: Vec<u8>
+    /// quantizer matrices, in the layout of coefficients. Empty if there are none
+    weights: Vec<u8>
+}
+/// The size that is coded for a transform of 64: only its first 32 rows and columns are there
+fn coded_size(tx: u64) -> (u64, u64) { (least(1u64 << TX_W_LOG2[tx].to_u32(), 32), least(1u64 << TX_H_LOG2[tx].to_u32(), 32)) }
+fn Shared.new(s: Sequence, f: Frame) -> Shared {
+    let g = Shared { s: s.clone(), f: f.clone(), sx: if s.half_x { 1 } else { 0 }, sy: if s.half_y { 1 } else { 0 }, planes: if s.mono { 1 } else { 3 }, scan_at: [], scans: [], base: std.Vec.zeroed_u8(5 * COEFS), more: std.Vec.zeroed_u8(3 * COEFS), weights: [] }
+    for kind in 0..3u64 { for tx in 0..19u64 {
+        g.scan_at.push(g.scans.len())
+        let (w, h) = coded_size(tx)
+        if kind == 1 { for x in 0..w { for y in 0..h { g.scans.push((x * COLUMN + y).to_u16()) } } }
+        else if kind == 2 { for y in 0..h { for x in 0..w { g.scans.push((x * COLUMN + y).to_u16()) } } }
+        else {
+            for d in 0..w + h - 1 {
+                let down = if w == h { d % 2 == 1 } else { w < h }
+                for i in 0..d + 1 {
+                    let y = if down { i } else { d - i }
+                    let x = d - y
+                    if x < w && y < h { g.scans.push((x * COLUMN + y).to_u16()) }
+                }
+            }
+        }
+    } }
+    for x in 0..32u64 { for y in 0..32u64 {
+        let at = x * COLUMN + y
+        // 8x8, 8x16 and 16x8 stand for all of their shape
+        for shape in 0..3u64 { g.base[shape * COEFS + at] = BASE_CONTEXT[[1u64, 7, 8][shape] * 25 + least(y, 4) * 5 + least(x, 4)] }
+        g.base[3 * COEFS + at] = (26 + 5 * least(x, 2)).to_u8()
+        g.base[4 * COEFS + at] = (26 + 5 * least(y, 2)).to_u8()
+        g.more[at] = if x < 2 && y < 2 { 7 } else { 14 }
+        g.more[COEFS + at] = if x == 0 { 7 } else { 14 }
+        g.more[2 * COEFS + at] = if y == 0 { 7 } else { 14 }
+    } }
+    if f.matrices[0] < 15 || f.matrices[1] < 15 || f.matrices[2] < 15 {
+        g.weights = Vec.filled(3 * 19 * COEFS, 32u8)
+        for p in 0..3u64 { if f.matrices[p] < 15 { for tx in 0..19u64 {
+            let (w, h) = coded_size(tx)
+            let from = (f.matrices[p].to_u64() * 2 + (if p > 0 { 1u64 } else { 0u64 })) * 1040
+            for x in 0..w { for y in 0..h {
+                g.weights[(p * 19 + tx) * COEFS + x * COLUMN + y] = if w == h {
+                    let (a, b) = (y * (32 / w) + (32 / w + 1) / 2 - 1, x * (32 / w) + (32 / w + 1) / 2 - 1)
+                    MATRICES[from + most(a, b) * (most(a, b) + 1) / 2 + least(a, b)]
+                } else {
+                    // the longer side has 32 places and the shorter 16
+                    let (long, short) = if w > h { (x * (32 / w) + (32 / w + 1) / 2 - 1, y * (16 / h) + (16 / h + 1) / 2 - 1) } else { (y * (32 / h) + (32 / h + 1) / 2 - 1, x * (16 / w) + (16 / w + 1) / 2 - 1) }
+                    MATRICES[from + 528 + short * 32 + long]
+                }
+            } }
+        } } }
+    }
+    g
+}
+
+/// Filter of a restored area: what kind, and its numbers
+@derive(Copy)
+struct Unit { plane: u64, row: u64, col: u64, kind: u32, set: u32, v: [i32; 6] }
+
+/// A block, as its header describes it
+@derive(Copy)
+struct Block {
+    row: u64, col: u64, size: u64, w4: u64, h4: u64, colour: bool
+    up: bool, left: bool, up_uv: bool, left_uv: bool
+    skip: bool, segment: u64, exact: bool, copied: bool, tx: u64
+    mode: u64, angle: i32, mode_uv: u64, angle_uv: i32, alpha: [i32; 2], filter: u64
+    colors: u64, colors_uv: u64, move_y: i32, move_x: i32, q: i32
+    /// whether a neighbour is predicted as smooth
+    smooth: bool, smooth_uv: bool
+}
+
+/// A tile while it's read
+struct Tile {
+    c: Symbols
+    /// where it is in the picture, and its size
+    row0: u64, col0: u64, rows: u64, cols: u64
+    px: [Vec<i16>; 3], stride: [u64; 3]
+    // what is known about the blocks above and to the left
+    up_mode: Vec<u8>, up_mode_uv: Vec<u8>, up_skip: Vec<u8>, up_size: Vec<u8>, up_tx: Vec<u8>, up_copied: Vec<u8>, up_level: [Vec<u8>; 3], up_colors: [Vec<u8>; 2], up_palette: [Vec<[i16; 8]>; 2]
+    left_mode: [u8; 32], left_mode_uv: [u8; 32], left_skip: [u8; 32], left_size: [u8; 32], left_tx: [u8; 32], left_copied: [u8; 32], left_level: [[u8; 32]; 3], left_colors: [[u8; 32]; 2], left_palette: [[[i16; 8]; 32]; 2]
+    /// what is decoded around the 64 or 128 pixels at hand: a bit for each 4 pixels, one row and column earlier
+    done: [[u64; 36]; 3]
+    // for the filters, by position: transform sizes, whether blocks have nothing but their prediction, the four filter levels
+    tx: [Vec<u8>; 2], skips: Vec<u8>, levels: Vec<u32>, segments: Vec<u8>
+    cdef: Vec<u8>, units: Vec<Unit>
+    vectors: Vec<(i32, i32)>, sizes: Vec<u8>
+    q_now: i32, fresh: bool, lf_now: [i32; 4], steps: [[u32; 2]; 3], steps_q: i32
+    unit_v: [[i32; 6]; 3], unit_g: [[i32; 2]; 3]
+    colors: [[i16; 8]; 3], map: [u8; 4096], map_uv: [u8; 4096], types: [u8; 1024], tree: [u8; 1024]
+    /// levels of coefficients up to 15 and up to 3, their places, and the coefficients
+    lev: [u8; 2048], low: [u8; 2048], coefs: [i32; 1304], tmp: [i32; 4160], edge: Edge, luma: [i16; 1024]
+    bad: bool
+}
+fn Tile.new(g: Shared, data: [u8], row: u64, col: u64) -> Tile from { data } {
+    let f = g.f
+    let (row0, col0) = (f.tile_rows[row], f.tile_cols[col])
+    let (rows, cols) = (f.tile_rows[row + 1] - row0, f.tile_cols[col + 1] - col0)
+    let wide = ((cols + 31) & ~31u64) * 4 + 32
+    let high = ((rows + 31) & ~31u64) * 4
+    let (wide_uv, high_uv) = if g.s.mono { (0u64, 0u64) } else { (((wide - 32) >> g.sx) + 32, high >> g.sy) }
+    let n = cols + 33
+    let screen = if f.screen { n } else { 0 }
+    let copies = if f.copies { rows * cols } else { 0 }
+    Tile {
+        c: Symbols.open(data, first_probabilities(f.q), !f.fixed), row0, col0, rows, cols
+        px: [Vec.filled(wide * high, 0i16), Vec.filled(wide_uv * high_uv, 0i16), Vec.filled(wide_uv * high_uv, 0i16)], stride: [wide, wide_uv, wide_uv]
+        up_mode: std.Vec.zeroed_u8(n), up_mode_uv: std.Vec.zeroed_u8(n), up_skip: std.Vec.zeroed_u8(n), up_size: std.Vec.zeroed_u8(n), up_tx: Vec.filled(n, 64u8), up_copied: std.Vec.zeroed_u8(n)
+        up_level: [std.Vec.zeroed_u8(n), std.Vec.zeroed_u8(n), std.Vec.zeroed_u8(n)], up_colors: [std.Vec.zeroed_u8(screen), std.Vec.zeroed_u8(screen)], up_palette: [Vec.filled(screen, [0i16; 8]), Vec.filled(screen, [0i16; 8])]
+        left_mode: [0u8; 32], left_mode_uv: [0u8; 32], left_skip: [0u8; 32], left_size: [0u8; 32], left_tx: [64u8; 32], left_copied: [0u8; 32], left_level: [[0u8; 32]; 3], left_colors: [[0u8; 32]; 2], left_palette: [[[0i16; 8]; 32]; 2]
+        done: [[0u64; 36]; 3]
+        tx: [std.Vec.zeroed_u8(rows * cols), std.Vec.zeroed_u8(if g.s.mono { 0 } else { (rows >> g.sy) * (cols >> g.sx) })], skips: std.Vec.zeroed_u8(rows * cols), levels: Vec.filled(rows * cols, 0u32), segments: std.Vec.zeroed_u8(if f.segmented { rows * cols } else { 0 })
+        cdef: Vec.filled(((rows + 31) >> 5 << 1) * ((cols + 31) >> 5 << 1), 255u8), units: []
+        vectors: Vec.filled(copies, (1i32, 0i32)), sizes: std.Vec.zeroed_u8(copies)
+        q_now: f.q, fresh: false, lf_now: [0i32; 4], steps: [[0u32; 2]; 3], steps_q: -1
+        unit_v: [[3i32, -7, 15, 3, -7, 15]; 3], unit_g: [[-32i32, 31]; 3]
+        colors: [[0i16; 8]; 3], map: [0u8; 4096], map_uv: [0u8; 4096], types: [0u8; 1024], tree: [0u8; 1024]
+        lev: [0u8; 2048], low: [0u8; 2048], coefs: [0i32; 1304], tmp: [0i32; 4160], edge: Edge { top: [0i16; 416], left: [0i16; 416] }, luma: [0i16; 1024], bad: false
+    }
+}
+/// Reads the whole tile. False if its data can't be right
+@overflow(wrap)
+fn Tile.run(mut t: Tile, g: Shared) -> bool {
+    let sb: u64 = if g.s.big_blocks { 32 } else { 16 }
+    let size: u64 = if g.s.big_blocks { 15 } else { 12 }
+    let r: u64 = 0
+    while r < t.rows {
+        t.left_level = [[0u8; 32]; 3]
+        let c: u64 = 0
+        while c < t.cols {
+            t.fresh = g.f.delta_q
+            t.clear_done(g, r, c, sb)
+            t.read_units(g, r, c, sb)
+            t.partition(g, r, c, size)
+            if t.bad { return false }
+            c += sb
+        }
+        r += sb
+    }
+    true
+}
+@overflow(wrap)
+fn Tile.clear_done(mut t: Tile, g: Shared, r: u64, c: u64, sb: u64) {
+    for p in 0..g.planes {
+        let (sx, sy) = if p > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
+        let w = (t.cols - c) >> sx
+        let h = (t.rows - r) >> sy
+        let n = sb >> sy
+        // one column more to the left, so bit 0 is column -1
+        t.done[p][0] = (1u64 << (1 + least(w, (sb >> sx) + 1)).to_u32()) - 1
+        for y in 0..n + 1 { t.done[p][y + 1] = if y < h && y < n { 1 } else { 0 } }
+    }
+}
+@overflow(wrap)
+fn Symbols.subexp(mut c: Symbols, n: i32, k: i32) -> i32 {
+    let i = 0i32
+    let mk = 0i32
+    while true {
+        let b = if i > 0 { k + i - 1 } else { k }
+        let a = 1i32 << b
+        if n <= mk + 3 * a { return c.below((n - mk).to_u32()).to_i32() + mk }
+        if c.bit() == 0 { return c.bits(b.to_u32()).to_i32() + mk }
+        i += 1
+        mk += a
+    }
+    0
+}
+fn unfold(r: i32, v: i32) -> i32 { if v > 2 * r { v } else if v & 1 == 1 { r - ((v + 1) >> 1) } else { r + (v >> 1) } }
+/// A number from `a` to `b` that is likely to be close to `r`
+@overflow(wrap)
+fn Symbols.close_to(mut c: Symbols, a: i32, b: i32, k: i32, r: i32) -> i32 {
+    let n = b + 1 - a
+    let v = c.subexp(n, k)
+    let m = r - a
+    a + (if m << 1 <= n { unfold(m, v) } else { n - 1 - unfold(n - 1 - m, v) })
+}
+/// How many restored areas there are over `size` pixels
+fn units_over(unit: u64, size: u64) -> u64 { most((size + (unit >> 1)) / unit, 1) }
+@overflow(wrap)
+fn Tile.read_units(mut t: Tile, g: Shared, r: u64, c: u64, sb: u64) {
+    if g.f.copies { return }
+    let (r, c) = (r + t.row0, c + t.col0)
+    for p in 0..g.planes {
+        if g.f.restore[p] == 0 { continue }
+        let (sx, sy) = if p > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
+        let unit = g.f.unit[p]
+        let rows = units_over(unit, (g.f.height.to_u64() + (1u64 << sy >> 1)) >> sy)
+        let cols = units_over(unit, (g.f.up_width.to_u64() + (1u64 << sx >> 1)) >> sx)
+        let (n, d): (u64, u64) = if g.f.denom != 8 { ((4u64 >> sx) * g.f.denom.to_u64(), unit * 8) } else { (4u64 >> sx, unit) }
+        for y in (r * (4u64 >> sy) + unit - 1) / unit..least(rows, ((r + sb) * (4u64 >> sy) + unit - 1) / unit) {
+            for x in (c * n + d - 1) / d..least(cols, ((c + sb) * n + d - 1) / d) { t.read_unit(g, p, y, x) }
+        }
+    }
+}
+@overflow(wrap)
+fn Tile.read_unit(mut t: Tile, g: Shared, p: u64, row: u64, col: u64) {
+    let how = g.f.restore[p]
+    let kind = if how == 1 { if t.c.flag(AT_WIENER) { 1u32 } else { 0u32 } } else if how == 2 { if t.c.flag(AT_SELF_GUIDED) { 2 } else { 0 } } else { t.c.get(AT_RESTORE, 3) }
+    let u = Unit { plane: p, row, col, kind, set: 0, v: [0i32; 6] }
+    if kind == 1 {
+        for pass in 0..2u64 { for j in 0..3u64 {
+            if p > 0 && j == 0 { continue }
+            let v = t.c.close_to([-5i32, -23, -17][j], [10i32, 8, 46][j], [1i32, 2, 3][j], t.unit_v[p][pass * 3 + j])
+            u.v[pass * 3 + j] = v
+            t.unit_v[p][pass * 3 + j] = v
+        } }
+    } else if kind == 2 {
+        u.set = t.c.bits(4)
+        for i in 0..2u64 {
+            let (a, b): (i32, i32) = if i == 0 { (-96, 31) } else { (-32, 95) }
+            let v = if GUIDED[u.set.to_u64() * 4 + i * 2] > 0u8 { t.c.close_to(a, b, 4, t.unit_g[p][i]) } else if i == 1 { within(128 - t.unit_g[p][0], a, b) } else { 0 }
+            u.v[i] = v
+            t.unit_g[p][i] = v
+        }
+    }
+    if kind > 0 { t.units.push(u) }
+}
+
+@overflow(wrap)
+fn Tile.partition(mut t: Tile, g: Shared, r: u64, c: u64, size: u64) {
+    if r >= t.rows || c >= t.cols || t.bad { return }
+    let log = MI_W_LOG2[size].to_u32()
+    let half = 1u64 << log >> 1
+    let quarter = half >> 1
+    let has_rows = r + half < t.rows
+    let has_cols = c + half < t.cols
+    let kind: u64 = 0
+    if log > 0 {
+        let above = r > 0 && t.up_size[c].to_u32() < log
+        let beside = c > 0 && t.left_size[r & 31].to_u32() < log
+        let x = (if above { 1u64 } else { 0u64 }) + (if beside { 2u64 } else { 0u64 })
+        let at = if log == 1 { AT_SPLIT_8 + x * 4 } else if log == 2 { AT_SPLIT_16 + x * 16 } else if log == 3 { AT_SPLIT_32 + x * 16 } else if log == 4 { AT_SPLIT_64 + x * 16 } else { AT_SPLIT_128 + x * 8 }
+        if has_rows && has_cols { kind = t.c.get(at, if log == 1 { 4 } else if log == 5 { 8 } else { 10 }).to_u64() }
+        else if has_rows || has_cols {
+            // whether it's split, from all kinds that would do so
+            let q = [0u32; 11]
+            q[0] = 32768
+            for i in 0..if log == 5 { 7u64 } else { 9u64 } { q[i + 1] = t.c.p[at + i].to_u32() }
+            let sum = 0u32
+            for k in if has_cols { [2u64, 3, 4, 6, 7, 9] } else { [1u64, 3, 4, 5, 6, 8] } { if k < 8 || log < 5 { sum += q[k] - q[k + 1] } }
+            kind = if t.c.chance(sum) { 3 } else if has_cols { 1 } else { 2 }
+        } else { kind = 3 }
+    }
+    let sub = SUBSIZE[kind * 22 + size].to_u64()
+    if sub > 21 { t.bad = true; return }
+    let part = SUBSIZE[3 * 22 + size].to_u64()
+    if kind == 0 { t.block(g, r, c, sub) }
+    else if kind == 1 { t.block(g, r, c, sub); if has_rows { t.block(g, r + half, c, sub) } }
+    else if kind == 2 { t.block(g, r, c, sub); if has_cols { t.block(g, r, c + half, sub) } }
+    else if kind == 3 { t.partition(g, r, c, sub); t.partition(g, r, c + half, sub); t.partition(g, r + half, c, sub); t.partition(g, r + half, c + half, sub) }
+    else if kind == 4 { t.block(g, r, c, part); t.block(g, r, c + half, part); t.block(g, r + half, c, sub) }
+    else if kind == 5 { t.block(g, r, c, sub); t.block(g, r + half, c, part); t.block(g, r + half, c + half, part) }
+    else if kind == 6 { t.block(g, r, c, part); t.block(g, r + half, c, part); t.block(g, r, c + half, sub) }
+    else if kind == 7 { t.block(g, r, c, sub); t.block(g, r, c + half, part); t.block(g, r + half, c + half, part) }
+    else if kind == 8 { for i in 0..4u64 { if i < 3 || r + quarter * 3 < t.rows { t.block(g, r + quarter * i, c, sub) } } }
+    else { for i in 0..4u64 { if i < 3 || c + quarter * 3 < t.cols { t.block(g, r, c + quarter * i, sub) } } }
+}
+
+fn is_smooth(mode: u8) -> bool { mode >= 9u8 && mode <= 11u8 }
+@inline(always) @overflow(wrap)
+fn put(mut v: Vec<u8>, at: u64, n: u64, x: u8) { for i in 0..n { v[at + i] = x } }
+@inline(always) @overflow(wrap)
+fn put32(mut v: [u8; 32], at: u64, n: u64, x: u8) { for i in 0..n { v[(at + i) & 31] = x } }
+
+@overflow(wrap)
+fn Tile.block(mut t: Tile, g: Shared, r: u64, c: u64, size: u64) {
+    if t.bad { return }
+    let (w4, h4) = (1u64 << MI_W_LOG2[size].to_u32(), 1u64 << MI_H_LOG2[size].to_u32())
+    let colour = g.planes > 1 && !(h4 == 1 && g.sy == 1 && r & 1 == 0) && !(w4 == 1 && g.sx == 1 && c & 1 == 0)
+    let b = Block { row: r, col: c, size, w4, h4, colour, up: r > 0, left: c > 0, up_uv: false, left_uv: false, skip: false, segment: 0, exact: false, copied: false, tx: 0, mode: 0, angle: 0, mode_uv: 0, angle_uv: 0, alpha: [0i32; 2], filter: 5, colors: 0, colors_uv: 0, move_y: 0, move_x: 0, q: 0, smooth: false, smooth_uv: false }
+    if colour {
+        b.up_uv = if g.sy == 1 && h4 == 1 { r > 1 } else { r > 0 }
+        b.left_uv = if g.sx == 1 && w4 == 1 { c > 1 } else { c > 0 }
+    }
+    t.block_header(g, mut b)
+    if b.colors > 0 || b.colors_uv > 0 { t.read_maps(g, b) }
+    let (w, h) = (least(w4, t.cols - c), least(h4, t.rows - r))
+    let side = r & 31
+    t.read_tx(g, mut b)
+    if b.skip {
+        for p in 0..if colour { 3u64 } else { 1u64 } {
+            let (sx, sy) = if p > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
+            put(mut t.up_level[p], c >> sx, most(w4 >> sx, 1), 0)
+            put32(mut t.left_level[p], r >> sy, most(h4 >> sy, 1), 0)
+        }
+    }
+    if g.s.edge_filter {
+        b.smooth = (b.up && is_smooth(t.up_mode[c])) || (b.left && is_smooth(t.left_mode[side]))
+        b.smooth_uv = (b.up_uv && is_smooth(t.up_mode_uv[c | g.sx.to_u64()])) || (b.left_uv && is_smooth(t.left_mode_uv[(r | g.sy.to_u64()) & 31]))
+    }
+    // for the blocks to come
+    put(mut t.up_mode, c, w4, b.mode.to_u8())
+    put32(mut t.left_mode, side, h4, b.mode.to_u8())
+    if colour { put(mut t.up_mode_uv, c, w4, b.mode_uv.to_u8()); put32(mut t.left_mode_uv, side, h4, b.mode_uv.to_u8()) }
+    let s = if b.skip { 1u8 } else { 0u8 }
+    put(mut t.up_skip, c, w4, s)
+    put32(mut t.left_skip, side, h4, s)
+    put(mut t.up_size, c, w4, MI_W_LOG2[size])
+    put32(mut t.left_size, side, h4, MI_H_LOG2[size])
+    let level = t.level_of(g, b)
+    for y in r..r + h {
+        let o = y * t.cols + c
+        for x in 0..w { t.skips[o + x] = s; t.levels[o + x] = level }
+    }
+    if g.f.segmented { for y in r..r + h { put(mut t.segments, y * t.cols + c, w, b.segment.to_u8()) } }
+    if g.f.screen {
+        for p in 0..2u64 {
+            let n = if p == 0 { b.colors } else { b.colors_uv }
+            put(mut t.up_colors[p], c, w4, n.to_u8())
+            put32(mut t.left_colors[p], side, h4, n.to_u8())
+            if n > 0 { for i in 0..w4 { t.up_palette[p][c + i] = t.colors[p] }; for i in 0..h4 { t.left_palette[p][(side + i) & 31] = t.colors[p] } }
+        }
+    }
+    if g.f.copies {
+        put(mut t.up_copied, c, w4, if b.copied { (w4 * 4).to_u8() } else { 0 })
+        put32(mut t.left_copied, side, h4, if b.copied { (h4 * 4).to_u8() } else { 0 })
+        for y in r..r + h { for x in c..c + w { t.vectors[y * t.cols + x] = if b.copied { (b.move_y, b.move_x) } else { (1i32, 1i32) }; t.sizes[y * t.cols + x] = size.to_u8() } }
+        if b.copied { t.copy_block(g, b) }
+    }
+    if g.f.delta_q || t.steps_q != b.q { t.set_steps(g, b.q) }
+    t.residual(g, b)
+}
+/// The levels of the deblocking filter for a block: Y across, Y down, U and V
+fn Tile.level_of(t: Tile, g: Shared, b: Block) -> u32 {
+    let f = g.f
+    let all = 0u32
+    for i in 0..4u64 {
+        let v = within((if f.delta_lf { t.lf_now[if f.delta_lf_each { i } else { 0 }] } else { 0 }) + f.lf[i], 0, 63)
+        if f.segmented && f.seg_on[b.segment][1 + i] { v = within(v + f.seg[b.segment][1 + i], 0, 63) }
+        if f.lf_delta { v = within(v + f.lf_ref * (1i32 << (v >> 5)), 0, 63) }
+        all |= v.to_u32() << (i * 8).to_u32()
+    }
+    all
+}
+fn Tile.set_steps(mut t: Tile, g: Shared, q: i32) {
+    t.steps_q = q
+    let deep = ((g.s.depth - 8) >> 1).to_u64() * 256
+    for p in 0..3u64 { t.steps[p] = [DC_Q[deep + within(q + g.f.q_dc[p], 0, 255).to_u64()].to_u32(), AC_Q[deep + within(q + g.f.q_ac[p], 0, 255).to_u64()].to_u32()] }
+}
+
+fn Tile.read_segment(mut t: Tile, g: Shared, mut b: Block) {
+    if g.f.segmented {
+        let o = b.row * t.cols + b.col
+        let up = if b.up { t.segments[o - t.cols].to_i32() } else { -1 }
+        let left = if b.left { t.segments[o - 1].to_i32() } else { -1 }
+        let both = if b.up && b.left { t.segments[o - t.cols - 1].to_i32() } else { -1 }
+        let guess = if up == -1 { if left == -1 { 0 } else { left } } else if left == -1 { up } else if both == up { up } else { left }
+        if b.skip { b.segment = guess.to_u64() } else {
+            let x: u64 = if both < 0 { 0 } else if both == up && both == left { 2 } else if both == up || both == left || up == left { 1 } else { 0 }
+            let v = t.c.get(AT_SEGMENT + x * 8, 8).to_i32()
+            let n = g.f.seg_last.to_i32() + 1
+            let near = if v & 1 == 1 { guess + ((v + 1) >> 1) } else { guess - (v >> 1) }
+            let id = if guess == 0 { v } else if guess >= n - 1 { n - v - 1 } else if 2 * guess < n { if v <= 2 * guess { near } else { v } } else if v <= 2 * (n - guess - 1) { near } else { n - v - 1 }
+            if id < 0 || id >= n { t.bad = true }
+            b.segment = within(id, 0, n - 1).to_u64()
+        }
+    }
+    b.exact = g.f.lossless[b.segment]
+}
+@overflow(wrap)
+fn Tile.read_delta(mut t: Tile, at: u64) -> i32 {
+    let v = t.c.four(at)
+    if v == 3 { let n = t.c.bits(3) + 1; v = t.c.bits(n) + (1u32 << n) + 1 }
+    if v == 0 { 0 } else if t.c.bit() == 1 { 0 - v.to_i32() } else { v.to_i32() }
+}
+@overflow(wrap)
+fn Tile.block_header(mut t: Tile, g: Shared, mut b: Block) {
+    let f = g.f
+    let side = b.row & 31
+    if f.seg_first { t.read_segment(g, mut b) }
+    if f.seg_first && f.seg_on[b.segment][6] { b.skip = true }
+    else { b.skip = t.c.flag(AT_SKIP + 2 * ((if b.up { t.up_skip[b.col].to_u64() } else { 0 }) + (if b.left { t.left_skip[side].to_u64() } else { 0 }))) }
+    if !f.seg_first { t.read_segment(g, mut b) }
+    // the strength of the filter against ringing, once for 64x64 pixels
+    if !b.skip && f.cdef_on {
+        let wide = (t.cols + 31) >> 5 << 1
+        let o = (b.row >> 4) * wide + (b.col >> 4)
+        if t.cdef[o] == 255u8 {
+            let v = t.c.bits(f.cdef_bits).to_u8()
+            for y in 0..(b.h4 + 15) >> 4 { for x in 0..(b.w4 + 15) >> 4 { t.cdef[o + y * wide + x] = v } }
+        }
+    }
+    if t.fresh && !(b.skip && b.size == (if g.s.big_blocks { 15u64 } else { 12u64 })) {
+        let d = t.read_delta(AT_DELTA_Q)
+        if d != 0 { t.q_now = within(t.q_now + d * (1i32 << f.delta_q_shift.to_i32()), 1, 255) }
+        if f.delta_lf { for i in 0..if !f.delta_lf_each { 1u64 } else if g.planes > 1 { 4u64 } else { 2u64 } {
+            let d = t.read_delta(AT_DELTA_LF + (if f.delta_lf_each { 4 * (i + 1) } else { 0 }))
+            t.lf_now[i] = within(t.lf_now[i] + d * (1i32 << f.delta_lf_shift.to_i32()), -63, 63)
+        } }
+    }
+    t.fresh = false
+    b.q = f.q_of(b.segment, if f.delta_q { t.q_now } else { f.q })
+    if f.copies && t.c.flag(AT_COPIES) { b.copied = true; t.read_vector(g, mut b); return }
+    let near = [0u64, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0]
+    let above = if b.up { near[t.up_mode[b.col].to_u64()] } else { 0 }
+    let beside = if b.left { near[t.left_mode[side].to_u64()] } else { 0 }
+    b.mode = t.c.get(AT_Y_FRAME_MODE + (above * 5 + beside) * 16, 13).to_u64()
+    if b.size >= 3 && b.mode >= 1 && b.mode <= 8 { b.angle = t.c.get(AT_ANGLE + (b.mode - 1) * 8, 7).to_i32() - 3 }
+    if b.colour {
+        let cfl = if b.exact { PLANE_SIZE[b.size * 4 + (g.sx * 2 + g.sy).to_u64()] == 0u8 } else { most(b.w4, b.h4) <= 8 }
+        b.mode_uv = (if cfl { t.c.get(AT_UV_MODE_CFL + b.mode * 16, 14) } else { t.c.get(AT_UV_MODE + b.mode * 16, 13) }).to_u64()
+        if b.mode_uv == 13 {
+            let signs = t.c.get(AT_CFL_SIGNS, 8).to_u64() + 1
+            // 0 none, 1 below zero, 2 above
+            let (u, v) = (signs / 3, signs % 3)
+            if u > 0 { let a = 1 + t.c.get(AT_CFL_ALPHA + ((u - 1) * 3 + v) * 16, 16).to_i32(); b.alpha[0] = if u == 1 { 0 - a } else { a } }
+            if v > 0 { let a = 1 + t.c.get(AT_CFL_ALPHA + ((v - 1) * 3 + u) * 16, 16).to_i32(); b.alpha[1] = if v == 1 { 0 - a } else { a } }
+        }
+        if b.size >= 3 && b.mode_uv >= 1 && b.mode_uv <= 8 { b.angle_uv = t.c.get(AT_ANGLE + (b.mode_uv - 1) * 8, 7).to_i32() - 3 }
+    }
+    if f.screen && b.size >= 3 && b.w4 <= 16 && b.h4 <= 16 { t.read_colors(g, mut b) }
+    if g.s.filter_intra && b.mode == 0 && b.colors == 0 && most(b.w4, b.h4) <= 8 && t.c.flag(AT_FILTER + b.size * 2) { b.filter = t.c.get(AT_FILTER_MODE, 5).to_u64() }
+}
+/// The colours of the blocks above and to the left, in order and each once
+fn Tile.near_colors(t: Tile, b: Block, p: u64) -> ([i16; 16], u64) {
+    let r = [0i16; 16]
+    let n: u64 = 0
+    let na = if b.row & 15 != 0 { t.up_colors[p][b.col].to_u64() } else { 0 }
+    let nb = if b.left { t.left_colors[p][b.row & 31].to_u64() } else { 0 }
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < na || k < nb {
+        let x = if i < na { t.up_palette[p][b.col][i & 7] } else { 32767i16 }
+        let y = if k < nb { t.left_palette[p][b.row & 31][k & 7] } else { 32767i16 }
+        let v = if y < x { y } else { x }
+        if x == v && i < na { i += 1 } else { k += 1 }
+        if n == 0 || r[(n - 1) & 15] != v { r[n & 15] = v; n += 1 }
+    }
+    (r, n)
+}
+@overflow(wrap)
+fn Tile.read_list(mut t: Tile, g: Shared, b: Block, p: u64, n: u64) {
+    let (near, count) = t.near_colors(b, p)
+    let depth = g.s.depth
+    let list = [0i32; 8]
+    let i: u64 = 0
+    for k in 0..count { if i >= n { break }; if t.c.bit() == 1 { list[i & 7] = near[k & 15].to_i32(); i += 1 } }
+    if i < n {
+        let one = if p == 0 { 1i32 } else { 0i32 }
+        list[i & 7] = t.c.bits(depth).to_i32()
+        i += 1
+        let bits = if i < n { depth - 3 + t.c.bits(2) } else { 0 }
+        while i < n {
+            let v = within(list[(i - 1) & 7] + t.c.bits(bits).to_i32() + one, 0, (1u32 << depth).to_i32() - 1)
+            list[i & 7] = v
+            let rest = (1u32 << depth) - v.to_u32() - one.to_u32()
+            let need = if rest < 2 { 0 } else { 32 - (rest - 1).leading_zeros() }
+            if need < bits { bits = need }
+            i += 1
+        }
+    }
+    for a in 1..n { let k = a; while k > 0 && list[k & 7] < list[(k - 1) & 7] { let v = list[k & 7]; list[k & 7] = list[(k - 1) & 7]; list[(k - 1) & 7] = v; k -= 1 } }
+    for k in 0..8u64 { t.colors[p][k] = list[k].to_i16() }
+}
+@overflow(wrap)
+fn Tile.read_colors(mut t: Tile, g: Shared, mut b: Block) {
+    let size = (MI_W_LOG2[b.size] + MI_H_LOG2[b.size]).to_u64() - 2
+    let depth = g.s.depth
+    if b.mode == 0 {
+        let x: u64 = (if b.up && t.up_colors[0][b.col] > 0u8 { 1u64 } else { 0u64 }) + (if b.left && t.left_colors[0][b.row & 31] > 0u8 { 1u64 } else { 0u64 })
+        if t.c.flag(AT_HAS_COLORS + (size * 3 + x) * 2) { b.colors = t.c.get(AT_COLORS + size * 8, 7).to_u64() + 2; t.read_list(g, b, 0, b.colors) }
+    }
+    if b.colour && b.mode_uv == 0 && t.c.flag(AT_HAS_COLORS_UV + (if b.colors > 0 { 2 } else { 0 })) {
+        b.colors_uv = t.c.get(AT_COLORS_UV + size * 8, 7).to_u64() + 2
+        t.read_list(g, b, 1, b.colors_uv)
+        if t.c.bit() == 1 {
+            let bits = depth - 4 + t.c.bits(2)
+            let whole = (1u32 << depth).to_i32()
+            let v = t.c.bits(depth).to_i32()
+            t.colors[2][0] = v.to_i16()
+            for i in 1..b.colors_uv {
+                let d = t.c.bits(bits).to_i32()
+                if d != 0 && t.c.bit() == 1 { d = 0 - d }
+                v += d
+                if v < 0 { v += whole }
+                if v >= whole { v -= whole }
+                v = within(v, 0, whole - 1)
+                t.colors[2][i & 7] = v.to_i16()
+            }
+        } else { for i in 0..b.colors_uv { t.colors[2][i & 7] = t.c.bits(depth).to_i16() } }
+    }
+}
+/// The order of colours at a pixel, from the most likely one, and which context this is
+@overflow(wrap)
+fn color_order(m: [u8; 4096], at: u64, x: bool, y: bool) -> ([u8; 8], u64) {
+    let score = [0u32; 8]
+    if x { score[(m[(at - 1) & 4095] & 7).to_u64()] += 2 }
+    if x && y { score[(m[(at - 65) & 4095] & 7).to_u64()] += 1 }
+    if y { score[(m[(at - 64) & 4095] & 7).to_u64()] += 2 }
+    let order = [0u8, 1, 2, 3, 4, 5, 6, 7]
+    let hash = 0u32
+    for i in 0..3u64 {
+        let best = i
+        for j in i + 1..8 { if score[j] > score[best] { best = j } }
+        let (s, o): (u32, u8) = (score[best], order[best])
+        let k = best
+        while k > i { score[k & 7] = score[(k - 1) & 7]; order[k & 7] = order[(k - 1) & 7]; k -= 1 }
+        score[i] = s
+        order[i] = o
+        hash += s * (if i == 0 { 1 } else { 2 })
+    }
+    (order, [0u64, 0, 0, 0, 0, 4, 3, 2, 1][least(hash.to_u64(), 8)])
+}
+/// Which colour each pixel has, diagonal by diagonal
+@overflow(wrap)
+fn read_map(mut c: Symbols, mut m: [u8; 4096], n: u64, at: u64, w: u64, h: u64, seen_w: u64, seen_h: u64) {
+    let places: u64 = if n == 2 { 2 } else if n <= 4 { 4 } else { 8 }
+    m[0] = c.below(n.to_u32()).to_u8()
+    for i in 1..seen_w + seen_h - 1 {
+        let j = least(i, seen_w - 1) + 1
+        let end = if i + 1 > seen_h { i + 1 - seen_h } else { 0 }
+        while j > end {
+            j -= 1
+            let o = (i - j) * 64 + j
+            let (order, x) = color_order(m, o, j > 0, i > j)
+            m[o & 4095] = order[(c.get(at + x * places, n.to_u32()) & 7).to_u64()]
+        }
+    }
+    for y in 0..seen_h { let v = m[(y * 64 + seen_w - 1) & 4095]; for x in seen_w..w { m[(y * 64 + x) & 4095] = v } }
+    for y in seen_h..h { for x in 0..w { m[(y * 64 + x) & 4095] = m[((seen_h - 1) * 64 + x) & 4095] } }
+}
+@overflow(wrap)
+fn Tile.read_maps(mut t: Tile, g: Shared, b: Block) {
+    let (w, h) = (b.w4 * 4, b.h4 * 4)
+    let (seen_w, seen_h) = (least(w, (t.cols - b.col) * 4), least(h, (t.rows - b.row) * 4))
+    let from = [AT_COLOR_2, AT_COLOR_3, AT_COLOR_4, AT_COLOR_5, AT_COLOR_6, AT_COLOR_7, AT_COLOR_8]
+    let from_uv = [AT_COLOR_2_UV, AT_COLOR_3_UV, AT_COLOR_4_UV, AT_COLOR_5_UV, AT_COLOR_6_UV, AT_COLOR_7_UV, AT_COLOR_8_UV]
+    if b.colors > 0 { read_map(mut t.c, mut t.map, b.colors, from[b.colors - 2], w, h, seen_w, seen_h) }
+    if b.colors_uv > 0 {
+        let more_w: u64 = if w >> g.sx < 4 { 2 } else { 0 }
+        let more_h: u64 = if h >> g.sy < 4 { 2 } else { 0 }
+        read_map(mut t.c, mut t.map_uv, b.colors_uv, from_uv[b.colors_uv - 2], (w >> g.sx) + more_w, (h >> g.sy) + more_h, (seen_w >> g.sx) + more_w, (seen_h >> g.sy) + more_h)
+    }
+}
+
+@overflow(wrap)
+fn Tile.read_tx(mut t: Tile, g: Shared, mut b: Block) {
+    let largest = MAX_TX[b.size].to_u64()
+    let side = b.row & 31
+    if g.f.select_tx && b.size > 0 && b.copied && !b.skip && !b.exact {
+        let (w, h) = (1u64 << TX_W_LOG2[largest].to_u32() >> 2, 1u64 << TX_H_LOG2[largest].to_u32() >> 2)
+        let y: u64 = 0
+        while y < b.h4 { let x: u64 = 0; while x < b.w4 { t.read_tree(mut b, b.row + y, b.col + x, largest, 0); x += w }; y += h }
+        return
+    }
+    b.tx = if b.exact { 0 } else { largest }
+    if !b.exact && b.size > 0 && g.f.select_tx && (!b.skip || !b.copied) {
+        let (lw, lh) = (TX_W_LOG2[largest].to_u32(), TX_H_LOG2[largest].to_u32())
+        let above = if !b.up { 0 } else if t.up_copied[b.col] > 0u8 { t.up_copied[b.col].to_u32() } else { t.up_tx[b.col].to_u32() }
+        let beside = if !b.left { 0 } else if t.left_copied[side] > 0u8 { t.left_copied[side].to_u32() } else { t.left_tx[side].to_u32() }
+        let x: u64 = (if above >= 1u32 << lw { 1u64 } else { 0u64 }) + (if beside >= 1u32 << lh { 1u64 } else { 0u64 })
+        let deepest = MAX_DEPTH[b.size]
+        let depth = if deepest == 1u8 { t.c.get(AT_DEPTH_8 + x * 2, 2) } else { t.c.get((if deepest == 2u8 { AT_DEPTH_16 } else if deepest == 3u8 { AT_DEPTH_32 } else { AT_DEPTH_64 }) + x * 4, 3) }
+        for _ in 0..depth { b.tx = SPLIT_TX[b.tx].to_u64() }
+    }
+    // a copied block that nothing is added to counts as one transform
+    let one = b.copied && b.skip
+    put(mut t.up_tx, b.col, b.w4, if one { (b.w4 * 4).to_u8() } else { (1u32 << TX_W_LOG2[b.tx].to_u32()).to_u8() })
+    put32(mut t.left_tx, side, b.h4, if one { (b.h4 * 4).to_u8() } else { (1u32 << TX_H_LOG2[b.tx].to_u32()).to_u8() })
+    if b.copied { for y in 0..b.h4 { for x in 0..b.w4 { t.tree[((side + y) & 31) * 32 + ((b.col + x) & 31)] = b.tx.to_u8() } } }
+}
+/// The transform sizes of a copied block, which can be split like blocks are
+@overflow(wrap)
+fn Tile.read_tree(mut t: Tile, mut b: Block, row: u64, col: u64, tx: u64, depth: u32) {
+    if row >= t.rows || col >= t.cols { return }
+    let (w, h) = (1u32 << TX_W_LOG2[tx].to_u32(), 1u32 << TX_H_LOG2[tx].to_u32())
+    let split = false
+    if tx != 0 && depth < 2 {
+        let above = (if row == 0 { 64 } else { t.up_tx[col].to_u32() }) < w
+        let beside = (if col == 0 { 64 } else { t.left_tx[row & 31].to_u32() }) < h
+        let whole = least(4, 1 + most(MI_W_LOG2[b.size].to_u64(), MI_H_LOG2[b.size].to_u64()) - 1)
+        let x = (if TX_SQR_UP[tx].to_u64() != whole { 3u64 } else { 0u64 }) + (4 - whole) * 6 + (if above { 1u64 } else { 0u64 }) + (if beside { 1u64 } else { 0u64 })
+        split = t.c.flag(AT_TREE + x * 2)
+    }
+    let (w4, h4) = ((w >> 2).to_u64(), (h >> 2).to_u64())
+    if split {
+        let sub = SPLIT_TX[tx].to_u64()
+        let (sw, sh) = (1u64 << TX_W_LOG2[sub].to_u32() >> 2, 1u64 << TX_H_LOG2[sub].to_u32() >> 2)
+        let y: u64 = 0
+        while y < h4 { let x: u64 = 0; while x < w4 { t.read_tree(mut b, row + y, col + x, sub, depth + 1); x += sw }; y += sh }
+        return
+    }
+    put(mut t.up_tx, col, w4, w.to_u8())
+    put32(mut t.left_tx, row & 31, h4, h.to_u8())
+    for y in 0..h4 { for x in 0..w4 { t.tree[((row + y) & 31) * 32 + ((col + x) & 31)] = tx.to_u8() } }
+    b.tx = tx
+}
+
+/// Vectors of blocks around that were copied too, and how much they count
+struct Near { v: [(i32, i32); 9], weight: [i32; 9], n: u64 }
+fn whole_pixels(v: i32) -> i32 { let a = (std.i32.abs(v) + 3) >> 3 << 3; if v > 0 { a } else { 0 - a } }
+fn Tile.look_at(t: Tile, mut m: Near, row: i64, col: i64, weight: i32) {
+    if row < 0 || col < 0 || row >= t.rows.to_i64() || col >= t.cols.to_i64() { return }
+    let v = t.vectors[(row * t.cols.to_i64() + col).to_u64()]
+    if v.1 & 7 != 0 || v.0 & 7 != 0 { return }
+    v = (whole_pixels(v.0), whole_pixels(v.1))
+    for i in 0..m.n { if m.v[i].0 == v.0 && m.v[i].1 == v.1 { m.weight[i] += weight; return } }
+    if m.n < 8 { m.v[m.n] = v; m.weight[m.n] = weight; m.n += 1 }
+}
+fn Tile.look_along(t: Tile, mut m: Near, b: Block, away: i64, across: bool) {
+    let n = if across { b.w4 } else { b.h4 }
+    let end = least(least(n, if across { t.cols - b.col } else { t.rows - b.row }), 16)
+    let (row, col): (i64, i64) = (b.row.to_i64(), b.col.to_i64())
+    let far = away < -1
+    if across { row += away; if far { row += row_odd(b.row); col += 1 - row_odd(b.col) } }
+    else { col += away; if far { col += row_odd(b.col); row += 1 - row_odd(b.row) } }
+    let i: u64 = 0
+    while i < end {
+        let (y, x) = if across { (row, col + i.to_i64()) } else { (row + i.to_i64(), col) }
+        if y < 0 || x < 0 || y >= t.rows.to_i64() || x >= t.cols.to_i64() { break }
+        let size = t.sizes[y.to_u64() * t.cols + x.to_u64()].to_u64()
+        let len = least(n, 1u64 << (if across { MI_W_LOG2[size] } else { MI_H_LOG2[size] }).to_u32())
+        if far { len = most(2, len) }
+        if n >= 16 { len = most(4, len) }
+        t.look_at(mut m, y, x, len.to_i32() * 2)
+        i += len
+    }
+}
+fn row_odd(x: u64) -> i64 { (x & 1).to_i64() }
+fn Near.sort(mut m: Near, from: u64, end: u64) {
+    let e = end
+    while e > from {
+        let next = from
+        for i in from + 1..e { if m.weight[i - 1] < m.weight[i] {
+            let (v, w): ((i32, i32), i32) = (m.v[i], m.weight[i])
+            m.v[i] = m.v[i - 1]; m.weight[i] = m.weight[i - 1]; m.v[i - 1] = v; m.weight[i - 1] = w
+            next = i
+        } }
+        e = next
+    }
+}
+/// Whether there are pixels above and to the right, or below and to the left, for `n` more columns or rows
+fn Tile.is_done(t: Tile, p: u64, y: u64, x: u64) -> bool { (t.done[p][y] >> x.to_u32()) & 1 == 1 }
+fn Tile.read_vector(mut t: Tile, g: Shared, mut b: Block) {
+    let m = Near { v: [(0i32, 0i32); 9], weight: [0i32; 9], n: 0 }
+    let sb: u64 = if g.s.big_blocks { 32 } else { 16 }
+    let (row, col): (i64, i64) = (b.row.to_i64(), b.col.to_i64())
+    t.look_along(mut m, b, -1, true)
+    t.look_along(mut m, b, -1, false)
+    let (y, x) = (b.row & (sb - 1), b.col & (sb - 1))
+    if most(b.w4, b.h4) <= 16 && b.row > 0 && t.is_done(0, y, x + 1 + b.w4) { t.look_at(mut m, row - 1, col + b.w4.to_i64(), 4) }
+    let close = m.n
+    for i in 0..close { m.weight[i] += 640 }
+    t.look_at(mut m, row - 1, col - 1, 4)
+    t.look_along(mut m, b, -3, true)
+    t.look_along(mut m, b, -3, false)
+    if b.h4 > 1 { t.look_along(mut m, b, -5, true) }
+    if b.w4 > 1 { t.look_along(mut m, b, -5, false) }
+    m.sort(0, close)
+    m.sort(close, m.n)
+    let (all_row, all_col): (i32, i32) = ((b.row + t.row0).to_i32(), (b.col + t.col0).to_i32())
+    let (h4, w4): (i32, i32) = (b.h4.to_i32(), b.w4.to_i32())
+    for i in 0..m.n {
+        let (up, down) = (0 - all_row * 32 - 128 - h4 * 32, (g.f.rows.to_i32() - h4 - all_row) * 32 + 128 + h4 * 32)
+        let (left, right) = (0 - all_col * 32 - 128 - w4 * 32, (g.f.cols.to_i32() - w4 - all_col) * 32 + 128 + w4 * 32)
+        m.v[i] = (within(m.v[i].0, up, down), within(m.v[i].1, left, right))
+    }
+    let guess = if m.n > 0 { m.v[0] } else { (0i32, 0i32) }
+    if guess.0 == 0 && guess.1 == 0 && m.n > 1 { guess = m.v[1] }
+    if guess.0 == 0 && guess.1 == 0 { guess = if b.row < sb { (0i32, 0 - (sb.to_i32() * 4 + 256) * 8) } else { (0 - sb.to_i32() * 32, 0i32) } }
+    // how far it is from there
+    let joint = t.c.four(AT_MV_JOINT)
+    if joint >= 2 { guess.0 += t.read_distance(0) }
+    if joint == 1 || joint == 3 { guess.1 += t.read_distance(1) }
+    b.move_y = guess.0
+    b.move_x = guess.1
+    // It has to point to something that is decoded, and not too close
+    if guess.0 & 7 != 0 || guess.1 & 7 != 0 || std.i32.abs(guess.0) >= 16384 || std.i32.abs(guess.1) >= 16384 { t.bad = true; return }
+    let (w, h) = (b.w4.to_i64() * 4, b.h4.to_i64() * 4)
+    let top = row * 4 + (guess.0 >> 3).to_i64()
+    let left = col * 4 + (guess.1 >> 3).to_i64()
+    let (bottom, right) = (top + h, left + w)
+    if b.colour { if w < 8 && g.sx == 1 { left -= 4 }; if h < 8 && g.sy == 1 { top -= 4 } }
+    if top < 0 || left < 0 || bottom > t.rows.to_i64() * 4 || right > t.cols.to_i64() * 4 { t.bad = true; return }
+    let high = sb.to_i64() * 4
+    let (from_row, from_col) = ((bottom - 1) / high, (right - 1) >> 6)
+    let (now_row, now_col) = (row * 4 / high, (col * 4) >> 6)
+    let line = ((t.cols.to_i64() - 1) >> 4) + 1
+    let slope: i64 = if g.s.big_blocks { 6 } else { 5 }
+    if from_row * line + from_col >= now_row * line + now_col - 4 || from_row > now_row || from_col >= now_col - 4 + slope * (now_row - from_row) { t.bad = true }
+}
+@overflow(wrap)
+fn Tile.read_distance(mut t: Tile, k: u64) -> i32 {
+    let below = t.c.flag(AT_MV_SIGN + k * 2)
+    let class = t.c.get(AT_MV_CLASS + k * 16, 11)
+    let v = 0i32
+    if class == 0 { v = if t.c.flag(AT_MV_CLASS0 + k * 2) { 16 } else { 8 } } else {
+        let d = 0u32
+        for i in 0..class { if t.c.flag(AT_MV_BIT + (k * 10 + i.to_u64()) * 2) { d |= 1u32 << i } }
+        v = (2i32 << (class + 2).to_i32()) + (d << 3).to_i32() + 8
+    }
+    if below { 0 - v } else { v }
+}
+/// Copies a block from what is decoded already
+@overflow(wrap)
+fn Tile.copy_block(mut t: Tile, g: Shared, b: Block) {
+    if t.bad { return }
+    for p in 0..if b.colour { 3u64 } else { 1u64 } {
+        let (sx, sy) = if p > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
+        let (w, h) = (most(b.w4 * 4 >> sx, 4), most(b.h4 * 4 >> sy, 4))
+        let (row, col) = (b.row >> sy << sy, b.col >> sx << sx)
+        // colour of small blocks belongs to several of them. If all were copied, each part has its own vector
+        let apart = row != b.row || col != b.col
+        if apart { for y in row..b.row + 1 { for x in col..b.col + 1 { if t.vectors[y * t.cols + x].0 & 7 != 0 { apart = false } } } }
+        let (pw, ph) = if apart { (b.w4 * 4 >> sx, b.h4 * 4 >> sy) } else { (w, h) }
+        let y: u64 = 0
+        while y < h {
+            let x: u64 = 0
+            while x < w {
+                let v = if apart { t.vectors[(row + (if ph < h { y / ph } else { 0 })) * t.cols + col + (if pw < w { x / pw } else { 0 })] } else { (b.move_y, b.move_x) }
+                t.copy_part(p, (b.row >> sy) * 4 + y, (b.col >> sx) * 4 + x, pw, ph, v, sx, sy)
+                x += pw
+            }
+            y += ph
+        }
+    }
+}
+@overflow(wrap)
+fn Tile.copy_part(mut t: Tile, p: u64, y: u64, x: u64, w: u64, h: u64, v: (i32, i32), sx: u32, sy: u32) {
+    let stride = t.stride[p]
+    let (dy, dx) = (v.0 >> 3, v.1 >> 3)
+    let (half_y, half_x) = (sy == 1 && dy & 1 == 1, sx == 1 && dx & 1 == 1)
+    let from_y = y.to_i64() + (dy >> sy.to_i32()).to_i64()
+    let from_x = x.to_i64() + (dx >> sx.to_i32()).to_i64()
+    let (last_y, last_x) = (((t.rows * 4) >> sy).to_i64() - 1, ((t.cols * 4) >> sx).to_i64() - 1)
+    for i in 0..h {
+        for j in 0..w {
+            let ya = from_y + i.to_i64()
+            let xa = from_x + j.to_i64()
+            let yb = if half_y { ya + 1 } else { ya }
+            let xb = if half_x { xa + 1 } else { xa }
+            if ya < 0 || xa < 0 { t.bad = true; return }
+            let (ya, yb) = (least(ya.to_u64(), last_y.to_u64()) * stride, least(yb.to_u64(), last_y.to_u64()) * stride)
+            let (xa, xb) = (least(xa.to_u64(), last_x.to_u64()), least(xb.to_u64(), last_x.to_u64()))
+            let a = t.px[p][ya + xa].to_i32()
+            let r = if half_x && half_y { (a + t.px[p][ya + xb].to_i32() + t.px[p][yb + xa].to_i32() + t.px[p][yb + xb].to_i32() + 2) >> 2 } else if half_x || half_y { (a + t.px[p][yb + xb].to_i32() + 1) >> 1 } else { a }
+            t.px[p][(y + i) * stride + x + j] = r.to_i16()
+        }
+    }
+}
+
+@overflow(wrap)
+fn Tile.residual(mut t: Tile, g: Shared, b: Block) {
+    let y: u64 = 0
+    let uv: u64 = 0
+    if b.colour {
+        uv = MAX_TX[PLANE_SIZE[b.size * 4 + (g.sx * 2 + g.sy).to_u64()].to_u64()].to_u64()
+        // colour has no transforms of 64
+        let (lw, lh) = (TX_W_LOG2[uv], TX_H_LOG2[uv])
+        if lw == 6u8 || lh == 6u8 { uv = if lw == 4u8 { 9 } else if lh == 4u8 { 10 } else { 3 } }
+    }
+    if b.exact { uv = 0 }
+    // blocks of more than 64 pixels go in parts of 64
+    while y < b.h4 {
+        let x: u64 = 0
+        while x < b.w4 {
+            let (w, h) = (least(b.w4, 16), least(b.h4, 16))
+            if b.copied && !b.exact { t.branch(g, b, b.row + y, b.col + x, w, h) } else { t.plane_part(g, b, 0, b.tx, x, y, w, h) }
+            if b.colour { for p in 1..3u64 { t.plane_part(g, b, p, uv, x >> g.sx, y >> g.sy, most(w >> g.sx, 1), most(h >> g.sy, 1)) } }
+            if t.bad { return }
+            x += 16
+        }
+        y += 16
+    }
+}
+@overflow(wrap)
+fn Tile.plane_part(mut t: Tile, g: Shared, b: Block, p: u64, tx: u64, x0: u64, y0: u64, w: u64, h: u64) {
+    let (sx, sy) = if p > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
+    let (sw, sh) = (1u64 << TX_W_LOG2[tx].to_u32() >> 2, 1u64 << TX_H_LOG2[tx].to_u32() >> 2)
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w { t.piece(g, b, p, tx, (b.row >> sy) + y0 + y, (b.col >> sx) + x0 + x, x0 + x, y0 + y); x += sw }
+        y += sh
+    }
+}
+/// The transforms of a copied block
+@overflow(wrap)
+fn Tile.branch(mut t: Tile, g: Shared, b: Block, row: u64, col: u64, w: u64, h: u64) {
+    if row >= t.rows || col >= t.cols { return }
+    let tx = t.tree[(row & 31) * 32 + (col & 31)].to_u64()
+    let (tw, th) = (1u64 << TX_W_LOG2[tx].to_u32() >> 2, 1u64 << TX_H_LOG2[tx].to_u32() >> 2)
+    if w <= tw && h <= th {
+        let same: u64 = 0
+        while same < 19 && ((1u64 << TX_W_LOG2[same].to_u32() >> 2) != w || (1u64 << TX_H_LOG2[same].to_u32() >> 2) != h) { same += 1 }
+        if same > 18 { t.bad = true; return }
+        t.piece(g, b, 0, same, row, col, 0, 0)
+        return
+    }
+    let (hw, hh) = (if w >= h { w / 2 } else { w }, if h >= w { h / 2 } else { h })
+    let y: u64 = 0
+    while y < h { let x: u64 = 0; while x < w { t.branch(g, b, row + y, col + x, hw, hh); x += hw }; y += hh }
+}
+/// Predicts one transform and adds what is left. `row` and `col` are in the plane, `x` and `y` in the block
+@overflow(wrap)
+fn Tile.piece(mut t: Tile, g: Shared, b: Block, p: u64, tx: u64, row: u64, col: u64, x: u64, y: u64) {
+    let (sx, sy) = if p > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
+    let (rows, cols) = (t.rows >> sy, t.cols >> sx)
+    if row >= rows || col >= cols { return }
+    let (w4, h4) = (1u64 << TX_W_LOG2[tx].to_u32() >> 2, 1u64 << TX_H_LOG2[tx].to_u32() >> 2)
+    let mask: u64 = if g.s.big_blocks { 31 } else { 15 }
+    let (in_row, in_col) = (row & (mask >> sy), col & (mask >> sx))
+    let at = row * 4 * t.stride[p] + col * 4
+    if !b.copied {
+        if (if p == 0 { b.colors } else { b.colors_uv }) > 0 {
+            for i in 0..h4 * 4 { for j in 0..w4 * 4 {
+                let o = ((y * 4 + i) * 64 + x * 4 + j) & 4095
+                t.px[p][at + i * t.stride[p] + j] = t.colors[p][((if p == 0 { t.map[o] } else { t.map_uv[o] }) & 7).to_u64()]
+            } }
+        } else {
+            let above = (if p == 0 { b.up } else { b.up_uv }) || y > 0
+            let left = (if p == 0 { b.left } else { b.left_uv }) || x > 0
+            let mode = if p == 0 { b.mode } else { b.mode_uv }
+            let more_above = t.is_done(p, in_row, in_col + 1 + w4)
+            let more_left = t.is_done(p, in_row + 1 + h4, in_col)
+            t.predict(g, b, p, row, col, w4 * 4, h4 * 4, mode, above, left, more_above, more_left)
+            if mode == 13 { t.from_luma(g, b, p, row, col, w4 * 4, h4 * 4) }
+        }
+    }
+    if !b.skip { t.coefficients(g, b, p, tx, row, col, w4, h4, at) }
+    // for the filter between blocks, and for the next predictions
+    let k = if p == 0 { 0u64 } else { 1u64 }
+    if p < 2 { for i in 0..least(h4, rows - row) { put(mut t.tx[k], (row + i) * cols + col, least(w4, cols - col), tx.to_u8()) } }
+    let bits = ((1u64 << w4.to_u32()) - 1) << (in_col + 1).to_u32()
+    for i in 0..h4 { t.done[p][in_row + 1 + i] |= bits }
+}
+@overflow(wrap)
+fn Tile.predict(mut t: Tile, g: Shared, b: Block, p: u64, row: u64, col: u64, w: u64, h: u64, mode: u64, above: bool, left: bool, more_above: bool, more_left: bool) {
+    let (sx, sy) = if p > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
+    let stride = t.stride[p]
+    let at = row * 4 * stride + col * 4
+    let depth = g.s.depth
+    let mid = (1u32 << (depth - 1)).to_i16()
+    let angle = 0i32
+    if mode >= 1 && mode <= 8 { angle = [0i32, 90, 180, 45, 135, 113, 157, 203, 67][mode] + 3 * (if p == 0 { b.angle } else { b.angle_uv }) }
+    // the pixels around. More than the sides of the block are only needed for some angles
+    let room = (((t.cols * 4) >> sx) - col * 4, ((t.rows * 4) >> sy) - row * 4)
+    let n = if angle > 0 && angle < 90 { w + h } else { w }
+    if above {
+        let has = least(least(n, room.0), if more_above { 2 * w } else { w })
+        let i: u64 = 0
+        while i < has { std.simd.i16x8.store_slice(at8(t.px[p][..], at - stride + i), mut t.edge.top[..], EDGE + i); i += 8 }
+        let last = t.edge.top[EDGE + has - 1]
+        for i in has..n { t.edge.top[EDGE + i] = last }
+    } else { let v = if left { t.px[p][at - 1] } else { mid - 1 }; for i in 0..n { t.edge.top[EDGE + i] = v } }
+    n = if angle > 180 { w + h } else { h }
+    if left {
+        let has = least(least(n, room.1), if more_left { 2 * h } else { h })
+        for i in 0..has { t.edge.left[EDGE + i] = t.px[p][at + i * stride - 1] }
+        let last = t.edge.left[EDGE + has - 1]
+        for i in has..n { t.edge.left[EDGE + i] = last }
+    } else { let v = if above { t.px[p][at - stride] } else { mid + 1 }; for i in 0..n { t.edge.left[EDGE + i] = v } }
+    let corner = if above && left { t.px[p][at - stride - 1] } else if above { t.px[p][at - stride] } else if left { t.px[p][at - 1] } else { mid }
+    t.edge.top[EDGE - 1] = corner
+    t.edge.left[EDGE - 1] = corner
+    if p == 0 && b.filter < 5 { predict_filter(mut t.px[p][..], at, stride, w, h, t.edge, b.filter, (1u32 << depth).to_i32() - 1) }
+    else if angle > 0 {
+        predict_angle(mut t.px[p][..], at, stride, w, h, mut t.edge, angle, left, above, g.s.edge_filter, if p == 0 { b.smooth } else { b.smooth_uv }, room, depth)
+    }
+    else if mode == 0 || mode == 13 { predict_dc(mut t.px[p][..], at, stride, w, h, t.edge, left, above, depth) }
+    else if mode == 12 { predict_paeth(mut t.px[p][..], at, stride, w, h, t.edge) }
+    else { predict_smooth(mut t.px[p][..], at, stride, w, h, t.edge, mode.to_u32()) }
+}
+/// Colour that follows the brightness
+@overflow(wrap)
+fn Tile.from_luma(mut t: Tile, g: Shared, b: Block, p: u64, row: u64, col: u64, w: u64, h: u64) {
+    if p == 1 {
+        // pixels of the block that are decoded. What is behind them repeats the last ones
+        let (tw, th) = (1u64 << TX_W_LOG2[b.tx].to_u32(), 1u64 << TX_H_LOG2[b.tx].to_u32())
+        let (top, start) = (row * 4 << g.sy, col * 4 << g.sx)
+        let (y0, x0) = (b.row * 4, b.col * 4)
+        let end_x = x0 + (least(b.w4 * 4, t.cols * 4 - x0) + tw - 1) / tw * tw
+        let end_y = y0 + (least(b.h4 * 4, t.rows * 4 - y0) + th - 1) / th * th
+        let (last_x, last_y) = (end_x - (1u64 << g.sx), end_y - (1u64 << g.sy))
+        let sum = 0i32
+        let up = 3 - g.sx - g.sy
+        for y in 0..h {
+            let o = least(top + (y << g.sy), last_y) * t.stride[0]
+            for x in 0..w {
+                let a = o + least(start + (x << g.sx), last_x)
+                let v = t.px[0][a].to_i32()
+                if g.sx == 1 { v += t.px[0][a + 1].to_i32() }
+                if g.sy == 1 { v += t.px[0][a + t.stride[0]].to_i32(); if g.sx == 1 { v += t.px[0][a + t.stride[0] + 1].to_i32() } }
+                v = v << up.to_i32()
+                t.luma[(y * 32 + x) & 1023] = v.to_i16()
+                sum += v
+            }
+        }
+        let n = (w * h).to_i32()
+        let mean = ((sum + (n >> 1)) / n).to_i16()
+        for y in 0..h { for x in 0..w { t.luma[(y * 32 + x) & 1023] -= mean } }
+    }
+    if b.alpha[p - 1] != 0 { add_brightness(mut t.px[p][..], row * 4 * t.stride[p] + col * 4, t.stride[p], w, h, t.luma, b.alpha[p - 1], (1u32 << g.s.depth).to_i32() - 1) }
+}
+
+/// What stays of a tile when it's read
+struct Done { good: bool, row0: u64, col0: u64, rows: u64, cols: u64, px: [Vec<i16>; 3], stride: [u64; 3], tx: [Vec<u8>; 2], skips: Vec<u8>, levels: Vec<u32>, cdef: Vec<u8>, units: Vec<Unit> }
+fn read_tile(g: Shared, data: [u8], row: u64, col: u64) -> Done {
+    let t = Tile.new(g, data, row, col)
+    let good = t.run(g)
+    let px: [Vec<i16>; 3] = [[], [], []]
+    let tx: [Vec<u8>; 2] = [[], []]
+    std.mem.swap(mut px, mut t.px)
+    std.mem.swap(mut tx, mut t.tx)
+    Done { good, row0: t.row0, col0: t.col0, rows: t.rows, cols: t.cols, px, stride: t.stride, tx, skips: std.mem.take(mut t.skips), levels: std.mem.take(mut t.levels), cdef: std.mem.take(mut t.cdef), units: std.mem.take(mut t.units) }
+}
