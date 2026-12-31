@@ -127,6 +127,7 @@ export function types(folder) {
     for (const k of ['dependentRequired', 'dependencies', 'oneOf', 'anyOf', 'not']) if (s[k]) t.rules[k] = s[k]
   }
   object('Gltf', whole(...load(core, 'glTF.schema.json').slice(0, 2)), core)
+  all.get('Asset').fields.push({key: 'thumbnail', name: 'thumbnail', required: false, own: true, value: {is: 'id', kind: 'Image'}}) // not official, but Needle's files have it
   const place = p => p === 'glTF' ? 'Gltf' : p === 'primitive' || p === 'mesh.primitive' ? 'Primitive' : p === 'textureInfo' ? 'TextureInfo' : short[pascal(p)] ?? pascal(p)
   const extend = (ext, at, s, dir, many, shared) => {
     const type = shared ?? pascal(ext) + (many && place(at) !== 'Gltf' ? place(at) : '')

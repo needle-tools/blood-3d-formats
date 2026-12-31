@@ -68,3 +68,8 @@ test "all kinds at once leave animations and packed data as they are" {
     let r = gltf.open(g.glb(), [])?
     assert r.animations[0].samplers.len() == 1 && r.animations[0].channels.len() == 1 && r.buffer_views[1].ext_meshopt_compression is .Some(_)
 }
+test "the picture of the file itself stays" {
+    let g = gltf.read(b"{\"asset\":{\"version\":\"2.0\",\"thumbnail\":2},\"images\":[{\"uri\":\"a\"},{\"uri\":\"b\"},{\"uri\":\"c\"}]}")?
+    try { g.prune([gltf.Kind.Image], [])? } catch { gltf.Unknown { .. } => { assert false } }
+    assert g.images.len() == 1 && g.images[0].uri == "c" && g.asset.thumbnail == .Some(gltf.ImageId { at: 0 })
+}

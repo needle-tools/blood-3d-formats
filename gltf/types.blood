@@ -162,6 +162,7 @@ pub struct Asset {
     generator: str = ""
     min_version: str = ""
     version: str = ""
+    thumbnail: Option<ImageId> = .None
     khr_xmp_json_ld: Option<KhrXmpJsonLdPacket> = .None
     more: Vec<Extra> = []
 }
@@ -1041,6 +1042,7 @@ priv fn read_asset(v: std.json.Value) -> Asset fails { Bad } {
         else if k == "generator" { if x.as_str() is .Some(y) { r.generator = y; continue } }
         else if k == "minVersion" { if x.as_str() is .Some(y) { r.min_version = y; continue } }
         else if k == "version" { if x.as_str() is .Some(y) { r.version = y; there = there | 1; continue } }
+        else if k == "thumbnail" { if read_id_image(x) is .Some(y) { r.thumbnail = .Some(y); continue } }
         else if k == "extensions" { if x is .Object { keys: names, values: all } {
             for j in 0..names.len() {
                 let (n, e): (view str, view std.json.Value) = (names[j], all[j])
@@ -3371,6 +3373,7 @@ priv fn put_asset(mut o: std.bytes.Bytes, x: Asset) {
     if x.generator.len() > 0 { key(mut o, n, "generator"); quoted(mut o, x.generator) }
     if x.min_version.len() > 0 { key(mut o, n, "minVersion"); quoted(mut o, x.min_version) }
     key(mut o, n, "version"); quoted(mut o, x.version)
+    if x.thumbnail is .Some(y) { key(mut o, n, "thumbnail"); o.push_u64(y.at) }
     let at = open_extensions(mut o, n, x.more)
     if x.khr_xmp_json_ld is .Some(y) { extension_key(mut o, n, mut at, "KHR_xmp_json_ld"); put_khr_xmp_json_ld_packet(mut o, y) }
     if at != 0 { o.push_str("}") }
@@ -4412,6 +4415,7 @@ priv fn see_animation_sampler(x: AnimationSampler, mut m: Marks) {
 }
 priv fn see_asset(x: Asset, mut m: Marks) {
     see_rest(mut m, x.more)
+    if x.thumbnail is .Some(y) { see(mut m, 5, y.at) }
     if x.khr_xmp_json_ld is .Some(y) { see_khr_xmp_json_ld_packet(y, mut m) }
 }
 priv fn see_buffer_view(x: BufferView, mut m: Marks) {
@@ -4906,6 +4910,7 @@ priv fn move_animation_sampler(mut x: AnimationSampler, to: Moves) -> bool {
 }
 priv fn move_asset(mut x: Asset, to: Moves) -> bool {
     let whole = true
+    if move std.mem.take(mut x.thumbnail) is .Some(e) { let y = move e; let was = whole; whole = true; let n0 = moved(to, 5, y.at); if n0 == GONE { whole = false } else { y = ImageId { at: n0 } }; if whole { x.thumbnail = .Some(move y) }; whole = was }
     if move std.mem.take(mut x.khr_xmp_json_ld) is .Some(e) { let y = move e; if move_khr_xmp_json_ld_packet(mut y, to) { x.khr_xmp_json_ld = .Some(move y) } }
     whole
 }
