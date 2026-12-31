@@ -2,7 +2,7 @@ namespace needle_pixel_impostor
 
 priv fn key_of(c: [i64; 3], n: [i64; 3]) -> u64 { ((c[2] * n[1] + c[1]) * n[0] + c[0]).to_u64() }
 /// The sides of all full cells that no other full cell covers. uv: where the picture has the cell, or None if it's empty
-fn cells_surface(v: [f32], all: [[f32; 5]]) -> Option<gltf_edit.Surface> {
+fn cells_surface(v: [f32], all: [[f32; 5]]) -> Option<needle_look.Surface> {
     let n = [v[0].to_i64(), v[1].to_i64(), v[2].to_i64()]
     let full = Set.new<u64>()
     let list: Vec<[i64; 3]> = []
@@ -12,25 +12,26 @@ fn cells_surface(v: [f32], all: [[f32; 5]]) -> Option<gltf_edit.Surface> {
         let _ = full.insert(key_of(c, n))
         list.push(c)
     }
-    let s = gltf_edit.Surface.new()
+    let s = needle_look.Surface.new()
     for i in 0..all.len() { for f in 0..6u64 {
         let (c, inside) = (list[i], true)
-        for k in 0..3u64 { c[k] = c[k] + gltf_edit.SIDE[f][0][k].to_i64(); if c[k] < 0 || c[k] >= n[k] { inside = false } }
+        for k in 0..3u64 { c[k] = c[k] + needle_look.SIDE[f][0][k].to_i64(); if c[k] < 0 || c[k] >= n[k] { inside = false } }
         if inside && full.contains(key_of(c, n)) { continue }
         let first = s.count()
         for (x, y) in [(0.0f32 - 1.0, 0.0f32 - 1.0), (1.0, 0.0 - 1.0), (1.0, 1.0), (0.0 - 1.0, 1.0)] {
             let at = [0.0f32; 3]
             // from the corners of the grid, so that neighbours meet exactly
-            for k in 0..3u64 { let e = list[i][k].to_f32() + 0.5 + (gltf_edit.SIDE[f][0][k] + gltf_edit.SIDE[f][1][k] * x + gltf_edit.SIDE[f][2][k] * y) * 0.5; at[k] = v[5 + k] + e / v[k] * v[8 + k] }
-            s.corner(at, gltf_edit.SIDE[f][0], [all[i][3], all[i][4], 0.0, 0.0])
+            for k in 0..3u64 { let e = list[i][k].to_f32() + 0.5 + (needle_look.SIDE[f][0][k] + needle_look.SIDE[f][1][k] * x + needle_look.SIDE[f][2][k] * y) * 0.5; at[k] = v[5 + k] + e / v[k] * v[8 + k] }
+            s.corner(at, needle_look.SIDE[f][0], [all[i][3], all[i][4], 0.0, 0.0])
         }
         for k in [0u32, 1, 2, 0, 2, 3] { s.indices.push(first + k) }
     } }
     if s.indices.len() == 0 { .None } else { .Some(move s) }
 }
-/// All full cells from the pictures of a grid, as File.cells() gives them. None: the file doesn't have them inside
-fn full_cells(f: gltf_edit.File, textures: Vec<std.json.Value>, atlas: u64, index: Option<u64>, v: [f32]) -> Option<Vec<[f32; 5]>> {
-    let .Some(p) = f.picture(textures, match index { .Some(i) => i, .None => atlas }) else { return .None }
+/// All full cells from the pictures of a grid, as listed_cells() gives them. None: the file doesn't have them inside
+fn full_cells(f: needle_look.File, e: gltf.NeedlePixelImpostor, sparse: bool, v: [f32]) -> Option<Vec<[f32; 5]>> {
+    let .Some(t) = (if sparse { e.index_atlas } else { e.atlas }) else { return .None }
+    let .Some(p) = f.picture(t) else { return .None }
     let r: Vec<[f32; 5]> = []
     let (nx, ny, nz) = (v[0].to_u64(), v[1].to_u64(), v[2].to_u64())
     // a small file mustn't ask for billions of cells
@@ -38,7 +39,7 @@ fn full_cells(f: gltf_edit.File, textures: Vec<std.json.Value>, atlas: u64, inde
     let bits = v[13].to_u64()
     for y in 0..ny { for z in 0..nz { for x in 0..nx {
         let t = [0u64; 2]
-        if index is .Some(_) {
+        if sparse {
             let i = x + (z + y * nz) * nx
             let (w, b) = (p.word(bits, i / 32 * 2), (i % 32).to_u32())
             if (w >> b & 1u32) == 0u32 { continue }

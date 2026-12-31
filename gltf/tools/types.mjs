@@ -48,69 +48,66 @@ for (const t of m.types) {
 }
 p('')
 
-// ---- reading. x: the expression of a value, `ok` gets the result
-const lift = (v, x) => ({bool: () => `${x}.as_bool()`, number: () => `real_of(${x})`, int: () => v.signed ? `${x}.as_i64()` : `whole_of(${x})`, text: () => `${x}.as_str()`, json: () => `Option.Some(${x}${x === 'x' ? '.to_owned()' : '.clone()'})`,
-  id: () => v.kind === 'local' ? `whole_of(${x})` : `read_id_${snake(v.kind)}(${x})`, enum: () => `read_${snake(v.type)}(${x})`, array: () => `read_array_${v.n}(${x})`})[v.is]?.()
+// What Needle's effects read, and what they only make. A build with ALL = false (see all.blood) has readers and writers for these alone, and everything else stays the JSON that it is
+const READ = new Set([...m.extensions.map(e => e.ext ?? e).filter(k => k.startsWith('NEEDLE_') && k !== 'NEEDLE_look'), 'KHR_texture_basisu', 'EXT_texture_webp', 'EXT_texture_avif'])
+const MADE = new Set([...READ, 'NEEDLE_look', ...['transmission', 'ior', 'volume', 'clearcoat', 'dispersion', 'specular', 'unlit'].map(k => `KHR_materials_${k}`)])
+const rare = (t, k) => t.name === 'Gltf' && ['animations', 'cameras', 'images', 'skins'].includes(k)
+
+// ---- reading. A reader answers a value, and `why` says what's wrong with it. All of them have the same form, so that few functions do the work for all fields: this has to be small as WebAssembly
 const lists = new Map() // name of a reader for lists and maps -> its code
 const reader = v => {
-  if (!many(v)) return null
-  const inner = many(v.of) ? reader(v.of) : v.of.is === 'object' ? `read_${snake(v.of.type)}` : null, id = T(v).replace(/std\.json\.Value/g, 'json').replace(/\[f64; (\d+)\]/g, 'array$1').replace(/[^A-Za-z0-9]+/g, ' ').trim().split(' ').map(snake).join('_'), name = `read_${v.is}_${id}`
-  if (lists.has(name)) return name
-  const put = inner ? x => `try { r.push(${v.is === 'map' ? `(keys[i].clone(), ${inner}(${x})?)` : `${inner}(${x})?`}) } catch { Bad { why } => fail Bad { why: "/${v.is === 'map' ? '${keys[i]}' : '$i'}$why" } }`
-    : x => `match ${lift(v.of, x)} { .Some(y) => r.push(${v.is === 'map' ? '(keys[i].clone(), y)' : 'y'}), .None => fail Bad { why: "/${v.is === 'map' ? '${keys[i]}' : '$i'} has the wrong type" } }`
-  lists.set(name, v.is === 'map' ? [`priv fn ${name}(v: ${J}) -> ${T(v)} fails { Bad } {`, `    let .Object { keys, values } = v else { fail Bad { why: " has the wrong type" } }`, `    let r: ${T(v)} = []`, `    for i in 0..keys.len() { ${put('values[i]')} }`, '    r', '}']
-    : [`priv fn ${name}(v: ${J}) -> ${T(v)} fails { Bad } {`, `    let .List { items } = v else { fail Bad { why: " has the wrong type" } }`, `    let r: ${T(v)} = Vec.with_capacity(items.len())`, `    for i in 0..items.len() { ${put('items[i]')} }`, '    r', '}'])
+  if (!many(v)) return v.is === 'object' ? `read_${snake(v.type)}` : v.is === 'enum' ? `read_${snake(v.type)}` : v.is === 'array' ? `read_array_${v.n}` : v.is === 'id' && v.kind !== 'local' ? `read_id_${snake(v.kind)}` : {bool: 'read_bool', number: 'read_real', int: v.signed ? 'read_signed' : 'read_whole', id: 'read_whole', text: 'read_text', json: 'read_json'}[v.is]
+  const id = T(v).replace(/std\.json\.Value/g, 'json').replace(/\[f64; (\d+)\]/g, 'array$1').replace(/[^A-Za-z0-9]+/g, ' ').trim().split(' ').map(snake).join('_'), name = `read_${v.is}_${id}`
+  if (!lists.has(name)) lists.set(name, `priv fn ${name}(v: ${J}, mut why: str) -> ${T(v)} { read_${v.is}(v, mut why, ${reader(v.of)}) }`)
   return name
 }
-for (const k of KINDS) p(`priv fn read_id_${snake(k)}(v: ${J}) -> Option<${k}Id> { match whole_of(v) { .Some(at) => .Some(${k}Id { at }), .None => .None } }`)
-for (const e of m.enums) p(`priv fn read_${snake(e.name)}(v: ${J}) -> Option<${e.name}> { match ${e.number ? 'whole_of(v)' : 'v.as_str()'} { .Some(x) => .Some(${e.name}.from_${e.number ? 'number' : 'name'}(x)), .None => .None } }`)
+for (const k of KINDS) p(`priv fn read_id_${snake(k)}(v: ${J}, mut why: str) -> ${k}Id { ${k}Id { at: read_whole(v, mut why) } }`)
+for (const e of m.enums) p(`priv fn read_${snake(e.name)}(v: ${J}, mut why: str) -> ${e.name} { ${e.name}.from_${e.number ? 'number(read_whole' : 'name(read_text'}(v, mut why)) }`)
 for (const n of [...new Set(m.types.flatMap(t => t.fields.flatMap(f => { const r = []; for (let v = f.value; v; v = v.of) if (v.is === 'array') r.push(v.n); return r })))]) {
-  p(`priv fn read_array_${n}(v: ${J}) -> Option<[f64; ${n}]> {`, `    if v.len() != ${n} { return .None }`, `    let r = [0.0f64; ${n}]`, `    for i in 0..${n}u64 { match v.at_view(i) { .Some(x) => match real_of(x) { .Some(f) => r[i] = f, .None => return .None }, .None => return .None } }`, '    .Some(r)', '}')
+  p(`priv fn read_array_${n}(v: ${J}, mut why: str) -> [f64; ${n}] { let r = [0.0f64; ${n}]; read_reals(v, mut why, mut r); r }`)
 }
 for (const t of m.types) {
-  const need = t.fields.filter(f => f.required), F = `read_${snake(t.name)}`
-  p(`priv fn ${F}(v: ${J}) -> ${t.name} fails { Bad } {`, `    let .Object { keys, values } = v else { fail Bad { why: " has the wrong type" } }`, `    let r = ${empty(t.name)}`)
+  const need = t.fields.filter(f => f.required)
+  p(`priv fn read_${snake(t.name)}(v: ${J}, mut why: str) -> ${t.name} {`, `    let r = ${empty(t.name)}`, `    let .Object { keys, values } = v else { why = " has the wrong type"; return r }`)
   if (need.length) p(`    let there = 0u64`)
   p('    for i in 0..keys.len() {', '        let (k, x): (view str, view std.json.Value) = (keys[i], values[i])')
-  let first = true
-  const branch = (key, body) => { p(`        ${first ? '' : 'else '}if k == ${q(key)} { ${body} }`); first = false }
   for (const f of t.fields) {
-    const got = f.required ? ` there = there | ${2 ** need.indexOf(f)};` : '', set = y => `r.${f.name} = ${plain(f) ? y : `.Some(${y})`};${got} continue`
-    const sub = f.value.is === 'object' ? `read_${snake(f.value.type)}` : reader(f.value)
+    const got = f.required ? `there = there | ${2 ** need.indexOf(f)}; ` : '', a = `mut r.${f.name}, x, ${reader(f.value)}`
     // what isn't required and can't be read stays as it is
-    branch(f.key, sub ? (f.required || t.name === 'Gltf' ? `try { ${set(`${sub}(x)?`)} } catch { Bad { why } => fail Bad { why: "/${f.key}$why" } }` : `try { ${set(`${sub}(x)?`)} } catch { Bad { .. } => {} }`) : `if ${lift(f.value, 'x')} is .Some(y) { ${set('y')} }`)
+    p(`        if ${rare(t, f.key) ? 'ALL && ' : ''}k == ${q(f.key)} ${(f.required || t.name === 'Gltf') && (many(f.value) || f.value.is === 'object') ? `{ if !need(${a}, ${q(f.key)}, mut why) { return r }; ${got}continue }` : `&& ${plain(f) ? 'take' : 'take_some'}(${a}) { ${got}continue }`}`)
   }
-  p(`        ${first ? '' : 'else '}if k == "extensions" { if x is .Object { keys: names, values: all } {`, `            for j in 0..names.len() {`, `                let (n, e): (view str, view std.json.Value) = (names[j], all[j])`)
-  for (const e of t.extensions) p(`                if n == ${q(e.ext)} { try { r.${e.name} = .Some(read_${snake(e.type)}(e)?); continue } catch { Bad { .. } => {} } }`)
-  p(`                r.more.push(Extra { place: .Extension, name: n.to_owned(), value: e.to_owned() })`, '            }', '            continue', '        } }', '        r.more.push(Extra { place: .Key, name: k.to_owned(), value: x.to_owned() })', '    }')
-  if (need.length) { const all = 2 ** need.length - 1; p(`    if there != ${all} { ${need.map((f, i) => `if there & ${2 ** i} == 0 { fail Bad { why: "/${f.key} is missing or has the wrong type" } }`).join('; ')} }`) }
+  p(`        if k == "extensions" { if x is .Object { keys: names, values: all } {`, `            for j in 0..names.len() {`)
+  if (t.extensions.length) p(`                let (n, e): (view str, view std.json.Value) = (names[j], all[j])`)
+  for (const e of t.extensions) p(`                if ${READ.has(e.ext) ? '' : 'ALL && '}n == ${q(e.ext)} && take_some(mut r.${e.name}, e, read_${snake(e.type)}) { continue }`)
+  p('                r.more.push(kept(.Extension, x, j))', '            }', '            continue', '        } }', '        r.more.push(kept(.Key, v, i))', '    }')
+  if (need.length) p(`    missing(there, [${need.map(f => q(f.key)).join(', ')}], mut why)`)
   p('    r', '}')
 }
-for (const l of lists.values()) p(...l)
+p(...lists.values())
 
 // ---- writing
 let depth = 0
 const put = (v, x) => {
-  const d = depth++, r = ({bool: () => `o.push_str(if ${x} { "true" } else { "false" })`, number: () => `put_real(mut o, ${x})`, int: () => `o.push_str("\${${x}}")`, text: () => `quoted(mut o, ${x})`, json: () => `o.push_str(${x}.encode())`,
-    id: () => v.kind === 'local' ? `o.push_u64(${x})` : `o.push_u64(${x}.at)`, enum: () => enums.get(v.type).number ? `o.push_u64(${x}.number())` : `quoted(mut o, ${x}.name())`, object: () => `put_${snake(v.type)}(mut o, ${x})`,
-    array: () => `put_reals(mut o, ${x})`, list: () => `o.push_str("["); for i${d} in 0..${x}.len() { if i${d} > 0 { o.push_str(",") }; ${put(v.of, `${x}[i${d}]`)} }; o.push_str("]")`,
-    map: () => `o.push_str("{"); for i${d} in 0..${x}.len() { if i${d} > 0 { o.push_str(",") }; quoted(mut o, ${x}[i${d}].0); o.push_str(":"); ${put(v.of, `${x}[i${d}].1`)} }; o.push_str("}")`})[v.is]()
+  const d = depth++, r = ({bool: () => `put(mut o, if ${x} { "true" } else { "false" })`, number: () => `put_real(mut o, ${x})`, int: () => v.signed ? `o.push_str("\${${x}}")` : `put_whole(mut o, ${x})`, text: () => `quoted(mut o, ${x})`, json: () => `put(mut o, ${x}.encode())`,
+    id: () => v.kind === 'local' ? `put_whole(mut o, ${x})` : `put_whole(mut o, ${x}.at)`, enum: () => enums.get(v.type).number ? `put_whole(mut o, ${x}.number())` : `quoted(mut o, ${x}.name())`, object: () => `put_${snake(v.type)}(mut o, ${x})`,
+    array: () => `put_reals(mut o, ${x})`, list: () => `put(mut o, "["); for i${d} in 0..${x}.len() { if i${d} > 0 { put(mut o, ",") }; ${put(v.of, `${x}[i${d}]`)} }; put(mut o, "]")`,
+    map: () => `put(mut o, "{"); for i${d} in 0..${x}.len() { if i${d} > 0 { put(mut o, ",") }; quoted(mut o, ${x}[i${d}].0); put(mut o, ":"); ${put(v.of, `${x}[i${d}].1`)} }; put(mut o, "}")`})[v.is]()
   depth--; return r
 }
 for (const t of m.types) {
-  p(`priv fn put_${snake(t.name)}(mut o: std.bytes.Bytes, x: ${t.name}) {`, '    o.push_str("{")', '    let n = o.len()')
+  p(`priv fn put_${snake(t.name)}(mut o: std.bytes.Bytes, x: ${t.name}) {`, '    put(mut o, "{")', '    let n = o.len()')
   for (const f of t.fields) {
     const key = `key(mut o, n, ${q(f.key)}); `, a = `x.${f.name}`
     if (!plain(f)) { p(`    if ${a} is .Some(y) { ${key}${put(f.value, 'y')} }`); continue }
     const cond = f.required && !many(f.value) ? null : many(f.value) ? `${a}.len() > 0` : f.value.is === 'bool' ? (f.default ? `!${a}` : a) : f.value.is === 'text' && f.default === undefined ? `${a}.len() > 0` : `${a} != ${literal(f.value, f.default)}`
-    p(cond ? `    if ${cond} { ${key}${put(f.value, a)} }` : `    ${key}${put(f.value, a)}`)
+    p(cond ? `    if ${rare(t, f.key) ? 'ALL && ' : ''}${cond} { ${key}${put(f.value, a)} }` : `    ${key}${put(f.value, a)}`)
   }
   if (t.extensions.length) {
     p('    let at = open_extensions(mut o, n, x.more)')
-    for (const e of t.extensions) p(`    if x.${e.name} is .Some(y) { extension_key(mut o, n, mut at, ${q(e.ext)}); put_${snake(e.type)}(mut o, y) }`)
-    p('    if at != 0 { o.push_str("}") }')
-  } else p('    if open_extensions(mut o, n, x.more) != 0 { o.push_str("}") }')
-  p('    put_rest(mut o, n, x.more)', '    o.push_str("}")', '}')
+    for (const e of t.extensions) { const w = `if x.${e.name} is .Some(y) { extension_key(mut o, n, mut at, ${q(e.ext)}); put_${snake(e.type)}(mut o, y) }`; p(`    ${MADE.has(e.ext) ? w : `if ALL { ${w} }`}`) }
+    p('    if at != 0 { put(mut o, "}") }')
+  } else p('    if open_extensions(mut o, n, x.more) != 0 { put(mut o, "}") }')
+  p('    put_rest(mut o, n, x.more)', '    put(mut o, "}")', '}')
 }
 
 // ---- what points where

@@ -113,3 +113,34 @@ pub fn Gltf.add_indices(mut g: Gltf, values: [u32]) -> AccessorId {
     g.accessors.push(Accessor { buffer_view: .Some(v), component_type: if small { .U16 } else { .U32 }, count: values.len(), kind: .Scalar })
     AccessorId { at: g.accessors.len() - 1 }
 }
+/// Adds the corners and triangles of a part of a mesh. `words` has all numbers of one corner after the other, as `parts` says, with joints as two whole numbers in each word.
+/// low, high: the box around it, which can be larger if a shader moves it
+@overflow(wrap)
+pub fn Gltf.add_part(mut g: Gltf, words: [u32], parts: [(str, ElementType)], low: [f32; 3], high: [f32; 3], indices: [u32], material: MaterialId) -> Primitive {
+    let r = Primitive { material: .Some(material) }
+    let data = std.bytes.Bytes.with_capacity(words.len() * 4)
+    for x in words { data.push_u32_le(x) }
+    let v = g.add_view(data.view_of(), .Some(.Vertices))
+    let made: Vec<Accessor> = []
+    let stride = 0u64
+    for (name, kind) in parts {
+        let a = Accessor { buffer_view: .Some(v), byte_offset: stride, component_type: if name.starts_with("JOINTS_") { .U16 } else { .F32 }, count: 0, kind: kind.clone() }
+        if name == "POSITION" { a.min = [x.to_f64() for x in low]; a.max = [x.to_f64() for x in high] }
+        stride += a.element()
+        r.attributes.push((name.clone(), AccessorId { at: g.accessors.len() + made.len() }))
+        made.push(move a)
+    }
+    g.buffer_views[v.at].byte_stride = .Some(stride)
+    for a in move made { let x = move a; x.count = words.len() * 4 / std.num.max(stride, 1); g.accessors.push(move x) }
+    r.indices = .Some(g.add_indices(indices))
+    r
+}
+/// The accessor of an attribute
+pub fn Primitive.attribute(p: Primitive, name: str) -> Option<AccessorId> { for (k, i) in p.attributes { if k == name { return .Some(i) } }; .None }
+/// The image of a texture, whatever format it's in. One that needs an extension comes before the one for everybody
+pub fn Texture.picture(t: Texture) -> Option<ImageId> {
+    if t.khr_texture_basisu is .Some(x) { if x.source is .Some(i) { return .Some(i) } }
+    if t.ext_texture_avif is .Some(x) { if x.source is .Some(i) { return .Some(i) } }
+    if t.ext_texture_webp is .Some(x) { if x.source is .Some(i) { return .Some(i) } }
+    t.source
+}

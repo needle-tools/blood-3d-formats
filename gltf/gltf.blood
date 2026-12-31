@@ -19,29 +19,60 @@ pub fn extra(more: Vec<Extra>, place: Place, name: str) -> Option<view std.json.
 
 // ---- numbers and text of JSON
 
+const WRONG: str = " has the wrong type"
 /// Whole numbers can be written as 9.0
-priv fn whole_of(v: std.json.Value) -> Option<u64> { match v.as_f64() { .Some(f) => if f >= 0.0 && f < 9007199254740992.0 && f == f.floor() { .Some(f.to_u64()) } else { .None }, .None => .None } }
-priv fn real_of(v: std.json.Value) -> Option<f64> { match v.as_f64() { .Some(f) => if f.abs() < f64.INFINITY { .Some(f) } else { .None }, .None => .None } }
-priv fn quoted(mut o: std.bytes.Bytes, s: str) { o.push_str(std.json.encode(s)) }
+@inline(never) priv fn read_whole(v: std.json.Value, mut why: str) -> u64 { let f = v.as_f64() ?? -1.0; if f >= 0.0 && f < 9007199254740992.0 && f == f.floor() { f.to_u64() } else { why = WRONG; 0 } }
+@inline(never) priv fn read_real(v: std.json.Value, mut why: str) -> f64 { let f = v.as_f64() ?? f64.INFINITY; if f.abs() < f64.INFINITY { f } else { why = WRONG; 0.0 } }
+@inline(never) priv fn read_signed(v: std.json.Value, mut why: str) -> i64 { match v.as_i64() { .Some(x) => x, .None => { why = WRONG; 0 } } }
+@inline(never) priv fn read_bool(v: std.json.Value, mut why: str) -> bool { match v.as_bool() { .Some(x) => x, .None => { why = WRONG; false } } }
+@inline(never) priv fn read_text(v: std.json.Value, mut why: str) -> str { match v.as_str() { .Some(x) => x, .None => { why = WRONG; "" } } }
+priv fn read_json(v: std.json.Value, mut why: str) -> std.json.Value { v.clone() }
+@inline(never) priv fn read_reals(v: std.json.Value, mut why: str, mut to: [f64]) {
+    if v.len() != to.len() { why = WRONG; return }
+    for i in 0..to.len() { if v.at_view(i) is .Some(x) { to[i] = read_real(x, mut why) } }
+}
+priv fn read_list<T>(v: std.json.Value, mut why: str, read: fn(std.json.Value, mut str) -> T) -> Vec<T> {
+    let r: Vec<T> = []
+    let .List { items } = v else { why = WRONG; return r }
+    for i in 0..items.len() { r.push(read(items[i], mut why)); if why.len() > 0 { why = "/$i$why"; return r } }
+    r
+}
+priv fn read_map<T>(v: std.json.Value, mut why: str, read: fn(std.json.Value, mut str) -> T) -> Vec<(str, T)> {
+    let r: Vec<(str, T)> = []
+    let .Object { keys, values } = v else { why = WRONG; return r }
+    for i in 0..keys.len() { r.push((keys[i].clone(), read(values[i], mut why))); if why.len() > 0 { why = "/${keys[i]}$why"; return r } }
+    r
+}
+/// Sets a field if its value can be read
+@inline(never) priv fn take<T>(mut to: T, v: std.json.Value, read: fn(std.json.Value, mut str) -> T) -> bool { let why = ""; let x = read(v, mut why); if why.len() > 0 { return false }; to = move x; true }
+@inline(never) priv fn take_some<T>(mut to: Option<T>, v: std.json.Value, read: fn(std.json.Value, mut str) -> T) -> bool { let why = ""; let x = read(v, mut why); if why.len() > 0 { return false }; to = .Some(move x); true }
+/// The same for one that has to be right
+@inline(never) priv fn need<T>(mut to: T, v: std.json.Value, read: fn(std.json.Value, mut str) -> T, name: str, mut why: str) -> bool { to = read(v, mut why); if why.len() > 0 { why = "/$name$why"; return false }; true }
+/// there: a bit for each of these keys that was read
+@inline(never) priv fn missing(there: u64, names: [str], mut why: str) { for i in 0..names.len() { if there >> i.to_u32() & 1 == 0 { why = "/${names[i]} is missing or has the wrong type"; return } } }
+@inline(never) priv fn quoted(mut o: std.bytes.Bytes, s: str) { o.push_str(std.json.encode(s)) }
+@inline(never) priv fn put(mut o: std.bytes.Bytes, s: str) { o.push_str(s) }
+@inline(never) priv fn put_whole(mut o: std.bytes.Bytes, x: u64) { o.push_str("$x") }
+@inline(never) priv fn kept(place: Place, v: std.json.Value, i: u64) -> Extra { if v is .Object { keys, values } { Extra { place, name: keys[i].clone(), value: values[i].clone() } } else { Extra { place, name: "", value: .Null } } }
 /// JSON has no NaN and no infinity. They become 0
-priv fn put_real(mut o: std.bytes.Bytes, x: f64) {
+@inline(never) priv fn put_real(mut o: std.bytes.Bytes, x: f64) {
     if !(x.abs() < f64.INFINITY) { o.push_str("0") } else if x == x.floor() && x.abs() < 1e15 { let n = x.to_i64(); o.push_str("$n") } else { o.push_str("$x") }
 }
-priv fn put_reals(mut o: std.bytes.Bytes, x: [f64]) { o.push_str("["); for i in 0..x.len() { if i > 0 { o.push_str(",") }; put_real(mut o, x[i]) }; o.push_str("]") }
+@inline(never) priv fn put_reals(mut o: std.bytes.Bytes, x: [f64]) { o.push_str("["); for i in 0..x.len() { if i > 0 { o.push_str(",") }; put_real(mut o, x[i]) }; o.push_str("]") }
 /// The next key of an object that began at `n`
-priv fn key(mut o: std.bytes.Bytes, n: u64, name: str) { if o.len() != n { o.push_str(",") }; o.push_str("\""); o.push_str(name); o.push_str("\":") }
+@inline(never) priv fn key(mut o: std.bytes.Bytes, n: u64, name: str) { if o.len() != n { o.push_str(",") }; o.push_str("\""); o.push_str(name); o.push_str("\":") }
 /// Writes the extensions that have no type. Answers where the inside of "extensions" begins, or 0 if there are none
-priv fn open_extensions(mut o: std.bytes.Bytes, n: u64, more: Vec<Extra>) -> u64 {
+@inline(never) priv fn open_extensions(mut o: std.bytes.Bytes, n: u64, more: Vec<Extra>) -> u64 {
     let at = 0u64
     for e in more { if e.place == .Extension { extension_key(mut o, n, mut at, e.name); o.push_str(e.value.encode()) } }
     at
 }
-priv fn extension_key(mut o: std.bytes.Bytes, n: u64, mut at: u64, name: str) {
+@inline(never) priv fn extension_key(mut o: std.bytes.Bytes, n: u64, mut at: u64, name: str) {
     if at == 0 { key(mut o, n, "extensions"); o.push_str("{"); at = o.len() } else { o.push_str(",") }
     quoted(mut o, name)
     o.push_str(":")
 }
-priv fn put_rest(mut o: std.bytes.Bytes, n: u64, more: Vec<Extra>) { for e in more { if e.place == .Key { if o.len() != n { o.push_str(",") }; quoted(mut o, e.name); o.push_str(":"); o.push_str(e.value.encode()) } } }
+@inline(never) priv fn put_rest(mut o: std.bytes.Bytes, n: u64, more: Vec<Extra>) { for e in more { if e.place == .Key { if o.len() != n { o.push_str(",") }; quoted(mut o, e.name); o.push_str(":"); o.push_str(e.value.encode()) } } }
 
 // ---- files
 
@@ -113,7 +144,10 @@ pub fn mime_of(d: [u8]) -> str {
 /// The document of a file alone, without its data: buffers and buffer views stay as the file has them
 pub fn read(json: [u8]) -> Gltf fails { Bad } {
     let doc = try { std.json.Value.parse_bytes(json)? } catch { std.json.Bad { .. } => { fail Bad { why: "the JSON can't be read" } } }
-    read_gltf(doc)?
+    let why = ""
+    let g = read_gltf(doc, mut why)
+    if why.len() > 0 { fail Bad { why } }
+    g
 }
 /// The document as JSON
 pub fn Gltf.json(g: Gltf) -> str { let o = std.bytes.Bytes.with_capacity(65536); put_gltf(mut o, g); str.from_utf8_lossy(o.view_of()) }

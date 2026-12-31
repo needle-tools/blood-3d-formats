@@ -76,7 +76,7 @@ priv struct Sort { planes: bool, blend: bool, shown: u32, smooth: u32, steps: u6
 priv const CUTOUT: u32 = 0
 priv const DITHERED: u32 = 1
 priv const BLENDED: u32 = 2
-priv fn Sort.text(s: Sort) -> gltf_edit.Text {
+priv fn Sort.text(s: Sort) -> needle_look.Text {
     let density = if s.blend && s.shown == BLENDED && s.steps < 32 { "select(${s.steps.to_f64() / 32.0},${s.steps.to_f64() / 16.0},v==0u)" } else if s.facing && s.steps == 16 { "select(2.,1.,z.ok>.5)" } else { "${s.steps.to_f64() / 8.0}" }
     // the picture that looks at the surface most directly shows it best. Another one only takes over where it has something nearer
     let keep = if s.facing && s.smooth == 0u32 { "let un=min(texel,(e.z+2./65535.)/max(abs(x.y),1e-10));if(z.ok<.5||t+un<close){close=t-un;z.uv=e.xy;z.f=f;}" } else { "z.uv=e.xy;z.f=f;" }
@@ -88,97 +88,82 @@ priv fn Sort.text(s: Sort) -> gltf_edit.Text {
     let mix = if s.smooth == 0u32 { "" } else { MIX.replace("WHERE", (if s.planes { WHERE_FLAT } else { WHERE_DEEP }).replace("ANGLE", if s.smooth == 2u32 { "l*l" } else { "abs(l)" })) }
     let open = "var a=saturate(s.c.a);${if s.fresnel { "a+=(1.-a)*pow(1.-saturate(abs(dot(w300,normalize(F.eye.xyz-w302)))),5.);" } else { "" }}"
     if s.shown == CUTOUT { open = "" } else if s.shown == BLENDED { open.push("w3=a;") } else { open.push("w3=select(0.,1.,fract(52.9829189*fract(dot(floor(i.pos.xy),vec2f(.06711056,.00583715))))<a);") }
-    gltf_edit.Text {
-        vertex: gltf_edit.CUBE.replace("STRIDE", "57"), helpers: gltf_edit.NODE.clone(), reads: "$SIDES$find$look$mix",
+    needle_look.Text {
+        vertex: needle_look.CUBE.replace("STRIDE", "57"), helpers: needle_look.NODE.clone(), reads: "$SIDES$find$look$mix",
         pixel: FOUND.replace("fb_find", name).replace("SHOWN", if s.smooth == 0u32 { "fb_look(z.uv,z.f,p)" } else { "fb_mix(z,o,r,h,q,p)" }).replace("OPEN", open).replace("TURN", if s.planes { "" } else { "*select(1.,-1.,dot(n,ray)>0.)" }),
         sets: [(0, 3), (3, 1), (4, 3), (8, 1), (9, 1), (11, 1), (materialx.NORMAL_WORD, 3), (materialx.PLACE_WORD, 3)], moves: false
     }
 }
 
 /// The same colours on the surface itself. i.uv: the place in the pictures, the box and the side
-priv fn Sort.surface(s: Sort) -> gltf_edit.Text {
+priv fn Sort.surface(s: Sort) -> needle_look.Text {
     let look = LOOK.replace("COVER", if s.planes || s.blend { "o.a" } else { "min(o.a,b.a)" }).replace("NORMAL", if s.planes { "textureLoad(t1,vec2i(uv*num(p)),0).rg" } else { "textureSampleLevel(t1,s1,uv,0.).rg/c" }).replace("ALPHA", if s.planes { "b.a" } else { "b.a/c" })
     let open = "var a=saturate(s.c.a);${if s.fresnel { "a+=(1.-a)*pow(1.-saturate(abs(dot(w300,normalize(F.eye.xyz-i.world)))),5.);" } else { "" }}w3=a;"
     if s.shown == CUTOUT { open = if s.planes { "w3=select(0.,1.,s.c.a>=num(p+2u)&&textureSampleLevel(t2,s2,i.uv.xy,0.).a>0.);" } else { "w3=1.;" } }
     let turn = if s.planes { "" } else { "*select(1.,-1.,dot(s.n,fb_side(f).n)<0.)" }
-    gltf_edit.Text {
-        helpers: gltf_edit.NODE.clone(), reads: "$SIDES$look",
+    needle_look.Text {
+        helpers: needle_look.NODE.clone(), reads: "$SIDES$look",
         pixel: "let f=u32(i.uv.w+.5);let q=p+24u+u32(i.uv.z+.5)*57u;let s=fb_look(i.uv.xy,f,p);let A=mat3x3f(num3(q+6u),num3(q+9u),num3(q+12u));w300=fc_out(fc_node(i.id.z),A*s.n)$turn;w0=s.c.rgb;w4=s.e*num(p+3u);w11=s.o.x;w9=s.o.y;w8=s.o.z;$open\n",
         sets: [(0, 3), (3, 1), (4, 3), (8, 1), (9, 1), (11, 1), (materialx.NORMAL_WORD, 3)], moves: false
     }
 }
 
 /// What a file says about one. None: this version, or this part of it, isn't known
-priv fn boxes_of(e: std.json.Value) -> Option<(Vec<f32>, Sort)> {
-    let (size, padding, steps, cut, many) = (gltf_edit.whole(e, "atlasResolution") ?? 0, gltf_edit.whole(e, "padding") ?? 0, gltf_edit.whole(e, "raySteps") ?? 16, gltf_edit.real(e, "alphaCutoff") ?? 0.5, gltf_edit.length(e, "boxes"))
-    if gltf_edit.whole(e, "version") != .Some(1) || size < 32 || size > 8192 || padding < 1 || padding > 16 || steps != 8 && steps != 16 && steps != 32 || !(cut > 0.0 && cut < 1.0) || many == 0 || many > 64 { return .None }
-    let blend = gltf_edit.text(e, "alphaMode") == "blend"
-    let shown = match gltf_edit.text(e, "transparency") { "cutout" => CUTOUT, "dithered" => DITHERED, "blended" => BLENDED, _ => if blend { BLENDED } else { CUTOUT } }
-    let smooth: u32 = match gltf_edit.text(e, "interpolation") { "linear" => 1, "smooth" => 2, _ => 0 }
-    let v: Vec<f32> = [size.to_f32(), steps.to_f32(), if shown == CUTOUT { cut.to_f32() } else { 1.0 / 255.0 }, (gltf_edit.real(e, "emissiveStrength") ?? 1.0).max(1.0).to_f32()]
-    while v.len() < gltf_edit.HEAD { v.push(0.0) }
+priv fn boxes_of(e: gltf.NeedleBoxImpostor) -> Option<(Vec<f32>, Sort)> {
+    let (size, padding, steps, cut) = (e.atlas_resolution ?? 0, e.padding ?? 0, e.ray_steps ?? 16, e.alpha_cutoff ?? 0.5)
+    if e.version != .Some(1) || size < 32 || size > 8192 || padding < 1 || padding > 16 || steps != 8 && steps != 16 && steps != 32 || !(cut > 0.0 && cut < 1.0) || e.boxes.len() == 0 || e.boxes.len() > 64 { return .None }
+    let blend = e.alpha_mode == "blend"
+    let shown = match e.transparency { "cutout" => CUTOUT, "dithered" => DITHERED, "blended" => BLENDED, _ => if blend { BLENDED } else { CUTOUT } }
+    let smooth: u32 = match e.interpolation { "linear" => 1, "smooth" => 2, _ => 0 }
+    let v: Vec<f32> = [size.to_f32(), steps.to_f32(), if shown == CUTOUT { cut.to_f32() } else { 1.0 / 255.0 }, (e.emissive_strength ?? 1.0).max(1.0).to_f32()]
+    while v.len() < needle_look.HEAD { v.push(0.0) }
     let flat = true
-    for i in 0..many {
-        let .Some(b) = gltf_edit.item(e, "boxes", i) else { return .None }
-        let (.Some(center), .Some(half)) = (gltf_edit.floats(b, "center", 3), gltf_edit.floats(b, "halfSize", 3)) else { return .None }
-        if !(half[0] > 0.0 && half[1] > 0.0 && half[2] > 0.0) || gltf_edit.length(b, "axes") != 3 || gltf_edit.length(b, "views") != 6 { return .None }
-        gltf_edit.put(mut v, center)
-        gltf_edit.put(mut v, half)
-        for k in 0..3u64 { for j in 0..3u64 { let .Some(a) = gltf_edit.item(b, "axes", k) else { return .None }; let .Some(x) = a.at_view(j) else { return .None }; v.push((x.as_f64() ?? 0.0).to_f32()) } }
-        for k in 0..6u64 {
-            let .Some(a) = gltf_edit.item(b, "views", k) else { return .None }
-            let r = [0.0f32; 4]
-            for j in 0..4u64 { let .Some(x) = a.at_view(j) else { return .None }; r[j] = (x.as_f64() ?? 0.0).to_f32() }
-            let (s, d) = (size.to_f32(), padding.to_f32())
+    for b in e.boxes {
+        let (.Some(center), .Some(half)) = (b.center, b.half_size) else { return .None }
+        if !(half[0] > 0.0 && half[1] > 0.0 && half[2] > 0.0) || b.axes.len() != 3 || b.views.len() != 6 { return .None }
+        for x in [center, half, b.axes[0], b.axes[1], b.axes[2]] { needle_look.put(mut v, needle_look.narrow(x)) }
+        for x in b.views {
+            let (r, s, d) = (needle_look.narrow(x), size.to_f32(), padding.to_f32())
             if !(r[0] >= 0.0 && r[1] >= 0.0 && r[2] > d * 2.0 && r[3] > d * 2.0 && r[0] + r[2] <= s && r[1] + r[3] <= s) { return .None }
-            gltf_edit.put(mut v, [(r[0] + d) / s, (r[1] + d) / s, (r[2] - d * 2.0) / s, (r[3] - d * 2.0) / s])
+            needle_look.put(mut v, [(r[0] + d) / s, (r[1] + d) / s, (r[2] - d * 2.0) / s, (r[3] - d * 2.0) / s])
         }
-        let planes = gltf_edit.floats(b, "planes", 6)
-        let errors = gltf_edit.floats(b, "planeErrors", 6)
-        match errors { .Some(x) => { for k in x { if k > 2.0 / 255.0 { flat = false } } }, .None => { flat = false } }
-        if planes is .None { flat = false }
-        match planes { .Some(x) => gltf_edit.put(mut v, x), .None => gltf_edit.put(mut v, [0.5f32; 6]) }
-        match gltf_edit.floats(b, "depthBounds", 12) { .Some(x) => { for k in x { v.push(k / 65535.0) } }, .None => { for _k in 0..6u64 { gltf_edit.put(mut v, [0.0f32, 1.0]) } } }
+        for x in b.plane_errors ?? [1.0; 6] { if x > 2.0 / 255.0 { flat = false } }
+        if b.planes is .None { flat = false }
+        needle_look.put(mut v, needle_look.narrow(b.planes ?? [0.5; 6]))
+        match b.depth_bounds { .Some(x) => { for k in x { v.push(k.to_f32() / 65535.0) } }, .None => { for _k in 0..6u64 { needle_look.put(mut v, [0.0f32, 1.0]) } } }
     }
-    let planes = match gltf_edit.text(e, "depthMode") { "projection" => true, "depth" => false, _ => flat }
-    let fresnel = match e.get_view("fresnelOpacity") { .Some(x) => x.as_bool() ?? false, .None => false }
-    .Some((move v, Sort { planes, blend, shown, smooth, steps, fresnel: fresnel && shown != CUTOUT, facing: !blend && gltf_edit.text(e, "alphaMode") != "mask" }))
+    let planes = match e.depth_mode { "projection" => true, "depth" => false, _ => flat }
+    .Some((move v, Sort { planes, blend, shown, smooth, steps, fresnel: (e.fresnel_opacity ?? false) && shown != CUTOUT, facing: !blend && e.alpha_mode != "mask" }))
 }
 
 /// Gives the parts of the meshes that are such boxes a cube for each of them. What isn't known stays the mesh that the file has instead
-pub fn open(mut f: gltf_edit.File) {
-    let (l, b, buffer, used) = (f.lists(), Vec.new<u8>(), f.bins.len(), false)
-    let (textures, samplers) = (gltf_edit.all(f.doc, "textures"), gltf_edit.all(f.doc, "samplers"))
-    for i in 0..l.meshes.len() {
-        let parts = gltf_edit.all(l.meshes[i], "primitives")
-        let mine = false
+pub fn open(mut f: needle_look.File) {
+    for i in 0..f.g.meshes.len() {
+        let (parts, surfaces, mine): (Vec<gltf.Primitive>, Vec<gltf.Primitive>, bool) = (std.mem.take(mut f.g.meshes[i].primitives), [], false)
         for k in 0..parts.len() {
-            let .Some(e) = gltf_edit.extension(parts[k], BOX) else { continue }
-            let maps: Vec<u64> = []
-            if e.get_view("textures") is .Some(t) { for n in ["baseColor", "normalDepth", "orm", "emissive"] { if f.clear(mut textures, mut samplers, t, n) is .Some(x) { maps.push(x) } } }
+            let .Some(e) = parts[k].needle_box_impostor else { if needle_look.damaged(parts[k].more, BOX) { f.g.notes.push("$BOX: a version or a mode that isn't known, so its plain mesh is shown") }; continue }
+            let maps: Vec<gltf.TextureInfo> = []
+            for n in ["baseColor", "normalDepth", "orm", "emissive"] { for (name, t) in e.textures { if name == n { if f.exact(.Some(t.clone())) is .Some(x) { maps.push(move x) } } } }
             let known = boxes_of(e)
             if maps.len() != 4 { known = .None }
-            let .Some((numbers, how)) = move known else { f.notes.push("$BOX: a version or a mode that isn't known, so its plain mesh is shown"); continue }
-            let slots = ",\"texture0\":{\"index\":${maps[0]},\"exact\":true},\"texture1\":{\"index\":${maps[1]},\"exact\":true},\"texture2\":{\"index\":${maps[2]},\"exact\":true},\"texture4\":{\"index\":${maps[3]}}"
-            let surface = boxes_surface(f, textures, maps, numbers, STRIDE, how.planes, how.shown != CUTOUT)
-            let stands = if surface is .Some(_) { "\"stands\":${gltf_edit.WITHOUT_RAYS}," } else { "" }
-            let material = l.materials.len()
-            l.materials.push(gltf_edit.parsed("{\"name\":\"box impostor\",\"alphaMode\":\"${if how.shown == BLENDED { "BLEND" } else { "MASK" }}\",\"pbrMetallicRoughness\":{},\"emissiveFactor\":[1,1,1],\"extensions\":{\"NEEDLE_look\":{$stands\"look\":${f.look(how.text().graph())},\"across\":4,\"numbers\":${gltf_edit.numbers_of(numbers)}$slots}}}"))
-            parts[k] = gltf_edit.cubes(mut l, mut b, buffer, numbers, STRIDE, material)
+            let .Some((numbers, how)) = move known else { f.g.notes.push("$BOX: a version or a mode that isn't known, so its plain mesh is shown"); continue }
+            let surface = boxes_surface(f, maps, numbers, STRIDE, how.planes, how.shown != CUTOUT)
+            // light can be compressed
+            maps[3].more = []
+            let look = gltf.NeedleLook { stands: if surface.is_some() { needle_look.WITHOUT_RAYS } else { 0 }, numbers: needle_look.wide(numbers), texture0: .Some(maps[0].clone()), texture1: .Some(maps[1].clone()), texture2: .Some(maps[2].clone()), texture4: .Some(maps[3].clone()) }
+            let base = gltf.Material { name: "box impostor", alpha_mode: if how.shown == BLENDED { .Blend } else { .Mask }, pbr_metallic_roughness: .Some(gltf.PbrMetallicRoughness {}), emissive_factor: [1.0; 3] }
+            let material = f.dressed(base.clone(), how.text(), look.clone())
+            parts[k] = f.cubes(numbers, STRIDE, material)
             if surface is .Some(s) {
-                let more = l.materials.len()
-                let kind = if how.shown != CUTOUT { "BLEND" } else if how.planes { "MASK" } else { "OPAQUE" }
-                l.materials.push(gltf_edit.parsed("{\"name\":\"surface of a box impostor\",\"alphaMode\":\"$kind\",\"pbrMetallicRoughness\":{},\"emissiveFactor\":[1,1,1],\"extensions\":{\"NEEDLE_look\":{\"stands\":${gltf_edit.WITH_RAYS},\"look\":${f.look(how.surface().graph())},\"across\":4,\"numbers\":${gltf_edit.numbers_of(numbers)}$slots}}}"))
-                parts.push(s.write(mut l, mut b, buffer, more))
+                base.name = "surface of a box impostor"
+                base.alpha_mode = if how.shown != CUTOUT { .Blend } else if how.planes { .Mask } else { .Opaque }
+                look.stands = needle_look.WITH_RAYS
+                let more = f.dressed(move base, how.surface(), move look)
+                surfaces.push(s.write(mut f, more))
             }
             mine = true
         }
-        // better levels of the mesh would take the place of the cubes
-        if mine { used = true; l.meshes[i] = gltf_edit.changed(l.meshes[i], [("primitives", gltf_edit.list(move parts)), ("extensions", .Null)]) }
+        parts.append_move(move surfaces)
+        if mine { f.replace(i, move parts) } else { f.g.meshes[i].primitives = move parts }
     }
-    if !used { return }
-    l.buffers.push(gltf_edit.parsed("{\"byteLength\":${b.len()}}"))
-    f.bins.push(move b)
-    f.take(move l)
-    f.doc = gltf_edit.changed(f.doc, [("textures", gltf_edit.list(move textures)), ("samplers", gltf_edit.list(move samplers))])
 }

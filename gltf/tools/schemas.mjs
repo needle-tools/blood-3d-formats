@@ -14,7 +14,7 @@ const XMP = ['asset', 'scene', 'node', 'mesh', 'material', 'image', 'animation']
 
 // What an index counts, by the name of its property. `local`: something inside of the same object
 const BY_NAME = {
-  bufferView: 'BufferView', buffer: 'Buffer', camera: 'Camera', mesh: 'Mesh', skin: 'Skin', children: 'Node', nodes: 'Node', joints: 'Node', skeleton: 'Node', node: 'Node', inverseBindMatrices: 'Accessor',
+  bufferView: 'BufferView', buffer: 'Buffer', camera: 'Camera', mesh: 'Mesh', skin: 'Skin', children: 'Node', nodes: 'Node', joints: 'Node', skeleton: 'Node', node: 'Node', inverseBindMatrices: 'Accessor', surfacePoints: 'Accessor',
   input: 'Accessor', output: 'Accessor', attributes: 'Accessor', targets: 'Accessor', indices: 'Accessor', visibility: 'Accessor', silhouetteNormals: 'Accessor', mergeIndices: 'Accessor', mergeValues: 'Accessor',
   material: 'Material', scene: 'Scene', index: 'Texture', source: 'Image', specularImages: 'Image',
 }
@@ -29,17 +29,24 @@ export const LISTS = [
   ['Sampler', 'samplers'], ['Scene', 'scenes'], ['Skin', 'skins'], ['Texture', 'textures'], ['Light', 'lights', 'KHR_lights_punctual'], ['ImageLight', 'lights', 'EXT_lights_image_based'],
   ['LightProfile', 'lights', 'EXT_lights_ies'], ['Variant', 'variants', 'KHR_materials_variants'], ['Packet', 'packets', 'KHR_xmp_json_ld'],
 ]
-const ID = {$ref: 'glTFid.schema.json'}, INFO = {$ref: 'textureInfo.schema.json'}
-/** Extensions without a schema in that repository, as far as they have indices. Their other keys stay as they are */
+const ID = {$ref: 'glTFid.schema.json'}, INFO = {$ref: 'textureInfo.schema.json'}, TEXT = {type: 'string'}, BOOL = {type: 'boolean'}, REAL = {type: 'number'}, REALS = {type: 'array', items: REAL}, INT = {type: 'integer', minimum: 0}, LIST = n => ({...REALS, minItems: n, maxItems: n})
+/** Extensions without a schema in that repository, as far as programs here need them. Everything with an index has to be there */
 const OWN = [
   ['EXT_texture_avif', 'texture', {source: ID}],
   ['KHR_materials_volume_scatter', 'material', {multiscatterColorFactor: {type: 'array', items: {type: 'number', minimum: 0, maximum: 1}, minItems: 3, maxItems: 3, default: [0, 0, 0]}, multiscatterColorTexture: INFO, scatterAnisotropy: {type: 'number', exclusiveMinimum: -1, exclusiveMaximum: 1, default: 0}}],
-  ['NEEDLE_mesh_impostor', 'mesh.primitive', {textures: {type: 'object', additionalProperties: INFO}}],
-  ['NEEDLE_box_impostor', 'mesh.primitive', {textures: {type: 'object', additionalProperties: INFO}}],
-  ['NEEDLE_pixel_impostor', 'mesh.primitive', {textures: {type: 'object', additionalProperties: INFO}}],
+  ['NEEDLE_mesh_impostor', 'mesh.primitive', {version: INT, mapping: TEXT, frames: INT, frameResolution: INT, padding: INT, radius: REAL, boundsMin: LIST(3), boundsMax: LIST(3), viewBounds: REALS, captureDirection: LIST(3), coverageEncoding: TEXT, captureAlphaCutoff: REAL, blendZone: REAL,
+    parallaxSteps: INT, material: {type: 'object', properties: {occlusion: REAL, roughness: REAL, metalness: REAL}}, compression: {type: 'object', properties: {version: INT, layout: TEXT, depthEncoding: TEXT, emissive: BOOL}}, textures: {type: 'object', additionalProperties: INFO}}],
+  ['NEEDLE_box_impostor', 'mesh.primitive', {version: INT, atlasResolution: INT, padding: INT, raySteps: INT, depthMode: TEXT, alphaMode: TEXT, alphaCutoff: REAL, transparency: TEXT, interpolation: TEXT, emissiveStrength: REAL, fresnelOpacity: BOOL, textures: {type: 'object', additionalProperties: INFO},
+    boxes: {type: 'array', items: {type: 'object', properties: {center: LIST(3), halfSize: LIST(3), axes: {type: 'array', items: LIST(3)}, views: {type: 'array', items: LIST(4)}, planes: LIST(6), planeErrors: LIST(6), depthBounds: LIST(12)}}}}],
+  // its version is a number or a text
+  ['NEEDLE_pixel_impostor', 'mesh.primitive', {version: {}, storage: TEXT, dimensions: LIST(3), volumeMin: LIST(3), volumeSize: LIST(3), occupiedMin: LIST(3), occupiedSize: LIST(3), atlasColumns: INT, atlasRows: INT, surfaceAtlasSize: LIST(2), indexAtlasSize: LIST(2), alphaCutoff: REAL,
+    surfacePoints: ID, atlas: INFO, normalAtlas: INFO, ormAtlas: INFO, indexAtlas: INFO, display: {type: 'object', properties: {mode: TEXT, snapMode: TEXT, projectedNormalMix: REAL, pixelSize: REAL, splatScale: REAL, pbr: BOOL}}}],
+  ['NEEDLE_hull_effect', 'scene', {version: INT, mode: TEXT, values: {type: 'object', additionalProperties: {}}}],
+  // what the renderers get from the four above: a shader and its numbers
+  ['NEEDLE_look', 'material', {look: {...INT, default: 0}, stands: {...INT, default: 0}, across: {...REAL, default: 4}, numbers: REALS, texture0: INFO, texture1: INFO, texture2: INFO, texture3: INFO, texture4: INFO}],
 ]
 /** Extensions that have no indices, or only to things of their own, and are kept as JSON */
-export const PLAIN = ['KHR_xmp', 'NEEDLE_progressive', 'NEEDLE_progressive_mesh_settings', 'NEEDLE_mesh_compression', 'NEEDLE_hull_effect']
+export const PLAIN = ['KHR_xmp', 'NEEDLE_progressive', 'NEEDLE_progressive_mesh_settings', 'NEEDLE_mesh_compression']
 /** Extensions that point to things in ways of their own: with one of them, nothing gets a new number */
 export const OPAQUE = ['KHR_interactivity']
 
@@ -53,7 +60,7 @@ const NUMBERS = { // names for values that are numbers
 }
 export const pascal = s => s.split(/[^A-Za-z0-9]+/).filter(Boolean).map(w => /^[A-Z0-9]+$/.test(w) ? w[0] + w.slice(1).toLowerCase() : w[0].toUpperCase() + w.slice(1)).join('')
 export const snake = s => { const r = s.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[^A-Za-z0-9]+/g, '_').toLowerCase(); return ({type: 'kind', in: 'in_', loop: 'looped'})[r] ?? r }
-const single = s => s.replace(/ies$/, 'y').replace(/s$/, '')
+const single = s => s.replace(/ies$/, 'y').replace(/(x|sh|ch)es$/, '$1').replace(/s$/, '')
 
 export function types(folder) {
   const core = join(folder, 'specification/2.0/schema'), all = new Map(), enums = new Map(), exts = []
