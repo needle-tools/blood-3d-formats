@@ -1,0 +1,201 @@
+namespace blood_exr
+
+// Writes DWAA and DWAB, see `dwa`. It follows OpenEXR's code (ImfDwaCompressor), see NOTICE.md.
+
+/// For every half float the one that goes into the file, the opposite of `curve_of`
+@overflow(wrap)
+priv fn from_light() -> Vec<u16> needs { std.tasks.Tasks } {
+    let out: Vec<u16> = Vec.filled(65536, 0u16)
+    std.tasks.par_for_chunks_mut(mut out, 4096) { at, mut some => for i in 0..some.len() {
+        let bits = (at * 4096 + i).to_u16()
+        let f = std.f32.abs(f16.to_f32(f16.from_bits(finite(bits))))
+        some[i] = f16.to_bits(f32.to_f16(if f <= 1.0 { std.f32.pow(f, 1.0 / 2.2) } else { std.f32.ln(f) / 2.2 + 1.0 })) | bits & 0x8000u16
+    } }
+    out
+}
+
+/// How much each coefficient may change, compared with the one that has to be the most exact. In the order of ZIGZAG's target, which lies on its side
+priv const LUMA: [f32; 64] = [
+    1.6, 1.2, 1.4, 1.4, 1.8, 2.4, 4.9, 7.2, 1.1, 1.2, 1.3, 1.7, 2.2, 3.5, 6.4, 9.2,
+    1.0, 1.4, 1.6, 2.2, 3.7, 5.5, 7.8, 9.5, 1.6, 1.9, 2.4, 2.9, 5.6, 6.4, 8.7, 9.8,
+    2.4, 2.6, 4.0, 5.1, 6.8, 8.1, 10.3, 11.2, 4.0, 5.8, 5.7, 8.7, 10.9, 10.4, 12.1, 10.0,
+    5.1, 6.0, 6.9, 8.0, 10.3, 11.3, 12.0, 10.3, 6.1, 5.5, 5.6, 6.2, 7.7, 9.2, 10.1, 9.9]
+priv const CHROMA: [f32; 64] = [
+    1.0, 1.0588235, 1.4117647, 2.7647059, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 1.0588235, 1.2352941, 1.5294118, 3.8823529, 5.8235294, 5.8235294, 5.8235294, 5.8235294
+    1.4117647, 1.5294118, 3.2941176, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 2.7647059, 3.8823529, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294
+    5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294
+    5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294, 5.8235294]
+
+/// The cosine transform of all eight columns, the opposite of `columns`
+@inline(always)
+priv fn into_columns(mut d: [simd<f32, 8>; 8]) {
+    let a = std.simd.f32x8.splat(0.35355339)
+    let b = std.simd.f32x8.splat(0.49039264)
+    let c = std.simd.f32x8.splat(0.46193977)
+    let e = std.simd.f32x8.splat(0.27778512)
+    let f = std.simd.f32x8.splat(0.19134172)
+    let g = std.simd.f32x8.splat(0.09754516)
+    let k = std.simd.f32x8.splat(0.41573481)
+    let (s0, s1, s2, s3) = (d[0] + d[7], d[1] + d[6], d[2] + d[5], d[3] + d[4])
+    let (m0, m1, m2, m3) = (d[0] - d[7], d[1] - d[6], d[2] - d[5], d[3] - d[4])
+    let (t0, t1, t2, t3) = (s0 + s3, s1 + s2, s0 - s3, s1 - s2)
+    d = [a * (t0 + t1), b * m0 + k * m1 + e * m2 + g * m3, c * t2 + f * t3, k * m0 - g * m1 - b * m2 - e * m3, a * (t0 - t1), e * m0 - b * m1 + g * m2 + k * m3, f * t2 - c * t3, g * m0 - e * m1 + k * m2 - b * m3]
+}
+
+/// The half float with the fewest bits set that is less than `loss` away from `v`, which is not below `loss`. Of several, the nearest
+@inline(always)
+@overflow(wrap)
+priv fn rounded(v: u16, loss: f32) -> u16 {
+    let bits = (v & 0x7fffu16).to_u32()
+    let f = f16.to_f32(f16.from_bits(bits.to_u16()))
+    // the smallest and the largest half float in reach
+    let low = f16.to_bits(f32.to_f16(f - loss)).to_u32()
+    if f16.to_f32(f16.from_bits(low.to_u16())) <= f - loss { low += 1 }
+    let high = f16.to_bits(f32.to_f16(f + loss)).to_u32()
+    if f16.to_f32(f16.from_bits(high.to_u16())) >= f + loss { high -= 1 }
+    nearest(bits, std.num.min(low, bits), std.num.max(high, bits)) | v & 0x8000u16
+}
+
+/// Of the numbers from `low` to `high`, one with the fewest bits set, as close to `v` as possible
+@inline(always)
+@overflow(wrap)
+priv fn nearest(v: u32, low: u32, high: u32) -> u16 {
+    if low == high { return low.to_u16() }
+    // what they all start with
+    let k = 31 - (low ^ high).leading_zeros()
+    let same = high >> (k + 1) << (k + 1)
+    if low == same { return same.to_u16() }
+    // and then one more bit, at a place that is still in reach
+    let rest = v - same
+    let one = 1u32 << (31 - (rest | 1).leading_zeros())
+    let two = one << 1
+    let (down, up) = (same + one >= low && rest > 0, same + two <= high)
+    (if down && (!up || rest - one <= two - rest) { same + one } else if up { same + two } else { same + (1u32 << k) }).to_u16()
+}
+
+/// The largest coefficients that become 0
+priv struct Loss { flat: [f32; 64], zigzag: [f32; 64] }
+
+priv fn loss_of(base: f32, t: [f32; 64]) -> Loss {
+    let l = Loss { flat: [0.0; 64], zigzag: [0.0; 64] }
+    for i in 0..64u64 { l.flat[i] = base * t[i] }
+    for i in 0..64u64 { l.zigzag[i] = l.flat[ZIGZAG[i].to_u64()] }
+    l
+}
+
+/// A block of pixels -> its average, and the other coefficients in `ac`, where 0xff00 ends the block and 0xffNN stands for NN zeros
+@inline(always)
+@overflow(wrap)
+priv fn into_block(mut d: [simd<f32, 8>; 8], loss: Loss, mut ac: Vec<u16>) -> u16 {
+    into_columns(mut d)
+    let turned = [0.0f32; 64]
+    for r in 0..8u64 { let v = std.simd.f32x8.to_array(d[r]); for c in 0..8u64 { turned[c * 8 + r] = v[c] } }
+    for r in 0..8u64 { d[r] = std.simd.f32x8.load_slice(turned, r * 8) }
+    into_columns(mut d)
+    // which coefficients are not 0
+    let some: u64 = 0
+    let half = [0u16; 64]
+    for r in 0..8u64 {
+        let h = std.simd.f32x8.to_f16(d[r])
+        let m = std.simd.boolx8.bitmask(std.simd.f32x8.abs(std.simd.f16x8.to_f32(h)) >= std.simd.f32x8.load_slice(loss.flat, r * 8))
+        some |= m.to_u64() << (r * 8)
+        if m != 0 { let a = std.simd.f16x8.to_array(h); for c in 0..8u64 { half[r * 8 + c] = f16.to_bits(a[c]) } }
+    }
+    let dc = if some & 1 != 0 { rounded(half[0], loss.flat[0]) } else { 0u16 }
+    let left = some & 0xfffffffffffffffe
+    let i: u64 = 1
+    let zeros: u64 = 0
+    while left != 0 {
+        let at = ZIGZAG[i].to_u64()
+        i += 1
+        let v = if (left >> at) & 1 != 0 { rounded(half[at], loss.flat[at]) } else { 0u16 }
+        left &= ~(1u64 << at)
+        if v & 0x7fffu16 == 0u16 { zeros += 1; continue }
+        if zeros == 1 { ac.push(0u16) } else if zeros > 1 { ac.push(0xff00u16 | zeros.to_u16()) }
+        zeros = 0
+        ac.push(v)
+    }
+    zeros += 64 - i
+    if zeros == 1 { ac.push(0u16) } else if zeros > 1 { ac.push(0xff00u16) }
+    dc
+}
+
+/// The opposite of `words`, and each byte as a difference as in `split`
+priv fn put_words(v: [u16], mut zip: std.compress.deflate.CompressScratch, mut out: std.bytes.Bytes) {
+    let (b, t) = (std.Vec.zeroed_u8(v.len() * 2 + 16), std.Vec.zeroed_u8(v.len() * 2 + 16))
+    for i in 0..v.len() { std.bytes.store_u16_le_slice(mut b, i * 2, v[i]) }
+    split(b, v.len() * 2, mut t)
+    zipped(t[0..v.len() * 2], 6u8, mut zip, mut out)
+}
+
+/// See `dwa`
+@overflow(wrap)
+priv fn to_dwa(job: Job, rows: u64, raw: [u8], mut zip: std.compress.deflate.CompressScratch, mut out: std.bytes.Bytes) {
+    let w = job.w
+    let line = w * job.many * job.each
+    let area = w * rows
+    let alpha = job.many == 4
+    let kind = if job.each == 2 { 1u8 } else { 2u8 }
+    let (wide, high) = ((w + 7) / 8, (rows + 7) / 8)
+    let blocks = wide * high
+    // B G R, each value on the curve, with the edges mirrored to whole blocks
+    let across = wide * 8
+    let planes: [Vec<f32>; 3] = [Vec.filled(across * 8, 0.0f32), Vec.filled(across * 8, 0.0f32), Vec.filled(across * 8, 0.0f32)]
+    let base = std.f32.max(job.loss, 0.0) / 100000.0
+    let (luma, chroma) = (loss_of(base, LUMA), loss_of(base, CHROMA))
+    let dc: Vec<u16> = Vec.filled(blocks * 3, 0u16)
+    let ac: Vec<u16> = Vec.with_capacity(blocks * 16)
+    for by in 0..high {
+        for c in 0..3u64 { for j in 0..8u64 {
+            let y = mirrored(by * 8 + j, rows)
+            let from = raw[y * line + (job.many - 3 + c) * w * job.each..y * line + (job.many - 2 + c) * w * job.each]
+            let o = j * across
+            if job.each == 2 { for x in 0..w { planes[c][o + x] = f16.to_f32(f16.from_bits(job.curve[std.bytes.load_u16_le(from, x * 2).to_u64()])) } }
+            else { for x in 0..w { planes[c][o + x] = f16.to_f32(f16.from_bits(job.curve[f32.from_bits(std.bytes.load_u32_le(from, x * 4)).small().to_u64()])) } }
+            for x in w..across { planes[c][o + x] = planes[c][o + mirrored(x, w)] }
+        } }
+        for bx in 0..wide {
+            let (l, cb, cr) = ([std.simd.f32x8.splat(0.0); 8], [std.simd.f32x8.splat(0.0); 8], [std.simd.f32x8.splat(0.0); 8])
+            for j in 0..8u64 {
+                let at = j * across + bx * 8
+                let (b, g, r) = (std.simd.f32x8.load_slice(planes[0], at), std.simd.f32x8.load_slice(planes[1], at), std.simd.f32x8.load_slice(planes[2], at))
+                l[j] = r * std.simd.f32x8.splat(0.2126) + g * std.simd.f32x8.splat(0.7152) + b * std.simd.f32x8.splat(0.0722)
+                cb[j] = b * std.simd.f32x8.splat(0.5) - r * std.simd.f32x8.splat(0.1146) - g * std.simd.f32x8.splat(0.3854)
+                cr[j] = r * std.simd.f32x8.splat(0.5) - g * std.simd.f32x8.splat(0.4542) - b * std.simd.f32x8.splat(0.0458)
+            }
+            let i = by * wide + bx
+            dc[i] = into_block(mut l, luma, mut ac)
+            dc[blocks + i] = into_block(mut cb, chroma, mut ac)
+            dc[blocks * 2 + i] = into_block(mut cr, chroma, mut ac)
+        }
+    }
+
+    let body = std.bytes.Bytes.with_capacity(ac.len())
+    // see `dwa` for these numbers
+    let n = [2u64, 0, 0, 0, 0, 0, 0, 0, ac.len(), dc.len(), 0]
+    into_codes(ac, mut body)
+    n[3] = body.len()
+    put_words(dc, mut zip, mut body)
+    n[4] = body.len() - n[3]
+    if alpha {
+        // the first bytes of all values, then the second ones and so on
+        n[7] = area * job.each
+        let turned = std.Vec.zeroed_u8(n[7])
+        for y in 0..rows { for x in 0..w { for b in 0..job.each { turned[b * area + y * w + x] = raw[y * line + x * job.each + b] } } }
+        let packed = std.bytes.Bytes.new()
+        into_runs(turned, mut packed)
+        n[6] = packed.len()
+        zipped(packed, 6u8, mut zip, mut body)
+        n[5] = body.len() - n[3] - n[4]
+    }
+    for x in n { out.push_u64_le(x) }
+    out.push_u16_le(if alpha { 18 } else { 14 })
+    out.push_bytes([82u8, 0, 0x14, kind, 71, 0, 0x24, kind, 66, 0, 0x34, kind])
+    if alpha { out.push_bytes([65u8, 0, 0x08, kind]) }
+    out.push_bytes(body)
+}
+
+/// Where a row or column beyond the `n` ones comes from
+@inline(always)
+@overflow(wrap)
+priv fn mirrored(i: u64, n: u64) -> u64 { if i < n { i } else if i < n * 2 { n * 2 - 1 - i } else { n - 1 } }

@@ -37,7 +37,7 @@
 > THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 > (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 > OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-- **OpenEXR**, Copyright (c) Contributors to the OpenEXR Project. `exr/file.blood` and `exr/dwa.blood` follow it, rewritten in Blood and changed by Needle Tools GmbH. They aren't in `exr.wasm`. DWA was made by DreamWorks Animation, who also grant a patent license. If you ship a program with these files, include this:
+- **OpenEXR**, Copyright (c) Contributors to the OpenEXR Project. `exr/file.blood`, `exr/dwa.blood` and the files `exr/write*.blood` follow it, rewritten in Blood and changed by Needle Tools GmbH. They aren't in `exr.wasm`. DWA was made by DreamWorks Animation, who also grant a patent license. If you ship a program with these files, include this:
 
 > Copyright (c) Contributors to the OpenEXR Project. All rights reserved.
 >

@@ -1,0 +1,284 @@
+namespace blood_exr
+
+// Writes OpenEXR files: one part with scan lines, in every compression that `File` reads. PXR24 and B44 follow the code of OpenEXR, see NOTICE.md.
+
+/// How the pixels are compressed. Lossless: `None`, `Rle`, `Zips` (single rows), `Zip` (16 rows) and `Piz` (32 rows, often the smallest for grainy pictures).
+/// `Pxr24` is lossless for half floats, and stores floats with 24 bits. `B44` and `B44a` always need 14 bytes for 4 by 4 half floats, `B44a` 3 bytes where they are all the same, and floats aren't compressed.
+/// `Dwaa` (32 rows) and `Dwab` (256 rows) lose what is hard to see, and make the smallest files.
+@derive(Copy, Eq)
+pub enum Packing { None, Rle, Zips, Zip, Piz, Pxr24, B44, B44a, Dwaa, Dwab }
+
+/// `wide`: store floats, not half floats. `alpha`: false leaves alpha out. `loss`: how much DWA may change. 45 is usual, more gives smaller files.
+pub struct How { packing: Packing = .Zip, wide: bool = false, alpha: bool = true, loss: f32 = 45.0 }
+
+/// What pixels are made of
+priv trait Source { fn wide(v: Self) -> u32; fn small(v: Self) -> u16 }
+impl Source for f32 {
+    @inline(always) fn wide(v: f32) -> u32 { f32.to_bits(v) }
+    // the largest half float for all that is above it, but infinite stays infinite
+    @inline(always) fn small(v: f32) -> u16 { f16.to_bits(f32.to_f16(if v > 65504.0 && v < f32.from_bits(0x7f800000) { 65504.0 } else if v < -65504.0 && v > f32.from_bits(0xff800000) { -65504.0 } else { v })) }
+}
+impl Source for u16 {
+    @inline(always) fn wide(v: u16) -> u32 { f32.to_bits(f16.to_f32(f16.from_bits(v))) }
+    @inline(always) fn small(v: u16) -> u16 { v }
+}
+
+/// An OpenEXR file. `pixels`: R G B or R G B A as floats, the top row first. Infinite values and those that are no numbers are kept, except by B44 and DWA, which only have finite ones.
+/// Values beyond the range of half floats become 65504 or -65504, unless `how.wide` is set.
+/// None if the size is 0 or more than `File.open()` takes, or doesn't fit the number of values.
+pub fn exr_write(width: u64, height: u64, pixels: [f32], how: How) -> Option<Vec<u8>> needs { std.tasks.Tasks } { written(width, height, pixels, how) }
+
+/// `exr_write` for half floats
+pub fn exr_write_halves(width: u64, height: u64, pixels: [u16], how: How) -> Option<Vec<u8>> needs { std.tasks.Tasks } { written(width, height, pixels, how) }
+
+/// What all chunks share. `n`: values of a pixel in the source. `many`: channels in the file, in the order A B G R. `each`: bytes of a value. `curve`: for DWA
+priv struct Job { w: u64, n: u64, many: u64, each: u64, pack: u32, loss: f32, curve: Vec<u16> }
+
+/// Memory for one chunk after the other
+priv struct Desk { raw: Vec<u8>, tmp: Vec<u8>, zip: std.compress.deflate.CompressScratch, out: std.bytes.Bytes }
+
+/// The number of a compression in files
+priv fn code(p: Packing) -> u32 { match p { .None => 0, .Rle => 1, .Zips => 2, .Zip => 3, .Piz => 4, .Pxr24 => 5, .B44 => 6, .B44a => 7, .Dwaa => 8, .Dwab => 9 } }
+
+priv fn written<T: Source + std.Copy + std.Portable>(w: u64, h: u64, pixels: [T], how: How) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    if w == 0 || h == 0 || w > 65536 || h > 65536 || w * h > 0x10000000 || (pixels.len() != w * h * 3 && pixels.len() != w * h * 4) { return .None }
+    let n = pixels.len() / (w * h)
+    let pack = code(how.packing)
+    let job = Job { w, n, many: if how.alpha { n } else { 3 }, each: if how.wide { 4 } else { 2 }, pack, loss: how.loss, curve: if pack >= 8 { from_light() } else { [] } }
+    let tall: u64 = if pack <= 2 { 1 } else if pack == 3 || pack == 5 { 16 } else if pack == 9 { 256 } else { 32 }
+    // a thread takes several small chunks at once
+    let rows = std.num.max(tall, 16)
+    let made = std.tasks.par_map_dynamic([y * rows for y in 0..(h + rows - 1) / rows], 1) { y => job.chunks_from(pixels, y, std.num.min(y + rows, h), tall) }
+    let out = std.bytes.Bytes.new()
+    head(mut out, w, h, job.many, how)
+    let count = (h + tall - 1) / tall
+    let size = out.len() + count * 8
+    for m in made { size += m.0.len() }
+    let whole = std.bytes.Bytes.with_capacity(size)
+    whole.push_bytes(out)
+    let at = out.len() + count * 8
+    for m in made { for s in m.1 { whole.push_u64_le(at + s) }; at += m.0.len() }
+    for m in made { whole.push_bytes(m.0) }
+    .Some(std.bytes.Bytes.into_vec(move whole))
+}
+
+priv fn field(mut o: std.bytes.Bytes, name: str, kind: str, size: u64) { o.push_str(name); o.push_byte(0u8); o.push_str(kind); o.push_byte(0u8); o.push_u32_le(size.to_u32()) }
+
+/// The header, with everything that the format asks for
+priv fn head(mut out: std.bytes.Bytes, w: u64, h: u64, many: u64, how: How) {
+    out.push_u32_le(20000630)
+    out.push_u32_le(2)
+    field(mut out, "channels", "chlist", many * 18 + 1)
+    for c in 4 - many..4 { out.push_byte([65u8, 66, 71, 82][c]); out.push_byte(0u8); out.push_u32_le(if how.wide { 2 } else { 1 }); out.push_u32_le(0); out.push_u32_le(1); out.push_u32_le(1) }
+    out.push_byte(0u8)
+    field(mut out, "compression", "compression", 1)
+    out.push_byte(code(how.packing).to_u8())
+    for name in ["dataWindow", "displayWindow"] { field(mut out, name, "box2i", 16); for v in [0u64, 0, w - 1, h - 1] { out.push_u32_le(v.to_u32()) } }
+    if code(how.packing) >= 8 { field(mut out, "dwaCompressionLevel", "float", 4); out.push_u32_le(f32.to_bits(how.loss)) }
+    field(mut out, "lineOrder", "lineOrder", 1)
+    out.push_byte(0u8)
+    field(mut out, "pixelAspectRatio", "float", 4)
+    out.push_u32_le(f32.to_bits(1.0))
+    field(mut out, "screenWindowCenter", "v2f", 8)
+    out.push_u64_le(0)
+    field(mut out, "screenWindowWidth", "float", 4)
+    out.push_u32_le(f32.to_bits(1.0))
+    out.push_byte(0u8)
+}
+
+/// The chunks of the rows `from` to `end`, with their numbers in front, and where each one starts
+priv fn Job.chunks_from<T: Source + std.Copy>(job: Job, pixels: [T], from: u64, end: u64, tall: u64) -> (Vec<u8>, Vec<u64>) {
+    let line = job.w * job.many * job.each
+    let most = std.num.min(tall, end - from) * line
+    let desk = Desk { raw: std.Vec.zeroed_u8(most + 64), tmp: std.Vec.zeroed_u8(most + 64), zip: std.compress.deflate.CompressScratch.new(), out: std.bytes.Bytes.new() }
+    let all = std.bytes.Bytes.with_capacity((end - from) * line / 2)
+    let starts: Vec<u64> = []
+    let y = from
+    while y < end {
+        let rows = std.num.min(tall, end - y)
+        for r in 0..rows { job.lay_out(pixels[(y + r) * job.w * job.n..(y + r + 1) * job.w * job.n], mut desk.raw[r * line..(r + 1) * line]) }
+        starts.push(all.len())
+        desk.out.clear()
+        job.press(rows, mut desk)
+        // what doesn't get smaller is stored as it is, and readers know it by its size
+        let flat = job.pack == 0 || desk.out.len() >= rows * line
+        all.push_u32_le(y.to_u32())
+        all.push_u32_le((if flat { rows * line } else { desk.out.len() }).to_u32())
+        if flat { all.push_bytes(desk.raw[0..rows * line]) } else { all.push_bytes(desk.out) }
+        y += rows
+    }
+    (std.bytes.Bytes.into_vec(move all), starts)
+}
+
+/// A row of pixels -> its values in the order of the file: all of A, then B, G and R
+@overflow(wrap)
+priv fn Job.lay_out<T: Source + std.Copy>(job: Job, from: [T], mut to: [u8]) {
+    let w = job.w
+    for c in 0..job.many {
+        let k = job.many - 1 - c
+        let o = c * w * job.each
+        if job.each == 2 { for x in 0..w { std.bytes.store_u16_le_slice(mut to, o + x * 2, from[x * job.n + k].small()) } }
+        else { for x in 0..w { std.bytes.store_u32_le_slice(mut to, o + x * 4, from[x * job.n + k].wide()) } }
+    }
+}
+
+/// Adds the compressed bytes of the `rows` rows in `desk.raw` to `desk.out`
+priv fn Job.press(job: Job, rows: u64, mut desk: Desk) {
+    let size = rows * job.w * job.many * job.each
+    match job.pack {
+        0 => {}
+        1 => { split(desk.raw, size, mut desk.tmp); into_runs(desk.tmp[0..size], mut desk.out) }
+        2 => { split(desk.raw, size, mut desk.tmp); zipped(desk.tmp[0..size], 6u8, mut desk.zip, mut desk.out) }
+        3 => { split(desk.raw, size, mut desk.tmp); zipped(desk.tmp[0..size], 6u8, mut desk.zip, mut desk.out) }
+        4 => to_piz(job, rows, desk.raw, mut desk.out)
+        5 => { let k = job.to_pxr24(rows, desk.raw, mut desk.tmp); zipped(desk.tmp[0..k], 6u8, mut desk.zip, mut desk.out) }
+        6 => job.to_b44(rows, desk.raw, mut desk.out)
+        7 => job.to_b44(rows, desk.raw, mut desk.out)
+        _ => to_dwa(job, rows, desk.raw, mut desk.zip, mut desk.out)
+    }
+}
+
+/// A zlib stream
+priv fn zipped(b: [u8], level: u8, mut zip: std.compress.deflate.CompressScratch, mut out: std.bytes.Bytes) {
+    let v: Vec<u8> = []
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(b, level, mut zip, mut v)
+    out.push_bytes(v)
+}
+
+/// The opposite of `undo`: first all even bytes, then all odd ones, as differences (plus 128). Both hold 16 bytes more than `n`.
+@overflow(wrap)
+priv fn split(b: [u8], n: u64, mut out: [u8]) {
+    let h = (n + 1) / 2
+    let turn = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15])
+    let bias = std.simd.u8x16.splat(128u8)
+    let (last, last_odd) = (128u8, if n > 1 { b[(n - 1) / 2 * 2] } else { 0u8 })
+    let i: u64 = 0
+    while i + 16 <= n {
+        // each byte minus the one two places before it
+        let v = std.simd.u8x16.load(b, i)
+        let before = if i == 0 { std.simd.u8x16.alignr(std.simd.u8x16.from_array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last, last_odd]), v, 14) } else { std.simd.u8x16.load(b, i - 2) }
+        let d = std.simd.u8x16.wrapping_add(std.simd.u8x16.wrapping_sub(v, before), bias)
+        let t = std.simd.u8x16.to_array(std.simd.u8x16.swizzle(d, turn))
+        std.bytes.store_u64_le_slice(mut out, i / 2, std.bytes.load_u64_le(t, 0))
+        std.bytes.store_u64_le_slice(mut out, h + i / 2, std.bytes.load_u64_le(t, 8))
+        i += 16
+    }
+    while i < n {
+        let before = if i >= 2 { b[i - 2] } else if i == 0 { last } else { last_odd }
+        out[if i % 2 == 0 { i / 2 } else { h + i / 2 }] = b[i] - before + 128u8
+        i += 1
+    }
+}
+
+/// The opposite of `runs`: how many times more a byte comes, or how many different bytes follow, as a negative number
+@overflow(wrap)
+priv fn into_runs(b: [u8], mut out: std.bytes.Bytes) {
+    let n = b.len()
+    let i: u64 = 0
+    // where the bytes start that wait to be stored as they are
+    let start: u64 = 0
+    while i < n {
+        let end = i + 1
+        while end < n && end - i < 128 && b[end] == b[i] { end += 1 }
+        if end - i >= 3 { as_they_are(b[start..i], mut out); out.push_byte((end - i - 1).to_u8()); out.push_byte(b[i]); start = end }
+        i = end
+    }
+    as_they_are(b[start..n], mut out)
+}
+
+@overflow(wrap)
+priv fn as_they_are(b: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < b.len() { let k = std.num.min(b.len() - i, 127); out.push_byte((256 - k).to_u8()); out.push_bytes(b[i..i + k]); i += k }
+}
+
+/// Bits of a float without the lowest 8, rounded
+@inline(always)
+@overflow(wrap)
+priv fn in_24(v: u32) -> u32 {
+    let m = v & 0x7fffff
+    if v & 0x7f800000 == 0x7f800000 { return v >> 8 | (if m != 0 && m >> 8 == 0 { 1u32 } else { 0u32 }) }
+    let r = ((v & 0x7fffffff) + (m & 0x80)) >> 8
+    // not up to infinity
+    if r >= 0x7f8000 { r = (v & 0x7fffffff) >> 8 }
+    (v >> 31) << 23 | r
+}
+
+/// See `pxr24`. Returns how many bytes there are.
+@overflow(wrap)
+priv fn Job.to_pxr24(job: Job, rows: u64, raw: [u8], mut out: [u8]) -> u64 {
+    let w = job.w
+    let (at, o): (u64, u64) = (0, 0)
+    for _ in 0..rows * job.many {
+        let last: u32 = 0
+        if job.each == 2 {
+            for i in 0..w { let v = std.bytes.load_u16_le(raw, at + i * 2).to_u32(); let d = v - last; last = v; out[o + i] = (d >> 8).to_u8(); out[o + w + i] = d.to_u8() }
+            o += w * 2
+        } else {
+            for i in 0..w { let v = in_24(std.bytes.load_u32_le(raw, at + i * 4)); let d = v - last; last = v; out[o + i] = (d >> 16).to_u8(); out[o + w + i] = (d >> 8).to_u8(); out[o + w * 2 + i] = d.to_u8() }
+            o += w * 3
+        }
+        at += w * job.each
+    }
+    o
+}
+
+/// See `b44`
+@overflow(wrap)
+priv fn Job.to_b44(job: Job, rows: u64, raw: [u8], mut out: std.bytes.Bytes) {
+    let w = job.w
+    let line = w * job.many * job.each
+    for c in 0..job.many {
+        let left = c * w * job.each
+        if job.each == 4 { for y in 0..rows { out.push_bytes(raw[y * line + left..y * line + left + w * 4]) }; continue }
+        for by in 0..(rows + 3) / 4 { for bx in 0..(w + 3) / 4 {
+            // numbers that have the order of the values, repeated beyond the edges
+            let t = [0i32; 16]
+            for i in 0..16u64 {
+                let v = finite(std.bytes.load_u16_le(raw, std.num.min(by * 4 + i / 4, rows - 1) * line + left + std.num.min(bx * 4 + i % 4, w - 1) * 2)).to_u32()
+                t[i] = (if v & 0x8000 != 0 { v ^ 0xffff } else { v | 0x8000 }).to_i32()
+            }
+            let (b, n) = b44_block(t, job.pack == 7)
+            out.push_bytes(b[0..n])
+        } }
+    }
+}
+
+/// A half float that is a number and not infinite
+@inline(always)
+priv fn finite(v: u16) -> u16 { if v & 0x7c00u16 != 0x7c00u16 { v } else if v & 0x3ffu16 != 0u16 { 0u16 } else { v - 1u16 } }
+
+/// 16 values -> 14 bytes, or 3 if they are all the same and `flat` allows it
+@overflow(wrap)
+priv fn b44_block(t: [i32; 16], flat: bool) -> ([u8; 14], u64) {
+    let (most, least) = (t[0], t[0])
+    for v in t { if v > most { most = v }; if v < least { least = v } }
+    let b = [0u8; 14]
+    if most == least && flat { b[0] = (most >> 8).to_u8(); b[1] = most.to_u8(); b[2] = 0xfcu8; return (b, 3) }
+    // how far each value is below the largest one, in the smallest steps with which all differences between neighbors fit into 6 bits
+    let d = [0i32; 16]
+    let r = [0i32; 15]
+    let shift: i32 = 0
+    while true {
+        for i in 0..16u64 {
+            // rounded, and to the even number in the middle
+            let x = (most - t[i]) << 1
+            d[i] = (x + (1 << shift) - 1 + ((x >> (shift + 1)) & 1)) >> (shift + 1)
+        }
+        for i in 0..3u64 { r[i] = d[i * 4] - d[i * 4 + 4] + 32 }
+        for i in 0..12u64 { let k = (i & 3) * 4 + (i >> 2); r[3 + i] = d[k] - d[k + 1] + 32 }
+        let all: i32 = 0
+        for v in r { all |= v }
+        if all & -64 == 0 { break }
+        shift += 1
+    }
+    // the largest value is kept best
+    let first = most - (d[0] << shift)
+    let high = (first & 0xffff).to_u64() << 48 | shift.to_u64() << 42
+    for i in 0..7u64 { high |= r[i].to_u64() << (36 - i * 6) }
+    let low: u64 = 0
+    for i in 0..8u64 { low |= r[7 + i].to_u64() << (42 - i * 6) }
+    for i in 0..8u64 { b[i] = (high >> (56 - i * 8)).to_u8() }
+    for i in 0..6u64 { b[8 + i] = (low >> (40 - i * 8)).to_u8() }
+    (b, 14)
+}
