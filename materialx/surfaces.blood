@@ -1,4 +1,4 @@
-/// The surfaces of MaterialX as the material that web/shader.js of blood-renderer draws. Where both can do the same, the numbers are converted so that they look the same. What it can't do ends up in the notes.
+/// The surfaces of MaterialX as the material that web/shader.js of blood-3d-renderer draws. Where both can do the same, the numbers are converted so that they look the same. What it can't do ends up in the notes.
 namespace materialx
 
 /// What a surface consists of. Each is the number of a node

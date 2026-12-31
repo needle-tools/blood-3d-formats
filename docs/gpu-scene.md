@@ -116,4 +116,4 @@ This one reads four numbers from `MY_colors.color` into the base color of a mate
 
 ## Who uses it
 
-blood-renderer draws from this list on the GPU and on the CPU, and in browsers.
+blood-3d-renderer draws from this list on the GPU and on the CPU, and in browsers.

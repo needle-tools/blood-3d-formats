@@ -3,6 +3,6 @@ Package {
     name: "blood_zstd"
     version: "0.1.0"
     src: "."
-    caps: []
+    caps: [.Scheduler]
     test_caps: [.Scheduler]
 }

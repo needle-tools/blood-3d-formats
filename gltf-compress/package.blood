@@ -3,7 +3,7 @@ Package {
     name: "gltf_compress"
     version: "0.1.0"
     src: "."
-    caps: []
+    caps: [.Scheduler]
     test_caps: [.Scheduler]
     deps: [Dep { name: "gltf" }, Dep { name: "blood_draco" }, Dep { name: "blood_meshopt" }]
 }

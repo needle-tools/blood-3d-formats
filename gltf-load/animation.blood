@@ -1,7 +1,7 @@
 namespace gltf_load
 
 // The part of the GPU scene that files with animations have at its end. Only the host reads it. An animation changes values, which start out as the file has them.
-// Rules turn the values into words of the GPU scene. Everything that moves comes parents first, so that one pass over the nodes is enough. web/animate.js of blood-renderer does all of this.
+// Rules turn the values into words of the GPU scene. Everything that moves comes parents first, so that one pass over the nodes is enough. web/animate.js of blood-3d-renderer does all of this.
 //
 // Word 41 of the head is the first word of a table: first word and number of entries of
 //  0 clips: first byte and length of the name in the text, first channel, channels
