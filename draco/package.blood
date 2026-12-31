@@ -1,7 +1,7 @@
 /// `blood_draco`: reads the meshes of glTF files that use KHR_draco_mesh_compression.
 Package {
     name: "blood_draco"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
 }

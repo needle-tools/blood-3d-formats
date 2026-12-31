@@ -219,18 +219,19 @@ priv fn symbol(mut l: Lane, mut used: u32, w: Way, symbols: [u64], table: [u64],
 @inline(never)
 @overflow(wrap)
 priv fn read_runs(d: [u8], mut runs: Vec<Run>, mut out: [i32]) {
-    // the long ones first, so that little is left for the last one alone
-    let turn: Vec<u64> = []
+    let long: Vec<u64> = []
     let most: u64 = 0
     let bits: u32 = 12
     for i in 0..runs.len() {
         if runs[i].symbols.len() == 1 { let r = runs[i].clone(); for k in r.to..r.to + r.count { out[k] = (r.symbols[0].to_i64() >> 41).to_i32() }; continue }
-        turn.push(i)
+        long.push(i)
         if runs[i].count > most { most = runs[i].count }
         if runs[i].bits > bits { bits = runs[i].bits }
     }
-    if turn.len() == 0 { return }
-    turn.sort_unstable_by(|a, b| runs[b].count.cmp(runs[a].count))
+    if long.len() == 0 { return }
+    // The long ones first, so that little is left for the last one alone. Sorted by their numbers of bits, which is close enough and takes less code
+    let turn: Vec<u64> = []
+    for z in 0..65u64 { for i in long { if runs[i].count.leading_zeros() == z { turn.push(i) } } }
     let way = way_of(bits, most)
     let part = if way.listed { 1u64 << (bits - way.shift) } else { (1u64 << bits) + 4 }
     let tables: Vec<u64> = Vec.filled(if way.listed { 0 } else { part * 3 }, 0u64)
@@ -439,7 +440,20 @@ priv struct Net { vertex: Vec<u32>, across: Vec<u32>, rim: Vec<u8> }
 
 /// The surface: for each vertex the corner where going around it starts (NONE: there is no such vertex), and what seams make of it: `layers` says for each layer which of
 /// `cut` it is, or NOWHERE if it has no seams.
-priv struct Hull { net: Net, first: Vec<u32>, layers: Vec<u64>, cut: Vec<Net> }
+priv struct Hull { net: Net, first: Vec<u32>, layers: Vec<u64>, cut: Vec<Cut> }
+
+/// How a layer differs from the surface. `torn` has for each face which of the edges across from its corners are seams (1, 2, 4), and which corners have a number of
+/// their own (16, 32, 64): it is in `own`. With `whole`, `own` has the numbers of all corners. `rim` is as in Net.
+priv struct Cut { torn: Vec<u8>, own: Vec<u32>, rim: Vec<u8>, seams: Vec<u32>, whole: bool }
+
+/// Whether the edge across from a corner is a seam
+@inline(always)
+@overflow(wrap)
+priv fn is_torn(torn: [u8], c: u32) -> bool { (torn[(c >> 2).to_u64()] >> (c & 3).to_u8()) & 1 != 0 }
+/// The number that a layer has for the vertex at a corner
+@inline(always)
+@overflow(wrap)
+priv fn name_at(vertex: [u32], torn: [u8], own: [u32], c: u32) -> u32 { if (torn[(c >> 2).to_u64()] >> ((c & 3) + 4).to_u8()) & 1 != 0 { own[c.to_u64()] } else { vertex[c.to_u64()] } }
 
 @inline(always)
 @overflow(wrap)
@@ -451,11 +465,11 @@ priv struct Split { from: u64, to: u64, right: bool }
 /// What the steps are read from: either bits, or for each of six contexts a list that is used up from its end.
 priv struct Steps { count: u64, limit: u64, by_context: bool, bit: u64, end: u64, codes: Vec<i32>, low: [u64; 6], left: [u64; 6], splits: Vec<Split> }
 
-/// The faces that the steps make. Answers how many vertices there are, None if it's damaged. `active` has the open edges afterwards, `lost` the
+/// The faces that the steps make. For the encoder, that makes them `again`, `codes` has the kind of each step, and the context it could be written with goes to `noted`. Answers how many vertices there are, None if it's damaged. `active` has the open edges afterwards, `lost` the
 /// vertices that turned out to be others.
 @inline(always)
 @overflow(wrap)
-priv fn grow(d: [u8], s: Steps, by_context: bool, mut vertex: [u32], mut across: [u32], mut first: [u32], mut rim: [u8], mut valence: [u32], mut active: Vec<u32>, mut lost: Vec<u32>) -> Option<u64> {
+priv fn grow(d: [u8], s: Steps, by_context: bool, again: bool, mut noted: [u8], mut vertex: [u32], mut across: [u32], mut first: [u32], mut rim: [u8], mut valence: [u32], mut active: Vec<u32>, mut lost: Vec<u32>) -> Option<u64> {
     let steps = s.count
     let limit = first.len()
     let count: u64 = 0
@@ -472,7 +486,7 @@ priv fn grow(d: [u8], s: Steps, by_context: bool, mut vertex: [u32], mut across:
     let next = if event > 0 { steps - 1 - s.splits[event - 1].from } else { 0xffffffffffffffff }
     let later: Vec<u64> = []
     for x in s.splits { later.push(steps - 1 - x.to) }
-    later.sort_unstable()
+    sort_steps(mut later)
     let edge: Vec<u32> = Vec.filled(later.len(), NONE)
     let soon: u64 = 0
 
@@ -480,7 +494,10 @@ priv fn grow(d: [u8], s: Steps, by_context: bool, mut vertex: [u32], mut across:
         let c = (step * 4).to_u32()
         let at = step * 4
         let kind: u32 = 7
-        if by_context {
+        if again {
+            kind = codes[step].to_u32()
+            noted[step] = context.to_u8()
+        } else if by_context {
             if context < 6 {
                 if left[context] == s.low[context] { return .None }
                 left[context] -= 1
@@ -591,23 +608,70 @@ priv fn grow(d: [u8], s: Steps, by_context: bool, mut vertex: [u32], mut across:
     if top != NONE { active.push(top) }
     .Some(count)
 }
+/// Sorts numbers below 1 << 32. The one in `std` takes much more code
+@inline(never)
+@overflow(wrap)
+priv fn sort_steps(mut v: Vec<u64>) {
+    if v.len() < 2 { return }
+    for shift in [0u64, 8, 16, 24] {
+        let to = [0u64; 257]
+        for x in v { to[(x >> shift & 255) + 1] += 1 }
+        for i in 0..256u64 { to[i + 1] += to[i] }
+        let out: Vec<u64> = Vec.filled(v.len(), 0u64)
+        for x in v { let i = x >> shift & 255; out[to[i]] = x; to[i] += 1 }
+        v = move out
+    }
+}
 @inline(always)
 priv fn put_face(mut o: [u32], a: u32, b: u32, c: u32) { o[0] = a; o[1] = b; o[2] = c }
 
 @inline(never)
 priv fn grow_by_context(d: [u8], s: Steps, mut n: Net, mut first: [u32], mut active: Vec<u32>, mut lost: Vec<u32>) -> Option<u64> {
     let valence: Vec<u32> = Vec.filled(first.len(), 0u32)
-    grow(d, s, true, mut n.vertex, mut n.across, mut first, mut n.rim, mut valence, mut active, mut lost)
+    let none: Vec<u8> = []
+    grow(d, s, true, false, mut none, mut n.vertex, mut n.across, mut first, mut n.rim, mut valence, mut active, mut lost)
 }
 @inline(never)
 priv fn grow_by_bits(d: [u8], s: Steps, mut n: Net, mut first: [u32], mut active: Vec<u32>, mut lost: Vec<u32>) -> Option<u64> {
     let none: Vec<u32> = []
-    grow(d, s, false, mut n.vertex, mut n.across, mut first, mut n.rim, mut none, mut active, mut lost)
+    let nothing: Vec<u8> = []
+    grow(d, s, false, false, mut nothing, mut n.vertex, mut n.across, mut first, mut n.rim, mut none, mut active, mut lost)
+}
+
+/// The open edges that are left are holes, or a last face closes them: `yes` says which. Answers how many faces there are then.
+@overflow(wrap)
+priv fn close_holes(mut n: Net, first: [u32], move active: Vec<u32>, yes: [u8], steps: u64) -> Option<u64> {
+    let made = steps
+    let faces = n.vertex.len() / 4
+    let at: u64 = 0
+    while active.len() > 0 {
+        let a = active[active.len() - 1]
+        active.truncate(active.len() - 1)
+        at += 1
+        if yes[at - 1] == 0 { continue }
+        if made >= faces { return .None }
+        let v = n.vertex[after(a).to_u64()]
+        if first[v.to_u64()] == NONE { return .None }
+        let b = after(first[v.to_u64()])
+        let x = n.vertex[after(b).to_u64()]
+        if first[x.to_u64()] == NONE { return .None }
+        let e = after(first[x.to_u64()])
+        if a == b || a == e || b == e || n.across[a.to_u64()] != NONE || n.across[b.to_u64()] != NONE || n.across[e.to_u64()] != NONE { return .None }
+        let c = (made * 4).to_u32()
+        let p = n.vertex[after(e).to_u64()]
+        join(mut n.across, c, a)
+        join(mut n.across, c + 1, b)
+        join(mut n.across, c + 2, e)
+        put_face(mut n.vertex[made * 4..made * 4 + 4], x, p, v)
+        made += 1
+        for q in [x, p, v] { n.rim[q.to_u64()] = 0 }
+    }
+    .Some(made)
 }
 
 /// Undo Edgebreaker.
 @overflow(wrap)
-priv fn surface(d: [u8], mut f: Feed, most: u64) -> Option<Hull> {
+priv fn surface(d: [u8], mut f: Feed, most: u64, mut torn: Vec<Coder>) -> Option<Hull> {
     let kind = take_byte(d, mut f)
     if kind != 0 && kind != 2 { return .None }
     let named = take_varint(d, mut f)
@@ -637,7 +701,6 @@ priv fn surface(d: [u8], mut f: Feed, most: u64) -> Option<Hull> {
         s.end = f.at * 8
     }
     let inside = answers_of(d, mut f)
-    let torn: Vec<Coder> = []
     for _ in 0..layers { torn.push(answers_of(d, mut f)) }
     if f.bad { return .None }
     if kind == 2 {
@@ -663,28 +726,9 @@ priv fn surface(d: [u8], mut f: Feed, most: u64) -> Option<Hull> {
     let lost: Vec<u32> = []
     let .Some(count) = (if kind == 2 { grow_by_context(d, s, mut n, mut first, mut active, mut lost) } else { grow_by_bits(d, s, mut n, mut first, mut active, mut lost) }) else { return .None }
 
-    let made = steps
-    while active.len() > 0 {
-        let a = active[active.len() - 1]
-        active.truncate(active.len() - 1)
-        if !answer(d, mut inside) { continue }
-        if made >= faces { return .None }
-        let v = n.vertex[after(a).to_u64()]
-        if first[v.to_u64()] == NONE { return .None }
-        let b = after(first[v.to_u64()])
-        let x = n.vertex[after(b).to_u64()]
-        if first[x.to_u64()] == NONE { return .None }
-        let e = after(first[x.to_u64()])
-        if a == b || a == e || b == e || n.across[a.to_u64()] != NONE || n.across[b.to_u64()] != NONE || n.across[e.to_u64()] != NONE { return .None }
-        let c = (made * 4).to_u32()
-        let p = n.vertex[after(e).to_u64()]
-        join(mut n.across, c, a)
-        join(mut n.across, c + 1, b)
-        join(mut n.across, c + 2, e)
-        put_face(mut n.vertex[made * 4..made * 4 + 4], x, p, v)
-        made += 1
-        for q in [x, p, v] { n.rim[q.to_u64()] = 0 }
-    }
+    let yes: Vec<u8> = Vec.with_capacity<u8>(active.len())
+    for _ in 0..active.len() { yes.push(if answer(d, mut inside) { 1 } else { 0 }) }
+    let .Some(made) = close_holes(mut n, first, move active, yes, steps) else { return .None }
     if made != faces { return .None }
 
     if layers == 0 {
@@ -706,19 +750,7 @@ priv fn surface(d: [u8], mut f: Feed, most: u64) -> Option<Hull> {
     first.truncate(count)
     n.rim.truncate(count)
 
-    let which: Vec<u64> = []
-    let cut: Vec<Net> = []
-    if layers > 0 {
-        let edges = inner_edges(n.across)
-        for l in 0..layers {
-            let seams = torn_edges(d, torn[l], edges)
-            if seams.len() == 0 { which.push(NOWHERE); continue }
-            let .Some(x) = torn_net(n, first, seams) else { return .None }
-            which.push(cut.len())
-            cut.push(move x)
-        }
-    }
-    .Some(Hull { net: move n, first: move first, layers: move which, cut: move cut })
+    .Some(Hull { net: move n, first: move first, layers: [], cut: [] })
 }
 
 @inline(always)
@@ -752,6 +784,31 @@ priv fn pick_edges(across: [u32], mut out: [u32]) -> u64 {
 }
 
 /// Those of the edges that are seams.
+/// Cuts the surface for its layers, along what `torn` says
+priv fn cut_layers(d: [u8], mut h: Hull, torn: [Coder]) -> bool {
+    if torn.len() == 0 { return true }
+    let edges = inner_edges(h.net.across)
+    let all = name_layers(mut h, [torn_edges(d, t, edges) for t in torn])
+    for seams in move all {
+        let .Some(x) = cut_of(h.net, h.first, move seams) else { return false }
+        h.cut.push(move x)
+    }
+    true
+}
+/// Which cut each layer has. The answer has their seams: often two attributes have the same ones
+@overflow(wrap)
+priv fn name_layers(mut h: Hull, move all: Vec<Vec<u32>>) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    for seams in move all {
+        if seams.len() == 0 { h.layers.push(NOWHERE); continue }
+        let same: u64 = 0
+        while same < out.len() && out[same] != seams { same += 1 }
+        h.layers.push(same)
+        if same == out.len() { out.push(move seams) }
+    }
+    out
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn torn_edges(d: [u8], c: Coder, edges: [u32]) -> Vec<u32> {
@@ -771,33 +828,68 @@ priv fn torn_edges(d: [u8], c: Coder, edges: [u32]) -> Vec<u32> {
 /// The surface cut open along seams. What isn't at a seam keeps its number, new ones follow.
 @inline(never)
 @overflow(wrap)
-priv fn torn_net(n: Net, first: [u32], seams: [u32]) -> Option<Net> {
-    let across = n.across.clone()
-    for c in seams { across[n.across[c.to_u64()].to_u64()] = NONE; across[c.to_u64()] = NONE }
-    let vertex = n.vertex.clone()
-    let rim = n.rim.clone()
+priv fn cut_of(n: Net, first: [u32], move seams: Vec<u32>) -> Option<Cut> {
+    let whole = n.across.len() < IN_CACHE
+    let x = Cut { torn: Vec.filled(n.across.len() / 4, 0u8), own: if whole { n.vertex.clone() } else { Vec.filled(n.across.len(), 0u32) }, rim: n.rim.clone(), seams: [], whole }
+    for c in seams { let o = n.across[c.to_u64()]; for k in [c, o] { x.torn[(k >> 2).to_u64()] = x.torn[(k >> 2).to_u64()] | (1u8 << (k & 3).to_u8()) } }
+    // room for a new number at both ends of each seam
+    let count = x.rim.len()
+    x.rim.append_move(Vec.filled(seams.len() * 2 + 1, 1u8))
     for c in seams { for e in [after(c), before(c)] {
-        let v = n.vertex[e.to_u64()].to_u64()
-        if rim[v] & 2 != 0 { continue }
-        rim[v] = 3
-        let from = first[v]
+        let v = n.vertex[e.to_u64()]
+        if x.rim[v.to_u64()] & 2 != 0 { continue }
+        x.rim[v.to_u64()] = 3
+        let from = first[v.to_u64()]
         if from == NONE { return .None }
-        let start = from
-        loop {
-            let k = swing_left(across, start)
-            if k == NONE { break }
-            if k == from { return .None }
-            start = k
-        }
-        let id = v.to_u32()
-        let k = swing_right(n.across, start)
-        while k != NONE && k != start {
-            if across[after(k).to_u64()] == NONE { id = rim.len().to_u32(); rim.push(1) }
-            vertex[k.to_u64()] = id
-            k = swing_right(n.across, k)
-        }
+        count = name_around(n.across, from, v, mut x.torn, mut x.own, count)
+        if count == NOWHERE { return .None }
     } }
-    .Some(Net { vertex: move vertex, across: move across, rim: move rim })
+    x.rim.truncate(count)
+    x.seams = move seams
+    .Some(move x)
+}
+/// Numbers around a vertex, to the right from corner `from`: `v` up to the first seam, then new ones from `count` on. Answers how many there are then, NOWHERE if there's no seam or the surface is damaged.
+@inline(always)
+@overflow(wrap)
+priv fn name_around(across: [u32], from: u32, v: u32, mut torn: [u8], mut own: [u32], count: u64) -> u64 {
+    let id = v
+    let next = count
+    let k = from
+    loop {
+        let e = before(k)
+        let o = across[e.to_u64()]
+        // on a rim, `from` has to be its first corner
+        if o == NONE { return if across[after(from).to_u64()] == NONE { next } else { NOWHERE } }
+        let seam = is_torn(torn, e)
+        k = before(o)
+        if k == from {
+            if seam { return next }
+            if id == v { return NOWHERE }
+            // The last part is the first one's beginning
+            loop {
+                let g = after(k)
+                if is_torn(torn, g) { return next - 1 }
+                k = after(across[g.to_u64()])
+                torn[(k >> 2).to_u64()] = torn[(k >> 2).to_u64()] & ~(16u8 << (k & 3).to_u8())
+                own[k.to_u64()] = v
+            }
+        }
+        // Seams come without a pattern, so nothing here depends on one
+        id = if seam { next.to_u32() } else { id }
+        next += if seam { 1 } else { 0 }
+        own[k.to_u64()] = id
+        torn[(k >> 2).to_u64()] = torn[(k >> 2).to_u64()] | ((if id != v { 16u8 } else { 0u8 }) << (k & 3).to_u8())
+    }
+}
+/// A layer's surface by itself
+@overflow(wrap)
+priv fn net_of(h: Hull, layer: u64) -> Net {
+    let n = h.net.clone()
+    let x = h.cut[layer]
+    for c in x.seams { n.across[h.net.across[c.to_u64()].to_u64()] = NONE; n.across[c.to_u64()] = NONE }
+    for f in 0..x.torn.len() { if x.torn[f] >= 16 { for k in 0..3u64 { if (x.torn[f] >> (k.to_u8() + 4)) & 1 != 0 { n.vertex[f * 4 + k] = x.own[f * 4 + k] } } } }
+    n.rim = x.rim.clone()
+    n
 }
 
 /// The corner that stands for each point, and the points of all faces: around a vertex, a new one starts where any layer has a new value.
@@ -809,42 +901,54 @@ priv fn points_of(h: Hull, mut indices: Vec<u32>) -> Option<Vec<u32>> {
     indices = Vec.filled(faces * 3, 0u32)
     let corners: Vec<u32> = Vec.with_capacity<u32>(h.first.len() + h.first.len() / 4)
     let point: Vec<u32> = Vec.filled(h.first.len(), NONE)
+    // the seams of all layers together
+    let seam: Vec<u8> = Vec.filled(if h.cut.len() > 0 { h.first.len() } else { 0 }, 0u8)
+    let torn: Vec<u8> = Vec.filled(if h.cut.len() > 0 { faces } else { 0 }, 0u8)
+    for s in h.cut { gather(s.rim, mut seam); gather(s.torn, mut torn) }
     for v in 0..h.first.len() {
         let c = h.first[v]
         if c == NONE { if h.layers.len() == 0 { return .None }; continue }
-        if h.cut.len() > 0 {
-            let seam = false
-            for s in h.cut { if s.rim[v] & 2 != 0 { seam = true } }
-            if seam {
-                if h.net.rim[v] == 0 { let .Some(s) = first_change(h, c) else { return .None }; c = s }
-                indices[(c - (c >> 2)).to_u64()] = corners.len().to_u32()
-                corners.push(c)
-                let last = c
-                let k = swing_right(across, c)
-                while k != NONE && k != c {
-                    for s in h.cut { if s.vertex[k.to_u64()] != s.vertex[last.to_u64()] { corners.push(k); break } }
-                    indices[(k - (k >> 2)).to_u64()] = (corners.len() - 1).to_u32()
-                    last = k
-                    k = swing_right(across, k)
-                }
-                continue
+        if v < seam.len() { if seam[v] & 2 != 0 {
+            if h.net.rim[v] == 0 { let .Some(s) = first_change(h, c) else { return .None }; c = s }
+            indices[(c - (c >> 2)).to_u64()] = corners.len().to_u32()
+            corners.push(c)
+            let k = c
+            loop {
+                let e = before(k)
+                let o = across[e.to_u64()]
+                if o == NONE { break }
+                let next = before(o)
+                if next == c { break }
+                if is_torn(torn, e) { if other_values(h, k, next) { corners.push(next) } }
+                k = next
+                indices[(k - (k >> 2)).to_u64()] = (corners.len() - 1).to_u32()
             }
-        }
+            continue
+        } }
         point[v] = corners.len().to_u32()
         corners.push(c)
     }
     name_points(h.net.vertex, point, mut indices)
     .Some(move corners)
 }
+@inline(always)
+priv fn gather(from: [u8], mut to: [u8]) { for i in 0..to.len() { to[i] = to[i] | from[i] } }
+/// Whether any layer has different values at two corners of a vertex
+@inline(always)
+priv fn other_values(h: Hull, a: u32, b: u32) -> bool {
+    for s in h.cut { if if s.whole { s.own[a.to_u64()] != s.own[b.to_u64()] } else { name_at(h.net.vertex, s.torn, s.own, a) != name_at(h.net.vertex, s.torn, s.own, b) } { return true } }
+    false
+}
 /// The first corner after `c` where a layer has another value, or `c`.
 @overflow(wrap)
 priv fn first_change(h: Hull, c: u32) -> Option<u32> {
     for s in h.cut {
-        let was = s.vertex[c.to_u64()]
+        if s.rim[h.net.vertex[c.to_u64()].to_u64()] & 2 == 0 { continue }
+        let was = name_at(h.net.vertex, s.torn, s.own, c)
         let k = swing_right(h.net.across, c)
         while k != c {
             if k == NONE { return .None }
-            if s.vertex[k.to_u64()] != was { return .Some(k) }
+            if name_at(h.net.vertex, s.torn, s.own, k) != was { return .Some(k) }
             k = swing_right(h.net.across, k)
         }
     }
@@ -860,60 +964,335 @@ priv fn name_face(v: [u32], point: [u32], mut o: [u32]) {
     for k in 0..3u64 { let p = point[v[k].to_u64()]; o[k] = if p == NONE { o[k] } else { p } }
 }
 
-/// The corners that values were written for, in their order, and which row of values each vertex has.
-priv struct Order { corners: Vec<u32>, row: Vec<u32> }
+/// The corners that values were written for, in their order, and which row of values each vertex has. `near` has four numbers for each row if the order is depth first:
+/// its corner, and the rows of the face it was reached from: the corner across, and the two in between. Without such a face the first two cancel out, and the
+/// third is the row before.
+priv struct Order { corners: Vec<u32>, near: Vec<u32>, row: Vec<u32> }
+priv fn Order.len(o: Order) -> u64 { if o.near.len() > 0 { o.near.len() / 4 } else { o.corners.len() } }
+
+@overflow(wrap)
+priv fn corners_of(o: Order) -> Vec<u32> {
+    if o.near.len() == 0 { return o.corners.clone() }
+    let out: Vec<u32> = Vec.with_capacity<u32>(o.len())
+    for p in 0..o.len() { out.push(o.near[p * 4]) }
+    out
+}
+/// What `near` is in a depth first order, for another one
+@overflow(wrap)
+priv fn near_rows(n: Net, corners: [u32], row: [u32], mut out: Vec<u32>) {
+    let whole: Vec<u8> = Vec.filled(n.across.len() / 4, 0u8)
+    for p in 0..corners.len() {
+        let g = beside(n.vertex, n.across, [], whole, row, corners[p], p)
+        for x in [corners[p], g.0, g.1, g.2] { out.push(x) }
+    }
+}
 
 /// Vertices that have no row yet: this, or NONE.
 priv const NEW: u32 = 0xfffffffe
 
+/// Where a depth first walk is: at corner `c`, reached from a face with the rows `opposite`, `a` and `b`. The last two are also those after and before `c`. `n` rows are given out,
+/// `top` is the end of its stack, faces before `face` are done.
+@derive(Copy)
+priv struct Walker { c: u32, opposite: u32, a: u32, b: u32, n: u64, top: u64, face: u64, torn: u8 }
+
+/// What a depth first walk writes. `done` is `torn` of the layer, with 128 for faces that are done, and one more for what isn't there. `row` is NEW for vertices inside the
+/// surface to begin with.
+priv struct Path { row: Vec<u32>, near: Vec<u32>, done: Vec<u8>, stack: Vec<u32> }
+priv const DONE: u8 = 128
+@overflow(wrap)
+priv fn path_of(h: Hull, layer: u64) -> Path {
+    let faces = h.net.across.len() / 4
+    let rows = if layer == NOWHERE { h.net.rim.len() } else { h.cut[layer].rim.len() }
+    let p = Path { row: Vec.filled(rows, NEW), near: Vec.filled(rows * 4 + 4, 0u32), done: Vec.filled(faces + 1, 0u8), stack: Vec.filled(1024, 0u32) }
+    if layer == NOWHERE { mark_rim(h.net.rim, mut p.row) } else { mark_rim(h.cut[layer].rim, mut p.row); gather(h.cut[layer].torn, mut p.done.items.slice_mut(0, faces)) }
+    p.done[faces] = DONE
+    p
+}
+@overflow(wrap)
+priv fn order_of(move p: Path, w: Walker) -> Option<Order> {
+    if w.torn != 0 { return .None }
+    p.near.truncate(w.n * 4)
+    .Some(Order { corners: [], near: move p.near, row: move p.row })
+}
+priv const START: Walker = Walker { c: 0, opposite: 0, a: 0, b: 0, n: 0, top: 0, face: 0, torn: 0 }
+
+/// Depth first orders for some layers, None if one is damaged. In a large surface a step has to wait for the one before most of the time, so two are made at once.
+@overflow(wrap)
+priv fn deep_orders(h: Hull, on: [u64]) -> Option<Vec<Order>> {
+    let out: Vec<Order> = []
+    let i: u64 = 0
+    // As long as the surface stays in the cache there is little to wait for, and a layer's own surface is made quickly
+    if h.net.across.len() < IN_CACHE {
+        for layer in on {
+            if layer == NOWHERE { out.push(plain_order(h.net.vertex, h.net.across, h.net.rim)??return .None); continue }
+            let across = h.net.across.clone()
+            for c in h.cut[layer].seams { across[h.net.across[c.to_u64()].to_u64()] = NONE; across[c.to_u64()] = NONE }
+            out.push(plain_order(h.cut[layer].own, across, h.cut[layer].rim)??return .None)
+        }
+        return .Some(move out)
+    }
+    while i < on.len() {
+        let a = path_of(h, on[i])
+        let m: [u32] = own_of(h, on[i])
+        if on.len() - i == 1 { let w = walk_one(h.net, m, mut a, START, true); out.push(order_of(move a, w)??return .None); break }
+        let b = path_of(h, on[i + 1])
+        let n: [u32] = own_of(h, on[i + 1])
+        let w = walk_two(h.net, m, n, mut a, mut b)
+        out.push(order_of(move a, w.0)??return .None)
+        out.push(order_of(move b, w.1)??return .None)
+        i += 2
+    }
+    .Some(move out)
+}
+/// The order of a surface that has its seams as rims
+@overflow(wrap)
+priv fn plain_order(vertex: [u32], across: [u32], rim: [u8]) -> Option<Order> {
+    let faces = across.len() / 4
+    let p = Path { row: Vec.filled(rim.len(), NEW), near: Vec.filled(rim.len() * 4 + 4, 0u32), done: Vec.filled(faces + 1, 0u8), stack: Vec.filled(1024, 0u32) }
+    mark_rim(rim, mut p.row)
+    p.done[faces] = DONE
+    let w = START
+    while step_plain(vertex, across, mut p.row, mut p.near, mut p.done, mut p.stack, mut w) { p.stack.append_move(Vec.filled(p.stack.len(), 0u32)) }
+    order_of(move p, w)
+}
+/// All of a walk where no edge is a seam, also from one part of the surface to the next. True if it needs a larger stack to go on.
 @inline(never)
 @overflow(wrap)
-priv fn deep_order(n: Net) -> Option<Order> {
-    let row: Vec<u32> = Vec.filled(n.rim.len(), NONE)
-    for v in 0..n.rim.len() { if n.rim[v] == 0 { row[v] = NEW } }
-    let out: Vec<u32> = Vec.filled(n.rim.len(), 0u32)
-    let done: Vec<u8> = Vec.filled(n.across.len() / 4, 0u8)
-    let .Some(k) = go_deep(n.vertex, n.across, mut row, mut out, mut done) else { return .None }
-    out.truncate(k)
-    .Some(Order { corners: move out, row: move row })
+priv fn step_plain(vertex: [u32], across: [u32], mut row: [u32], mut near: [u32], mut done: [u8], mut stack: [u32], mut w: Walker) -> bool {
+    let faces = done.len() - 1
+    let v = w
+    let go = v.top > 0
+    loop {
+        if go { while turn_plain(vertex, across, mut row, mut near, mut done, mut stack, mut v) {} }
+        if v.torn != 0 { w = v; return false }
+        if v.top + 4 > stack.len() { w = v; return true }
+        while v.face < faces && done[v.face] >= DONE { v.face += 1 }
+        if v.face == faces { w = v; return false }
+        go = start_at(vertex, across, [], mut row, mut near, mut done, mut stack, mut v, (v.face * 4).to_u32())
+    }
 }
-
-/// Depth first. In `row`, NEW is for vertices inside the surface.
+/// `turn` with a branch for each case: guessing the way is faster than finding out when nothing has to be waited for.
 @inline(always)
 @overflow(wrap)
-priv fn go_deep(vertex: [u32], across: [u32], mut row: [u32], mut out: [u32], mut done: [u8]) -> Option<u64> {
-    let n: u64 = 0
-    let stack: Vec<u32> = []
-    for face in 0..done.len() {
-        if done[face] != 0 { continue }
-        let c = (face * 4).to_u32()
-        for k in [c + 1, c + 2] { let v = vertex[k.to_u64()].to_u64(); if row[v] >= NEW { row[v] = n.to_u32(); out[n] = k; n += 1 } }
-        loop {
-            done[(c >> 2).to_u64()] = 1
-            let v = vertex[c.to_u64()].to_u64()
-            let right = across[after(c).to_u64()]
-            let r = row[v]
-            if r >= NEW {
-                row[v] = n.to_u32()
-                out[n] = c
-                n += 1
-                if r == NEW { if right == NONE { return .None }; c = right; continue }
-            }
-            let left = across[before(c).to_u64()]
-            let no_right = if right == NONE { true } else { done[(right >> 2).to_u64()] != 0 }
-            let no_left = if left == NONE { true } else { done[(left >> 2).to_u64()] != 0 }
-            if !no_right { if !no_left { stack.push(left) }; c = right; continue }
-            if !no_left { c = left; continue }
-            c = NONE
-            while stack.len() > 0 {
-                let k = stack[stack.len() - 1]
-                stack.truncate(stack.len() - 1)
-                if done[(k >> 2).to_u64()] == 0 { c = k; break }
-            }
-            if c == NONE { break }
+priv fn turn_plain(vertex: [u32], across: [u32], mut row: [u32], mut near: [u32], mut done: [u8], mut stack: [u32], mut w: Walker) -> bool {
+    let c = w.c
+    let nowhere = (done.len() - 1).to_u32()
+    done[(c >> 2).to_u64()] = DONE
+    let v = vertex[c.to_u64()].to_u64()
+    let right = across[after(c).to_u64()]
+    let right_done = done[(if right >> 2 < nowhere { right >> 2 } else { nowhere }).to_u64()] != 0
+    let mine = row[v]
+    if mine >= NEW {
+        let inside = mine == NEW
+        mine = w.n.to_u32()
+        row[v] = mine
+        put_four_u32(mut near[w.n * 4..w.n * 4 + 4], c, w.opposite, w.a, w.b)
+        w.n += 1
+        // Around a new vertex inside the surface nothing is done yet
+        if inside {
+            if right_done { w.torn = 1; return false }
+            w.c = right; w.opposite = w.a; w.a = mine
+            return true
         }
     }
-    .Some(n)
+    let left = across[before(c).to_u64()]
+    let left_done = done[(if left >> 2 < nowhere { left >> 2 } else { nowhere }).to_u64()] != 0
+    if !right_done {
+        if !left_done { put_four_u32(mut stack[w.top..w.top + 4], left, w.b, w.a, mine); w.top += 4 }
+        w.c = right; w.opposite = w.a; w.a = mine
+        return w.top + 4 <= stack.len()
+    }
+    if !left_done { w.c = left; w.opposite = w.b; w.b = mine; return true }
+    resume(done, stack, mut w)
+}
+/// Up to this many corners, orders are made one at a time.
+priv const IN_CACHE: u64 = 1048576
+priv fn own_of(h: Hull, layer: u64) -> [u32] from { h } { if layer == NOWHERE { h.first[0..0] } else { h.cut[layer].own.view_of() } }
+
+/// Gets a walk going that stopped: it needs more room, or another part of the surface. False if it's done.
+@overflow(wrap)
+priv fn on_again(n: Net, own: [u32], mut p: Path, mut w: Walker) -> bool {
+    if w.top + 4 > p.stack.len() { p.stack.append_move(Vec.filled(p.stack.len(), 0u32)); if w.top > 0 { return true } }
+    set_out(n.vertex, n.across, own, mut p.row, mut p.near, mut p.done, mut p.stack, mut w)
+}
+/// All of a walk, or the rest of one that is under way or done
+@inline(never)
+priv fn walk_one(n: Net, own: [u32], mut p: Path, from: Walker, go: bool) -> Walker {
+    let w = from
+    if !go { return w }
+    if w.n > 0 { step_one(n.vertex, n.across, own, mut p.row, mut p.near, mut p.done, mut p.stack, mut w) }
+    while on_again(n, own, mut p, mut w) { step_one(n.vertex, n.across, own, mut p.row, mut p.near, mut p.done, mut p.stack, mut w) }
+    w
+}
+priv fn walk_two(n: Net, own: [u32], own2: [u32], mut p: Path, mut q: Path) -> (Walker, Walker) {
+    let (v, x) = (START, START)
+    let (a, b) = (on_again(n, own, mut p, mut v), on_again(n, own2, mut q, mut x))
+    while a && b {
+        let k = step_two(n.vertex, n.across, own, mut p.row, mut p.near, mut p.done, mut p.stack, mut v, own2, mut q.row, mut q.near, mut q.done, mut q.stack, mut x)
+        if k & 1 == 0 { a = on_again(n, own, mut p, mut v) }
+        if k & 2 == 0 { b = on_again(n, own2, mut q, mut x) }
+    }
+    (walk_one(n, own, mut p, v, a), walk_one(n, own2, mut q, x, b))
+}
+
+// These go on until a walk stops, and `step_two` answers which ones still go: 1 and 2. They have copies of the walks, because what other functions get doesn't stay in registers.
+@inline(never)
+priv fn step_one(vertex: [u32], across: [u32], own: [u32], mut row: [u32], mut near: [u32], mut done: [u8], mut stack: [u32], mut w: Walker) {
+    let v = w
+    while turn(vertex, across, own, mut row, mut near, mut done, mut stack, mut v, false, true) {}
+    w = v
+}
+@inline(never)
+priv fn step_two(vertex: [u32], across: [u32], own: [u32], mut row: [u32], mut near: [u32], mut done: [u8], mut stack: [u32], mut w: Walker,
+    own2: [u32], mut row2: [u32], mut near2: [u32], mut done2: [u8], mut stack2: [u32], mut w2: Walker) -> u32 {
+    let (v, x) = (w, w2)
+    let k: u32 = 3
+    while k == 3 {
+        if !turn(vertex, across, own, mut row, mut near, mut done, mut stack, mut v, true, true) { k = 2 }
+        if !turn(vertex, across, own2, mut row2, mut near2, mut done2, mut stack2, mut x, true, true) { k = k & 1 }
+    }
+    w = v
+    w2 = x
+    k
+}
+/// One step of a walk. False if it has to stop, because its stack is empty or full.
+@inline(always)
+@overflow(wrap)
+priv fn turn(vertex: [u32], across: [u32], own: [u32], mut row: [u32], mut near: [u32], mut done: [u8], mut stack: [u32], mut w: Walker, several: bool, seams: bool) -> bool {
+    if stride(vertex, across, own, mut row, mut near, mut done, mut stack, mut w, several, seams) { return w.top + 4 <= stack.len() }
+    resume(done, stack, mut w)
+}
+@inline(always)
+@overflow(wrap)
+priv fn mark_rim(rim: [u8], mut row: [u32]) { for v in 0..rim.len() { row[v] = if rim[v] == 0 { NEW } else { NONE } } }
+
+/// One face further, false if there is none left around this one. With `several` walks at once nothing here branches that can't be predicted.
+@inline(always)
+@overflow(wrap)
+priv fn stride(vertex: [u32], across: [u32], own: [u32], mut row: [u32], mut near: [u32], mut done: [u8], mut stack: [u32], mut w: Walker, several: bool, seams: bool) -> bool {
+    let c = w.c
+    let nowhere = (done.len() - 1).to_u32()
+    let here = done[(c >> 2).to_u64()]
+    done[(c >> 2).to_u64()] = here | DONE
+    let v = vertex[c.to_u64()].to_u64()
+    if seams { if (here >> ((c & 3) + 4).to_u8()) & 1 != 0 { v = own[c.to_u64()].to_u64() } }
+    let r = row[v]
+    let mine = if r >= NEW { w.n.to_u32() } else { r }
+    row[v] = mine
+    put_four_u32(mut near[w.n * 4..w.n * 4 + 4], c, w.opposite, w.a, w.b)
+    w.n += if r >= NEW { 1 } else { 0 }
+    let to_right = after(c)
+    let to_left = before(c)
+    let right = across[to_right.to_u64()]
+    let left = across[to_left.to_u64()]
+    let right_face = if right >> 2 < nowhere { right >> 2 } else { nowhere }
+    let left_face = if left >> 2 < nowhere { left >> 2 } else { nowhere }
+    let right_done = done[right_face.to_u64()] >> 7
+    let left_done = done[left_face.to_u64()] >> 7
+    if seams {
+        right_done = right_done | ((here >> (to_right & 3).to_u8()) & 1)
+        left_done = left_done | ((here >> (to_left & 3).to_u8()) & 1)
+    }
+    // Around a new vertex inside the surface nothing is done yet
+    let inside: u8 = if r == NEW { 1 } else { 0 }
+    w.torn = w.torn | (inside & right_done)
+    if right_done & left_done != 0 { return false }
+    put_four_u32(mut stack[w.top..w.top + 4], left, w.b, w.a, mine)
+    w.top += 4 - ((right_done | left_done | inside) * 4).to_u64()
+    let (a, b) = (w.a, w.b)
+    if !several {
+        // a guess at the way to go saves the time to find out
+        if right_done == 0 { w.c = right; w.opposite = a; w.a = mine } else { w.c = left; w.opposite = b; w.b = mine }
+        return true
+    }
+    // To the left if the right is done. With a condition the compiler would branch after all
+    let m = 0 - right_done.to_u32()
+    w.c = right ^ ((right ^ left) & m)
+    w.opposite = a ^ ((a ^ b) & m)
+    w.a = mine ^ ((mine ^ a) & m)
+    w.b = b ^ ((b ^ mine) & m)
+    true
+}
+@inline(always)
+priv fn put_four_u32(mut o: [u32], a: u32, b: u32, c: u32, e: u32) { o[0] = a; o[1] = b; o[2] = c; o[3] = e }
+
+/// Goes on at the last face that was left aside. False if there is none.
+@inline(always)
+@overflow(wrap)
+priv fn resume(done: [u8], stack: [u32], mut w: Walker) -> bool {
+    while w.top > 0 {
+        w.top -= 4
+        let s = stack[w.top..w.top + 4]
+        if done[(s[0] >> 2).to_u64()] < DONE { w.c = s[0]; w.opposite = s[1]; w.a = s[2]; w.b = s[3]; return true }
+    }
+    false
+}
+/// Goes on at a new part of the surface. False if everything is done. Many surfaces have small parts, so the first steps are made here.
+@inline(never)
+@overflow(wrap)
+priv fn set_out(vertex: [u32], across: [u32], own: [u32], mut row: [u32], mut near: [u32], mut done: [u8], mut stack: [u32], mut w: Walker) -> bool {
+    let faces = done.len() - 1
+    let v = w
+    loop {
+        while v.face < faces && done[v.face] >= DONE { v.face += 1 }
+        if v.face == faces { w = v; return false }
+        if !start_at(vertex, across, own, mut row, mut near, mut done, mut stack, mut v, (v.face * 4).to_u32()) { continue }
+        let more = true
+        for _ in 0..24u32 { if !turn(vertex, across, own, mut row, mut near, mut done, mut stack, mut v, false, true) { more = false; break } }
+        // the stack has room for this many steps
+        if more { w = v; return true }
+    }
+}
+@inline(never)
+priv fn set_out_at(vertex: [u32], across: [u32], own: [u32], mut row: [u32], mut near: [u32], mut done: [u8], mut stack: [u32], mut w: Walker, c: u32) -> bool {
+    start_at(vertex, across, own, mut row, mut near, mut done, mut stack, mut w, c)
+}
+/// Starts at corner `c`, whose face isn't done yet. False if there's nothing around it.
+@inline(always)
+@overflow(wrap)
+priv fn start_at(vertex: [u32], across: [u32], own: [u32], mut row: [u32], mut near: [u32], mut done: [u8], mut stack: [u32], mut w: Walker, c: u32) -> bool {
+    // what is across from these two has an edge with `c`
+    let new = row[name_at(vertex, done, own, c).to_u64()] >= NEW
+    for k in [after(c), before(c)] {
+        let v = name_at(vertex, done, own, k).to_u64()
+        if row[v] < NEW { continue }
+        let g = if new { (0u32, 0u32, if w.n > 0 { (w.n - 1).to_u32() } else { 0 }) } else { beside(vertex, across, own, done, row, k, w.n) }
+        put_four_u32(mut near[w.n * 4..w.n * 4 + 4], k, g.0, g.1, g.2)
+        row[v] = w.n.to_u32()
+        w.n += 1
+    }
+    let here = done[(c >> 2).to_u64()]
+    done[(c >> 2).to_u64()] = here | DONE
+    let v = name_at(vertex, done, own, c).to_u64()
+    let inside = row[v] == NEW
+    if new {
+        let g = beside(vertex, across, own, done, row, c, w.n)
+        put_four_u32(mut near[w.n * 4..w.n * 4 + 4], c, g.0, g.1, g.2)
+        row[v] = w.n.to_u32()
+        w.n += 1
+    }
+    // to the right first
+    let (a, b, mine) = (row[name_at(vertex, done, own, after(c)).to_u64()], row[name_at(vertex, done, own, before(c)).to_u64()], row[v])
+    for (k, s) in [(before(c), (b, a, mine)), (after(c), (a, mine, b))] {
+        let o = across[k.to_u64()]
+        let free = if o == NONE || (here >> (k & 3).to_u8()) & 1 != 0 { false } else { done[(o >> 2).to_u64()] < DONE }
+        if free { put_four_u32(mut stack[w.top..w.top + 4], o, s.0, s.1, s.2); w.top += 4 }
+        else if inside && k == after(c) { w.torn = 1 }
+    }
+    resume(done, stack, mut w)
+}
+/// The rows across from corner `c` and on its edge if all of them come before row `p`
+@inline(always)
+@overflow(wrap)
+priv fn beside(vertex: [u32], across: [u32], own: [u32], torn: [u8], row: [u32], c: u32, p: u64) -> (u32, u32, u32) {
+    let o = if is_torn(torn, c) { NONE } else { across[c.to_u64()] }
+    if o != NONE {
+        let x = row[name_at(vertex, torn, own, o).to_u64()]
+        let y = row[name_at(vertex, torn, own, after(o)).to_u64()]
+        let z = row[name_at(vertex, torn, own, before(o)).to_u64()]
+        if x.to_u64() < p && y.to_u64() < p && z.to_u64() < p { return (x, y, z) }
+    }
+    (0, 0, if p > 0 { (p - 1).to_u32() } else { 0 })
 }
 
 /// The order that has the most known neighbours for each vertex.
@@ -925,7 +1304,7 @@ priv fn close_order(n: Net) -> Order {
     let done: Vec<u8> = Vec.filled(n.across.len() / 4, 0u8)
     let k = go_close(n.vertex, n.across, mut row, mut out, mut done)
     out.truncate(k)
-    Order { corners: move out, row: move row }
+    Order { corners: move out, near: [], row: move row }
 }
 
 /// In `row`, NEW is for vertices that weren't seen yet, NONE for those that were.
@@ -1056,27 +1435,21 @@ priv fn follow_row(s: Span, size: u64, mut was: [i32; 16], steps: [i32], mut v: 
     for k in 0..size { let x = wrapped(s, was[k] + steps[k]); was[k] = x; v[k] = x }
 }
 
-/// The value the face across from `c` would have there if both lay flat, if its corners come before row `p`.
+/// The value the face across from each corner would have there if both lay flat, if its corners come before row `p`.
 @inline(always)
 @overflow(wrap)
-priv fn flat(across: [u32], vertex: [u32], row: [u32], order: [u32], s: Span, size: u64, steps: [i32], mut v: [i32]) {
-    for p in 0..order.len() {
-        let c = order[p]
-        let o = across[c.to_u64()]
-        let a: u64 = 0
-        let b: u64 = 0
-        let e = p - 1
-        if o != NONE {
-            let x = row[vertex[o.to_u64()].to_u64()].to_u64()
-            let y = row[vertex[after(o).to_u64()].to_u64()].to_u64()
-            let z = row[vertex[before(o).to_u64()].to_u64()].to_u64()
-            if x < p && y < p && z < p { a = x; b = y; e = z }
-        }
-        if p == 0 { for k in 0..size { v[k] = back(s, 0, steps[k]) }; continue }
-        for k in 0..size { v[p * size + k] = back(s, v[b * size + k] + v[e * size + k] - v[a * size + k], steps[p * size + k]) }
+priv fn flat(near: [u32], s: Span, size: u64, steps: [i32], mut v: [i32]) {
+    for k in 0..size { v[k] = back(s, 0, steps[k]) }
+    for p in 1..near.len() / 4 {
+        let q = near[p * 4..p * 4 + 4]
+        let a = q[1].to_u64() * size
+        let b = q[2].to_u64() * size
+        let e = q[3].to_u64() * size
+        let g = [0i32; 16]
+        for k in 0..size { g[k] = back(s, v[b + k] + v[e + k] - v[a + k], steps[p * size + k]) }
+        for k in 0..size { v[p * size + k] = g[k] }
     }
 }
-
 /// The mean of some of the flat faces around: for each of them, a coder says whether it counts.
 @inline(always)
 @overflow(wrap)
@@ -1265,13 +1638,13 @@ priv fn lie_of(vertex: [u32], places: [f64], c: u32) -> Lie {
     if l == 0 { Lie { long: 1, along: 0, high: 0, real: 0 } } else { Lie { long: l, along: along.to_i64(), high, real: 1 } }
 }
 @inline(never)
-priv fn unfold_one(base: Net, places: [f64], n: Net, o: Order, x: Sheet, all: [i32], mut v: [i32]) -> bool {
+priv fn unfold_one(base: Net, places: [f64], n: Net, row: [u32], order: [u32], x: Sheet, all: [i32], mut v: [i32]) -> bool {
     let none: Vec<i32> = []
-    unfold_small(base.vertex, places, n.vertex, o.row, o.corners, x, x, false, all[x.from..x.from + x.count], [], mut v, mut none)
+    unfold_small(base.vertex, places, n.vertex, row, order, x, x, false, all[x.from..x.from + x.count], [], mut v, mut none)
 }
 @inline(never)
-priv fn unfold_two(base: Net, places: [f64], n: Net, o: Order, x: Sheet, y: Sheet, all: [i32], mut v: [i32], mut w: [i32]) -> bool {
-    unfold_small(base.vertex, places, n.vertex, o.row, o.corners, x, y, true, all[x.from..x.from + x.count], all[y.from..y.from + y.count], mut v, mut w)
+priv fn unfold_two(base: Net, places: [f64], n: Net, row: [u32], order: [u32], x: Sheet, y: Sheet, all: [i32], mut v: [i32], mut w: [i32]) -> bool {
+    unfold_small(base.vertex, places, n.vertex, row, order, x, y, true, all[x.from..x.from + x.count], all[y.from..y.from + y.count], mut v, mut w)
 }
 @overflow(wrap)
 priv fn sheet_of(d: [u8], t: Task) -> Sheet {
@@ -1459,6 +1832,27 @@ priv fn turned4(m: simd<bool, 4>, x: simd<i32, 4>, y: simd<i32, 4>, half: simd<i
     (pick(m, less(a, less(other ^ y, other)), x), pick(m, less(b, less(other ^ x, other)), y))
 }
 
+/// Where directions are on the folded square, from its middle: b and e, or if a is negative the outer triangles. |a| + |b| + |e| is `half`.
+@inline(always)
+priv fn on_square(a: simd<i32, 4>, b: simd<i32, 4>, e: simd<i32, 4>, half: simd<i32, 4>) -> (simd<i32, 4>, simd<i32, 4>) {
+    let zero = i4(0)
+    let mb = b >> 31
+    let me = e >> 31
+    let fb = less(half, size4(e))
+    let fe = less(half, size4(b))
+    let behind = a < zero
+    let x = pick(behind, less(fb ^ mb, mb), b)
+    let y = pick(behind, less(fe ^ me, me), e)
+    // points on the rim have two names: keep one
+    let rx = size4(x) == half
+    let ry = size4(y) == half
+    let differ = (x ^ y) < zero
+    let corner = rx & ry
+    let nx = pick(ry & differ, less(zero, x), x)
+    let ny = pick(rx & differ, less(zero, y), y)
+    (pick(corner, half, nx), pick(corner, half, ny))
+}
+
 /// Normals from the faces around them, when places are below 1 << 17 and `full` is below 1 << 20.
 @inline(never)
 @overflow(wrap)
@@ -1504,23 +1898,9 @@ priv fn unlean_small(d: [u8], named: [u32], leans: [f64], order: [u32], full: i3
         m = std.simd.i32x4.from_array(turn)
         a = less(a ^ m, m)
         b = less(b ^ m, m)
-        // on the square, from its middle: b and e, or if a is negative the outer triangles
-        let mb = b >> 31
-        let me = e >> 31
-        let fb = less(half, size4(e))
-        let fe = less(half, size4(b))
-        let behind = a < zero
-        let x = pick(behind, less(fb ^ mb, mb), b)
-        let y = pick(behind, less(fe ^ me, me), e)
-        // points on the rim have two names: keep one
-        let rx = size4(x) == half
-        let ry = size4(y) == half
-        let differ = (x ^ y) < zero
-        let corner = rx & ry
-        let nx = pick(ry & differ, less(zero, x), x)
-        let ny = pick(rx & differ, less(zero, y), y)
-        x = pick(corner, half, nx)
-        y = pick(corner, half, ny)
+        let o = on_square(a, b, e, half)
+        let x = o.0
+        let y = o.1
         // see `returned`
         let out = plus(size4(x), size4(y)) > half
         let i = turned4(out, x, y, half)
@@ -1653,29 +2033,31 @@ priv fn finish(d: [u8], mut t: Task, all: [i32], n: Option<view Net>, base: Opti
     }
     let .Some(net) = n else { return .None }
     let .Some(o) = order else { return .None }
+    let list: Vec<u32> = []
     if t.method == 1 {
-        if size == 2 { flat(net.across, net.vertex, o.row, o.corners, s, 2, steps, mut v) }
-        else if size == 3 { flat(net.across, net.vertex, o.row, o.corners, s, 3, steps, mut v) }
-        else if size == 4 { flat(net.across, net.vertex, o.row, o.corners, s, 4, steps, mut v) }
-        else { flat(net.across, net.vertex, o.row, o.corners, s, size, steps, mut v) }
+        if o.near.len() == 0 { near_rows(net, o.corners, o.row, mut list) }
+        let near: [u32] = if o.near.len() == 0 { list } else { o.near }
+        if size == 2 { flat(near, s, 2, steps, mut v) } else if size == 3 { flat(near, s, 3, steps, mut v) } else if size == 4 { flat(near, s, 4, steps, mut v) } else { flat(near, s, size, steps, mut v) }
         return .Some(move v)
     }
+    if o.near.len() > 0 { list = corners_of(o) }
+    let corners: [u32] = if o.near.len() > 0 { list } else { o.corners }
     if t.method == 4 {
         let w = walk_of(net, o.row)
-        let fine = if size == 3 { mean(d, w, o.corners, s, mut t.folds, mut t.many, 3, steps, mut v) } else { mean(d, w, o.corners, s, mut t.folds, mut t.many, size, steps, mut v) }
+        let fine = if size == 3 { mean(d, w, corners, s, mut t.folds, mut t.many, 3, steps, mut v) } else { mean(d, w, corners, s, mut t.folds, mut t.many, size, steps, mut v) }
         return if fine { .Some(move v) } else { .None }
     }
     let .Some(b) = base else { return .None }
     let .Some(p) = places else { return .None }
     let small = p.real.len() > 0
     if t.method == 6 {
-        if small { unlean_small(d, net.vertex, leans_small(b.vertex, p.real, net.vertex, net.rim.len()), o.corners, t.full, mut t.folds[0], steps, mut v) }
-        else { unlean(d, net.vertex, leans_of(b.vertex, p.whole, net.vertex, net.rim.len()), o.corners, t.full, mut t.folds[0], steps, mut v) }
+        if small { unlean_small(d, net.vertex, leans_small(b.vertex, p.real, net.vertex, net.rim.len()), corners, t.full, mut t.folds[0], steps, mut v) }
+        else { unlean(d, net.vertex, leans_of(b.vertex, p.whole, net.vertex, net.rim.len()), corners, t.full, mut t.folds[0], steps, mut v) }
         return .Some(move v)
     }
     let x = sheet_of(d, t)
-    if small { if unfold_one(b, p.real, net, o, x, all, mut v) { return .Some(move v) } }
-    else { if unfold(b.vertex, p.whole, net.vertex, o.row, o.corners, x.sides, s, steps, mut v) { return .Some(move v) } }
+    if small { if unfold_one(b, p.real, net, o.row, corners, x, all, mut v) { return .Some(move v) } }
+    else { if unfold(b.vertex, p.whole, net.vertex, o.row, corners, x.sides, s, steps, mut v) { return .Some(move v) } }
     .None
 }
 
@@ -1696,15 +2078,16 @@ priv fn width_of(stored: u32) -> u64 { if stored == 1 || stored == 2 || stored =
 /// Decodes a Draco mesh in format 2.2, the one that glTF uses. `most` limits its triangles. None if it's damaged or something else
 @overflow(wrap)
 pub fn decode(d: [u8], most: u64) -> Option<DecodedMesh> {
-    if d.len() < 12 { return .None }
-    if d[0] != 68u8 || d[1] != 82u8 || d[2] != 65u8 || d[3] != 67u8 || d[4] != 79u8 || d[5] != 2u8 || d[6] != 2u8 || d[7] != 1u8 || d[10] & 128u8 != 0u8 { return .None }
+    if !is_draco(d) { return .None }
     let f = Feed { at: 11, bad: false }
     let hull: Option<Hull> = .None
     let corners: Vec<u32> = []
     let indices: Vec<u32> = []
     let points: u64 = 0
     if d[8] == 1u8 {
-        let .Some(h) = surface(d, mut f, most) else { return .None }
+        let torn: Vec<Coder> = []
+        let .Some(h) = surface(d, mut f, most, mut torn) else { return .None }
+        if !cut_layers(d, mut h, torn) { return .None }
         let .Some(c) = points_of(h, mut indices) else { return .None }
         corners = move c
         points = corners.len()
@@ -1732,29 +2115,93 @@ pub fn decode(d: [u8], most: u64) -> Option<DecodedMesh> {
         for v in indices { if v.to_u64() >= points { return .None } }
     } else { return .None }
 
-    // Values of an attribute group are along the surface or one of its layers, in one of two orders. Groups that do the same share it.
     let groups = take_byte(d, mut f).to_u64()
+    if f.bad { return .None }
     let orders: Vec<Order> = []
-    let which: Vec<(u64, bool)> = []
-    let used: Vec<u64> = []
+    let ways = Ways { which: [], used: Vec.filled(groups, 0u64), deep: [] }
+    let counts = [points].to_vec()
     if hull is .Some(h) {
-        for _ in 0..groups {
-            let layer = take_byte(d, mut f).to_u64()
-            let split = take_byte(d, mut f) == 1
-            let close = take_byte(d, mut f)
-            if f.bad || close > 1 || (layer < 128 && layer >= h.layers.len()) || (layer >= 128 && split) || (split && close == 1) { return .None }
-            let on = if split { h.layers[layer] } else { NOWHERE }
-            let at: u64 = 0
-            while at < which.len() && (which[at].0 != on || which[at].1 != (close == 1)) { at += 1 }
-            used.push(at)
-            if at < which.len() { continue }
-            which.push((on, close == 1))
-            if close == 1 { orders.push(close_order(h.net)); continue }
-            let .Some(o) = deep_order(net_of(h, on)) else { return .None }
-            orders.push(move o)
+        ways = ways_of(d, mut f, h, groups) ?? return .None
+        let .Some(made) = deep_orders(h, ways.deep) else { return .None }
+        orders = in_turn(h, ways, move made) ?? return .None
+        counts = [o.len() for o in orders]
+    }
+    let .Some(m) = numbers_of(d, mut f, groups, ways.used, counts, hull is .Some(_)) else { return .None }
+    let Numbers { fields, tasks, whose, steps } = move m
+    let which: [(u64, bool)] = ways.which
+    let places: Option<Places> = .None
+    let k: u64 = 0
+    let (spatial, small) = spatial_of(tasks)
+    let nets: Vec<Net> = []
+    let made: Vec<u64> = []
+    if hull is .Some(h) { made = own_nets(h, which, fields, tasks, whose, mut nets) }
+    while k < tasks.len() {
+        let i = whose[k]
+        // two attributes with texture coordinates, one after the other
+        if k + 1 < tasks.len() && folded(tasks[k]) && folded(tasks[k + 1]) && fields[whose[k + 1]].rows == fields[i].rows { if hull is .Some(h) { if places is .Some(p) { if p.real.len() > 0 {
+            let x = sheet_of(d, tasks[k])
+            let y = sheet_of(d, tasks[k + 1])
+            let v: Vec<i32> = Vec.filled(x.count, 0i32)
+            let w: Vec<i32> = Vec.filled(y.count, 0i32)
+            let at = fields[i].rows
+            if !unfold_two(h.net, p.real, layer_net(h, nets, made, which[at].0), orders[at].row, corners_of(orders[at]), x, y, steps, mut v, mut w) { return .None }
+            fields[i].values = move v
+            fields[whose[k + 1]].values = move w
+            k += 2
+            continue
+        } } } }
+        let mine = spatial && is_place(tasks[k], fields[i]) && places is .None
+        if hull is .Some(h) {
+            let at = fields[i].rows
+            let .Some(v) = finish(d, mut tasks[k], steps, .Some(layer_net(h, nets, made, which[at].0)), .Some(h.net), match places { .Some(p) => .Some(p), .None => .None }, .Some(orders[at])) else { return .None }
+            if mine && which[at].0 == NOWHERE { places = .Some(places_of(orders[at].row, v, small)) }
+            fields[i].values = move v
+        } else {
+            let .Some(v) = finish(d, mut tasks[k], steps, .None, .None, .None, .None) else { return .None }
+            fields[i].values = move v
         }
+        k += 1
     }
 
+    let rows: Vec<Vec<u32>> = []
+    if hull is .Some(h) { for i in 0..orders.len() { rows.push(rows_of(h, corners, which[i].0, orders[i]) ?? return .None) } } else { rows.push([]) }
+    .Some(DecodedMesh { indices: move indices, points, fields: move fields, rows: move rows })
+}
+
+/// Values of an attribute group are along the surface or one of its layers, in one of two orders. Groups that do the same share it: `used` has the number of theirs in `which`.
+/// `deep` are the layers of those that are depth first.
+priv struct Ways { which: Vec<(u64, bool)>, used: Vec<u64>, deep: Vec<u64> }
+@overflow(wrap)
+priv fn ways_of(d: [u8], mut f: Feed, h: Hull, groups: u64) -> Option<Ways> {
+    let w = Ways { which: [], used: [], deep: [] }
+    for _ in 0..groups {
+        let layer = take_byte(d, mut f).to_u64()
+        let split = take_byte(d, mut f) == 1
+        let close = take_byte(d, mut f)
+        if f.bad || close > 1 || (layer < 128 && layer >= h.layers.len()) || (layer >= 128 && split) || (split && close == 1) { return .None }
+        let on = if split { h.layers[layer] } else { NOWHERE }
+        let at: u64 = 0
+        while at < w.which.len() && (w.which[at].0 != on || w.which[at].1 != (close == 1)) { at += 1 }
+        w.used.push(at)
+        if at < w.which.len() { continue }
+        w.which.push((on, close == 1))
+        if close == 0 { w.deep.push(on) }
+    }
+    .Some(move w)
+}
+/// All orders, where `made` has the depth first ones
+priv fn in_turn(h: Hull, w: Ways, move made: Vec<Order>) -> Option<Vec<Order>> {
+    let orders: Vec<Order> = []
+    made.reverse()
+    for x in w.which { if x.1 { orders.push(close_order(h.net)) } else { orders.push(made.pop() ?? return .None) } }
+    .Some(move orders)
+}
+
+/// Attributes without their values, how to get these, and the steps to do so. Task `i` is for field `whose[i]`.
+priv struct Numbers { fields: Vec<DecodedAttribute>, tasks: Vec<Task>, whose: Vec<u64>, steps: Vec<i32> }
+/// Reads all that is written for the attributes. `counts` has how many rows each order has, `along` is false if there's no surface.
+@overflow(wrap)
+priv fn numbers_of(d: [u8], mut f: Feed, groups: u64, used: [u64], counts: [u64], along: bool) -> Option<Numbers> {
     // First only find out where everything is
     let fields: Vec<DecodedAttribute> = []
     let tasks: Vec<Task> = []
@@ -1770,14 +2217,14 @@ pub fn decode(d: [u8], most: u64) -> Option<DecodedMesh> {
             let _ = take_byte(d, mut f)
             let id = take_varint(d, mut f)
             if f.bad || size == 0 || size > 16 || width_of(stored) == 0 { return .None }
-            fields.push(DecodedAttribute { id, role, stored, size, coding: 0, values: [], low: [0.0f32; 16], step: 0.0, rows: if hull is .Some(_) { used[g] } else { 0 } })
+            fields.push(DecodedAttribute { id, role, stored, size, coding: 0, values: [], low: [0.0f32; 16], step: 0.0, rows: used[g] })
         }
         for i in starts[g]..fields.len() { fields[i].coding = take_byte(d, mut f); if fields[i].coding > 3 || (fields[i].coding == 3 && fields[i].size != 3) || (fields[i].coding >= 2 && fields[i].stored != 9) { return .None } }
         starts.push(fields.len())
     }
     let total: u64 = 0
     for g in 0..groups {
-        let rows = if hull is .Some(_) { orders[used[g]].corners.len() } else { points }
+        let rows = counts[used[g]]
         for i in starts[g]..starts[g + 1] { if fields[i].coding > 0 { total += rows * fields[i].size } }
     }
     let steps: Vec<i32> = []
@@ -1785,7 +2232,7 @@ pub fn decode(d: [u8], most: u64) -> Option<DecodedMesh> {
     let runs: Vec<Run> = []
     total = 0
     for g in 0..groups {
-        let rows = if hull is .Some(_) { orders[used[g]].corners.len() } else { points }
+        let rows = counts[used[g]]
         for i in starts[g]..starts[g + 1] {
             if fields[i].coding == 0 {
                 let wide = width_of(fields[i].stored)
@@ -1800,7 +2247,7 @@ pub fn decode(d: [u8], most: u64) -> Option<DecodedMesh> {
             // Damaged files may name any number of attributes: get room for the first ones only
             let room = total + rows * size
             if steps.len() < room { room += rows * 64; steps.append_move(Vec.filled((if room < whole { room } else { whole }) - steps.len(), 0i32)) }
-            tasks.push(task_of(d, mut f, rows, size, normal, hull is .Some(_), total, mut runs, mut steps))
+            tasks.push(task_of(d, mut f, rows, size, normal, along, total, mut runs, mut steps))
             total += rows * size
             whose.push(i)
             if f.bad { return .None }
@@ -1819,65 +2266,173 @@ pub fn decode(d: [u8], most: u64) -> Option<DecodedMesh> {
 
     // Then read it
     read_runs(d, mut runs, mut steps)
-    let places: Option<Places> = .None
-    let k: u64 = 0
+    .Some(Numbers { fields: move fields, tasks: move tasks, whose: move whose, steps: move steps })
+}
+
+/// Whether some values are guessed from places, and whether these are small enough for the fast way
+priv fn spatial_of(tasks: [Task]) -> (bool, bool) {
     let spatial = false
     let small = true
     for t in tasks {
         if t.normal && t.method == 6 { spatial = true; if t.full >= 1 << 20 { small = false } }
         if !t.normal && t.method == 5 { spatial = true; if t.span.low <= 0 - (1 << 20) || t.span.high >= 1 << 20 { small = false } }
     }
-    while k < tasks.len() {
-        let i = whose[k]
-        // two attributes with texture coordinates, one after the other
-        if k + 1 < tasks.len() && folded(tasks[k]) && folded(tasks[k + 1]) && fields[whose[k + 1]].rows == fields[i].rows { if hull is .Some(h) { if places is .Some(p) { if p.real.len() > 0 {
-            let x = sheet_of(d, tasks[k])
-            let y = sheet_of(d, tasks[k + 1])
-            let v: Vec<i32> = Vec.filled(x.count, 0i32)
-            let w: Vec<i32> = Vec.filled(y.count, 0i32)
-            let at = fields[i].rows
-            if !unfold_two(h.net, p.real, net_of(h, which[at].0), orders[at], x, y, steps, mut v, mut w) { return .None }
-            fields[i].values = move v
-            fields[whose[k + 1]].values = move w
-            k += 2
-            continue
-        } } } }
-        let mine = spatial && tasks[k].size == 3 && !tasks[k].normal && fields[i].role == 0 && places is .None
-        if hull is .Some(h) {
-            let at = fields[i].rows
-            let .Some(v) = finish(d, mut tasks[k], steps, .Some(net_of(h, which[at].0)), .Some(h.net), match places { .Some(p) => .Some(p), .None => .None }, .Some(orders[at])) else { return .None }
-            if mine && which[at].0 == NOWHERE { places = .Some(places_of(orders[at].row, v, small)) }
-            fields[i].values = move v
-        } else {
-            let .Some(v) = finish(d, mut tasks[k], steps, .None, .None, .None, .None) else { return .None }
-            fields[i].values = move v
-        }
-        k += 1
+    (spatial, small)
+}
+/// Some ways to guess values need a layer's surface by itself. The answer says which of `nets` a cut has
+priv fn own_nets(h: Hull, which: [(u64, bool)], fields: [DecodedAttribute], tasks: [Task], whose: [u64], mut nets: Vec<Net>) -> Vec<u64> {
+    let made = Vec.filled(h.cut.len(), NOWHERE)
+    for x in 0..tasks.len() {
+        let at = which[fields[whose[x]].rows].0
+        if at != NOWHERE && tasks[x].method > 1 && tasks[x].method < 7 { if made[at] == NOWHERE { made[at] = nets.len(); nets.push(net_of(h, at)) } }
     }
-
-    let rows: Vec<Vec<u32>> = []
-    if hull is .Some(h) {
-        for i in 0..orders.len() {
-            let list: Vec<u32> = Vec.filled(points, 0u32)
-            if !point_rows(corners, net_of(h, which[i].0).vertex, orders[i].row, orders[i].corners.len(), mut list) { return .None }
-            rows.push(move list)
-        }
-    } else { rows.push([]) }
-    .Some(DecodedMesh { indices: move indices, points, fields: move fields, rows: move rows })
+    made
+}
+/// The row that each point has in an order
+priv fn rows_of(h: Hull, corners: [u32], on: u64, o: Order) -> Option<Vec<u32>> {
+    let list: Vec<u32> = Vec.filled(corners.len(), 0u32)
+    let fine = if on == NOWHERE { point_rows(corners, h.net.vertex, [], [], o.row, o.len(), mut list) } else if h.cut[on].whole { point_rows(corners, h.cut[on].own, [], [], o.row, o.len(), mut list) } else { point_rows(corners, h.net.vertex, h.cut[on].torn, h.cut[on].own, o.row, o.len(), mut list) }
+    if fine { .Some(move list) } else { .None }
 }
 
+/// `decode` in steps, for `blood_draco.parallel`: as long as there are `jobs`, do them all with `work`, in any order or at the same time, and give the results to `take`. Then `mesh`
+/// has the same as `decode`
+pub struct Decoding { step: Step, f: Feed, h: Hull, torn: Vec<Coder>, edges: Vec<u32>, seams: Vec<Vec<u32>>, groups: u64, ways: Ways, counts: Vec<u64>, corners: Vec<u32>, indices: Vec<u32>,
+    orders: Vec<Order>, m: Numbers, nets: Vec<Net>, made: Vec<u64>, lead: u64, places: Places, left: Vec<u64>, rows: Vec<Vec<u32>> }
+/// What the jobs are: the seams of a layer, cutting along them, everything that only needs the cut surface, and the values of attributes with the rows of points
+@derive(Copy, Eq)
+priv enum Step { Seams, Cuts, Orders, Values, Done }
+/// What a job of `Decoding` has made
+pub enum Piece { Seams { v: Vec<u32> }, Cut { x: Option<Cut> }, Points { corners: Option<Vec<u32>>, indices: Vec<u32> }, Orders { all: Option<Vec<Order>> }, Numbers { m: Option<Numbers> }, Values { v: Option<Vec<i32>> }, Rows { v: Option<Vec<u32>> } }
+
+/// Starts on a mesh with a surface, which is what byte 8 of the file says if it is 1. `most` is as in `decode`. None if it's damaged
+pub fn Decoding.begin(d: [u8], most: u64) -> Option<Decoding> {
+    if !is_draco(d) || d[8] != 1u8 { return .None }
+    let f = Feed { at: 11, bad: false }
+    let torn: Vec<Coder> = []
+    let .Some(h) = surface(d, mut f, most, mut torn) else { return .None }
+    let x = Decoding { step: .Seams, f, h: move h, torn: move torn, edges: [], seams: [], groups: 0, ways: Ways { which: [], used: [], deep: [] }, counts: [], corners: [], indices: [], orders: [],
+        m: Numbers { fields: [], tasks: [], whose: [], steps: [] }, nets: [], made: [], lead: NOWHERE, places: Places { real: [], whole: [] }, left: [], rows: [] }
+    if x.torn.len() > 0 { x.edges = inner_edges(x.h.net.across) } else if !x.find_ways(d) { return .None }
+    .Some(move x)
+}
+/// How many jobs there are now that don't need each other. 0 if the mesh is done
+pub fn Decoding.jobs(x: Decoding) -> u64 {
+    match x.step { .Seams => x.torn.len(), .Cuts => x.seams.len(), .Orders => x.ways.deep.len() + 2, .Values => x.left.len() + x.orders.len(), .Done => 0 }
+}
+/// Does job `i`
+pub fn Decoding.work(x: Decoding, d: [u8], i: u64) -> Piece {
+    match x.step {
+        .Seams => .Seams { v: torn_edges(d, x.torn[i], x.edges) },
+        .Cuts => .Cut { x: cut_of(x.h.net, x.h.first, x.seams[i].clone()) },
+        .Orders => {
+            if i == 0 { let list: Vec<u32> = []; let c = points_of(x.h, mut list); return .Points { corners: move c, indices: move list } }
+            if i == 1 { let g = x.f.clone(); return .Numbers { m: numbers_of(d, mut g, x.groups, x.ways.used, x.counts, true) } }
+            .Orders { all: deep_orders(x.h, [x.ways.deep[i - 2]]) }
+        },
+        .Values => {
+            if i >= x.left.len() { let o = i - x.left.len(); return .Rows { v: rows_of(x.h, x.corners, x.ways.which[o].0, x.orders[o]) } }
+            let k = x.left[i]
+            let o = x.m.fields[x.m.whose[k]].rows
+            if x.lead != NOWHERE && k < x.lead && (x.m.tasks[k].method == 5 || x.m.tasks[k].method == 6) { return .Values { v: .None } }
+            let t = x.m.tasks[k].clone()
+            .Values { v: finish(d, mut t, x.m.steps, .Some(layer_net(x.h, x.nets, x.made, x.ways.which[o].0)), .Some(x.h.net), if x.lead == NOWHERE { .None } else { .Some(x.places) }, .Some(x.orders[o])) }
+        },
+        .Done => .Rows { v: .None }
+    }
+}
+/// Goes on with the results of all jobs, in their order. False if the mesh is damaged
+pub fn Decoding.take(mut x: Decoding, d: [u8], move made: Vec<Piece>) -> bool {
+    match x.step {
+        .Seams => {
+            let lists: Vec<Vec<u32>> = []
+            for p in move made { if move p is .Seams { v } { lists.push(move v) } }
+            x.seams = name_layers(mut x.h, move lists)
+            x.step = .Cuts
+            x.seams.len() > 0 || x.find_ways(d)
+        },
+        .Cuts => {
+            for p in move made { if move p is .Cut { x: one } { x.h.cut.push(one ?? return false) } }
+            x.find_ways(d)
+        },
+        .Orders => {
+            let deep: Vec<Order> = []
+            let read: Option<Numbers> = .None
+            for p in move made { match move p {
+                .Points { corners, indices } => { x.corners = corners ?? return false; x.indices = move indices },
+                .Numbers { m } => { read = move m },
+                .Orders { all } => { let one = all ?? return false; deep.append_move(move one) },
+                _ => {}
+            } }
+            x.orders = in_turn(x.h, x.ways, move deep) ?? return false
+            let right = [o.len() for o in x.orders]
+            if right != x.counts { read = numbers_of(d, mut x.f, x.groups, x.ways.used, right, true) }
+            x.m = read ?? return false
+            x.find_values(d)
+        },
+        .Values => {
+            let k: u64 = 0
+            for p in move made { match move p {
+                .Values { v } => { x.m.fields[x.m.whose[x.left[k]]].values = v ?? return false; k += 1 },
+                .Rows { v } => x.rows.push(v ?? return false),
+                _ => {}
+            } }
+            x.step = .Done
+            true
+        },
+        .Done => true
+    }
+}
+/// The mesh, once there are no jobs left
+pub fn Decoding.mesh(move x: Decoding) -> DecodedMesh {
+    let Decoding { indices, corners, m, rows, .. } = move x
+    let Numbers { fields, .. } = move m
+    DecodedMesh { indices: move indices, points: corners.len(), fields: move fields, rows: move rows }
+}
+/// Reads which orders the attributes have. How many rows an order has is known once it's made. Until then this is a guess, which is right for all files that make sense.
+@overflow(wrap)
+priv fn Decoding.find_ways(mut x: Decoding, d: [u8]) -> bool {
+    x.groups = take_byte(d, mut x.f).to_u64()
+    if x.f.bad { return false }
+    x.ways = ways_of(d, mut x.f, x.h, x.groups) ?? return false
+    let gaps: u64 = 0
+    for c in x.h.first { if c == NONE { gaps += 1 } }
+    x.counts = [(if w.0 == NOWHERE { x.h.net.rim.len() } else { x.h.cut[w.0].rim.len() }) - gaps for w in x.ways.which]
+    x.step = .Orders
+    true
+}
+/// The attribute with the places comes first if others need them, but those before it in the file can't have them.
+priv fn Decoding.find_values(mut x: Decoding, d: [u8]) -> bool {
+    let (spatial, small) = spatial_of(x.m.tasks)
+    x.made = own_nets(x.h, x.ways.which, x.m.fields, x.m.tasks, x.m.whose, mut x.nets)
+    if spatial { for k in 0..x.m.tasks.len() { let f = x.m.whose[k]; if x.lead == NOWHERE && is_place(x.m.tasks[k], x.m.fields[f]) && x.ways.which[x.m.fields[f].rows].0 == NOWHERE { x.lead = k } } }
+    if x.lead != NOWHERE {
+        let f = x.m.whose[x.lead]
+        let o = x.m.fields[f].rows
+        let .Some(v) = finish(d, mut x.m.tasks[x.lead], x.m.steps, .Some(x.h.net), .Some(x.h.net), .None, .Some(x.orders[o])) else { return false }
+        x.places = places_of(x.orders[o].row, v, small)
+        x.m.fields[f].values = move v
+    }
+    x.left = [k for k in 0..x.m.tasks.len() if k != x.lead]
+    x.step = .Values
+    true
+}
+priv fn is_draco(d: [u8]) -> bool { d.len() >= 12 && d[0] == 68u8 && d[1] == 82u8 && d[2] == 65u8 && d[3] == 67u8 && d[4] == 79u8 && d[5] == 2u8 && d[6] == 2u8 && d[7] == 1u8 && d[10] & 128u8 == 0u8 }
+priv fn is_place(t: Task, f: DecodedAttribute) -> bool { t.size == 3 && !t.normal && f.role == 0 }
+
 priv const NOWHERE: u64 = 0xffffffffffff
-priv fn net_of(h: Hull, layer: u64) -> view Net from { h } { if layer == NOWHERE { h.net } else { h.cut[layer] } }
+/// A layer's own surface if it was made, otherwise that of all
+priv fn layer_net(h: Hull, nets: Vec<Net>, made: Vec<u64>, layer: u64) -> view Net from { h, nets } {
+    if layer != NOWHERE && made[layer] != NOWHERE { return nets[made[layer]] }
+    h.net
+}
 
 @inline(never)
-priv fn point_rows(corners: [u32], vertex: [u32], row: [u32], many: u64, mut out: [u32]) -> bool {
-    let fine = true
-    for p in 0..corners.len() {
-        let r = row[vertex[corners[p].to_u64()].to_u64()]
-        if r.to_u64() >= many { fine = false }
-        out[p] = r
-    }
-    fine
+priv fn point_rows(corners: [u32], vertex: [u32], torn: [u8], own: [u32], row: [u32], many: u64, mut out: [u32]) -> bool {
+    let most: u32 = 0
+    if own.len() == 0 { for p in 0..corners.len() { let r = row[vertex[corners[p].to_u64()].to_u64()]; if r > most { most = r }; out[p] = r } }
+    else { for p in 0..corners.len() { let r = row[name_at(vertex, torn, own, corners[p]).to_u64()]; if r > most { most = r }; out[p] = r } }
+    corners.len() == 0 || most.to_u64() < many
 }
 
 /// `decode_into` was successful
@@ -1893,29 +2448,38 @@ pub const REQUEST_WORDS: u64 = 6
 /// Decodes a mesh and writes the requested attributes into `out`, for programs with buffers of their own. Returns OK, DAMAGED or MISMATCH
 @overflow(wrap)
 pub fn decode_into(data: [u8], wishes: [u32], mut out: [u8]) -> u32 {
-    let most: u64 = 0
-    for w in 0..wishes.len() / REQUEST_WORDS { if wishes[w * REQUEST_WORDS] == NONE { most = wishes[w * REQUEST_WORDS + 3].to_u64() / 3 } }
-    let .Some(o) = decode(data, most) else { return DAMAGED }
+    let .Some(o) = decode(data, most_faces(wishes)) else { return DAMAGED }
     for w in 0..wishes.len() / REQUEST_WORDS {
-        let id = wishes[w * REQUEST_WORDS]
-        let kind = wishes[w * REQUEST_WORDS + 1]
-        let many = wishes[w * REQUEST_WORDS + 2].to_u64()
-        let count = wishes[w * REQUEST_WORDS + 3].to_u64()
-        let row = wishes[w * REQUEST_WORDS + 4].to_u64()
-        let to = wishes[w * REQUEST_WORDS + 5].to_u64()
-        let one = width(kind)
-        if row < one * many || count * row > out.len() || to > out.len() - count * row { return MISMATCH }
-        if id == NONE {
-            if many != 1 || count != o.indices.len() { return MISMATCH }
-            write_indices(o.indices, one, row, mut out[to..to + count * row])
-            continue
-        }
-        let at: u64 = 0
-        while at < o.fields.len() && o.fields[at].id != id.to_u64() { at += 1 }
-        if at == o.fields.len() || count != o.points { return MISMATCH }
-        if !o.write(at, kind, many, row, mut out[to..to + count * row]) { return MISMATCH }
+        let .Some(x) = wish_of(o, wishes[w * REQUEST_WORDS..(w + 1) * REQUEST_WORDS], out.len()) else { return MISMATCH }
+        x.write(o, 0, x.count, mut out[x.to..x.to + x.count * x.row])
     }
     OK
+}
+/// How many triangles the requests have room for
+pub fn most_faces(wishes: [u32]) -> u64 {
+    let most: u64 = 0
+    for w in 0..wishes.len() / REQUEST_WORDS { if wishes[w * REQUEST_WORDS] == NONE { most = wishes[w * REQUEST_WORDS + 3].to_u64() / 3 } }
+    most
+}
+/// A request that matches the mesh and has room, for `blood_draco.parallel`: `count` values go to `out` from byte `to` on, one every `row` bytes. `at` is the attribute, a number that no
+/// attribute has for the indices.
+pub struct Wish { at: u64, kind: u32, many: u64, count: u64, row: u64, to: u64 }
+/// The words of one request, where `out` has `room` bytes. None if it doesn't match the mesh
+@overflow(wrap)
+pub fn wish_of(o: DecodedMesh, w: [u32], room: u64) -> Option<Wish> {
+    let x = Wish { at: NOWHERE, kind: w[1], many: w[2].to_u64(), count: w[3].to_u64(), row: w[4].to_u64(), to: w[5].to_u64() }
+    if x.row < width(x.kind) * x.many || x.count * x.row > room || x.to > room - x.count * x.row { return .None }
+    if w[0] == NONE { return if x.many != 1 || x.count != o.indices.len() { .None } else { .Some(x) } }
+    x.at = 0
+    while x.at < o.fields.len() && o.fields[x.at].id != w[0].to_u64() { x.at += 1 }
+    if x.at == o.fields.len() || x.count != o.points { return .None }
+    if o.fields[x.at].size != x.many { return .None }
+    .Some(x)
+}
+/// Writes `count` values from number `from` on, the first one at the start of `out`
+@overflow(wrap)
+pub fn Wish.write(x: Wish, o: DecodedMesh, from: u64, count: u64, mut out: [u8]) {
+    if x.at == NOWHERE { write_indices(o.indices[from..from + count], width(x.kind), x.row, mut out) } else { write_part(o, x.at, x.kind, from, count, x.row, mut out) }
 }
 
 /// The bytes of one component, as glTF numbers the types
@@ -1938,17 +2502,27 @@ priv fn put_low(mut out: [u8], at: u64, one: u64, v: u32) {
 /// Writes attribute `at` with this component type as in glTF, with a stride of `row` bytes. False if it has another number of components
 @overflow(wrap)
 pub fn DecodedMesh.write(o: DecodedMesh, at: u64, kind: u32, many: u64, row: u64, mut out: [u8]) -> bool {
-    let f = o.fields[at]
-    if f.size != many { return false }
-    let rows: [u32] = o.rows[f.rows]
-    if f.values.len() == 0 { return true }
-    if f.coding == 3 { write_units(f, rows, o.points, kind, row, mut out) }
-    else if f.coding == 2 && kind == 5126 { if many == 3 { write_steps(f, rows, o.points, 3, row, mut out) } else if many == 2 { write_steps(f, rows, o.points, 2, row, mut out) } else { write_steps(f, rows, o.points, many, row, mut out) } }
-    else if f.coding < 2 && width(kind) == 4 && (kind != 5126 || f.stored == 9 && f.coding == 0) && (kind == 5126 || f.stored != 9 || f.coding == 1) && many <= 4 {
-        if many == 4 { write_same(f, rows, o.points, 4, row, mut out) } else if many == 3 { write_same(f, rows, o.points, 3, row, mut out) } else { write_same(f, rows, o.points, many, row, mut out) }
-    }
-    else if many == 4 { write_plain(f, rows, o.points, kind, 4, row, mut out) } else { write_plain(f, rows, o.points, kind, many, row, mut out) }
+    if o.fields[at].size != many { return false }
+    write_part(o, at, kind, 0, o.points, row, mut out)
     true
+}
+/// Writes `points` of an attribute's values from point `from` on
+@overflow(wrap)
+priv fn write_part(o: DecodedMesh, at: u64, kind: u32, from: u64, points: u64, row: u64, mut out: [u8]) {
+    let f = o.fields[at]
+    let many = f.size
+    let all: [u32] = o.rows[f.rows]
+    if f.values.len() == 0 { return }
+    // without a list, each point has its own row
+    let own: Vec<u32> = []
+    if all.len() == 0 && from > 0 { for p in from..from + points { own.push(p.to_u32()) } }
+    let rows: [u32] = if all.len() == 0 { own } else { all[from..from + points] }
+    if f.coding == 3 { write_units(f, rows, points, kind, row, mut out) }
+    else if f.coding == 2 && kind == 5126 { if many == 3 { write_steps(f, rows, points, 3, row, mut out) } else if many == 2 { write_steps(f, rows, points, 2, row, mut out) } else { write_steps(f, rows, points, many, row, mut out) } }
+    else if f.coding < 2 && width(kind) == 4 && (kind != 5126 || f.stored == 9 && f.coding == 0) && (kind == 5126 || f.stored != 9 || f.coding == 1) && many <= 4 {
+        if many == 4 { write_same(f, rows, points, 4, row, mut out) } else if many == 3 { write_same(f, rows, points, 3, row, mut out) } else { write_same(f, rows, points, many, row, mut out) }
+    }
+    else if many == 4 { write_plain(f, rows, points, kind, 4, row, mut out) } else { write_plain(f, rows, points, kind, many, row, mut out) }
 }
 
 @inline(always)

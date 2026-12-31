@@ -1,0 +1,97 @@
+namespace blood_draco.parallel.parallel_tests
+
+// A cube whose sides have normals and texture coordinates of their own, from Draco's encoder at speed 0. Its attributes are written in ways that `blood_draco` reads but doesn't write.
+priv const SLOW_CUBE: [u8; 187] = [68, 82, 65, 67, 79, 2, 2, 1, 1, 0, 0, 0, 8, 12, 2, 11, 0, 0, 3, 95, 75, 21, 1, 1, 16, 85, 4, 138, 172, 164, 70, 85, 4, 138, 172, 164, 70, 3, 255, 0, 1, 0, 1, 0, 1, 1, 0, 1, 0, 9, 3, 0, 0, 2, 1, 1, 9, 3, 0, 1, 3, 1, 3, 9, 2, 0, 2, 2, 1, 1, 1, 0, 3, 3, 1, 48, 1, 16, 3, 0, 40, 150, 149, 2, 16, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 8, 6, 3, 1, 1, 3, 1, 1, 64, 1, 0, 63, 0, 0, 0, 31, 0, 0, 0, 255, 2, 161, 65, 6, 5, 1, 1, 1, 4, 3, 1, 44, 173, 10, 85, 9, 10, 128, 216, 214, 133, 160, 227, 171, 80, 204, 128, 12, 0, 0, 0, 64, 3, 128, 251, 100, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 8]
+
+/// What comes after a file is ignored. This is enough for `decode` to use several cores
+priv fn padded(d: [u8]) -> Vec<u8> { let v = d.to_vec(); v.append_move(Vec.filled(20000, 0u8)); v }
+priv fn same_mesh(a: Option<blood_draco.DecodedMesh>, b: Option<blood_draco.DecodedMesh>) -> bool {
+    match a {
+        .None => b is .None,
+        .Some(x) => match b {
+            .None => false,
+            .Some(y) => {
+                let same = x.indices == y.indices && x.points == y.points && x.fields.len() == y.fields.len()
+                if same { for i in 0..x.fields.len() { if x.fields[i].values != y.fields[i].values || x.rows[x.fields[i].rows] != y.rows[y.fields[i].rows] { same = false } } }
+                same
+            }
+        }
+    }
+}
+
+priv fn random(mut seed: u64, n: u64) -> i32 { seed = seed ^ (seed << 13); seed = seed ^ (seed >> 7); seed = seed ^ (seed << 17); (seed % n).to_i32() }
+
+/// A bent sheet of `side` by `side` squares, whose texture coordinates change every `strip` columns and whose numbers change every 5 rows
+priv fn sheet(side: u64, strip: u64) -> (Vec<blood_draco.Attribute>, Vec<u32>) {
+    let (places, coords, ids): (Vec<i32>, Vec<i32>, Vec<i32>) = ([], [], [])
+    let normals: Vec<f32> = []
+    let indices: Vec<u32> = []
+    for y in 0..side { for x in 0..side { for k in [(0u64, 0u64), (0, 1), (1, 0), (1, 0), (0, 1), (1, 1)] {
+        let (u, v) = (x + k.0, y + k.1)
+        for w in [u * 7, (u * u + v * v) % 1000, v * 7] { places.push(w.to_i32()) }
+        for w in [u.to_f32() - 9.5, 20.0, v.to_f32()] { normals.push(w) }
+        coords.push((u + x / strip * 50).to_i32())
+        coords.push(v.to_i32())
+        ids.push((y / 5).to_i32())
+        indices.push(indices.len().to_u32())
+    } } }
+    let all = [blood_draco.integer_attribute(.Position, 5123, 3, move places), blood_draco.integer_attribute(.TexCoord, 5123, 2, move coords), blood_draco.integer_attribute(.Generic, 5123, 1, move ids)].to_vec()
+    if blood_draco.octahedral_attribute(10, normals) is .Some(n) { all.push(n.clone()) }
+    (move all, move indices)
+}
+/// Whether the bytes are the same as with one core, and the mesh in them
+priv fn same_file(s: Vec<blood_draco.Attribute>, indices: [u32], count: u64) -> bool needs { std.tasks.Tasks } {
+    let .Some(p) = blood_draco.encode(s, indices, count) else { return blood_draco.parallel.encode(s, indices, count) is .None }
+    let .Some(q) = blood_draco.parallel.encode(s, indices, count) else { return false }
+    let d = padded(p.data)
+    p.data == q.data && p.vertices == q.vertices && p.faces == q.faces && blood_draco.decode(d, p.faces) is .Some(_) && same_mesh(blood_draco.decode(d, p.faces), blood_draco.parallel.decode(d, p.faces))
+}
+
+test "meshes are the same with one core and with several" { provide { std.tasks.PoolTasks } {
+    // without seams, with a few, and with many
+    for x in [(2u64, 9u64), (20, 100), (20, 7), (20, 1), (120, 200), (120, 60), (120, 3)] {
+        let (s, indices) = sheet(x.0, x.1)
+        assert same_file(s, indices, indices.len())
+        assert same_file([s[0].clone()].to_vec(), indices, indices.len())
+        assert same_file([s[1].clone(), s[2].clone()].to_vec(), indices, indices.len())
+    }
+    // triangles between random corners, many of them flat, doubled or with more than two at an edge
+    let seed: u64 = 88172645463325252
+    for round in 0..100u64 {
+        let count = 4 + round % 40
+        let (places, a): (Vec<i32>, Vec<i32>) = ([], [])
+        for v in 0..count { let s = v % (3 + round % 11); for w in [s % 3, s / 3, 0u64] { places.push(w.to_i32()) }; a.push(random(mut seed, 1 + round % 4)) }
+        let indices: Vec<u32> = [random(mut seed, count).to_u32() for _ in 0..(1 + round % 60) * 3]
+        assert same_file([blood_draco.integer_attribute(.Position, 5123, 3, move places), blood_draco.integer_attribute(.Generic, 5123, 1, move a)].to_vec(), indices, count)
+    }
+} }
+
+test "meshes are written into a buffer as with one core" { provide { std.tasks.PoolTasks } {
+    let (s, indices) = sheet(120, 60)
+    let .Some(p) = blood_draco.encode(s, indices, indices.len()) else { assert false; return }
+    let (n, m) = (p.vertices.to_u32(), indices.len().to_u32())
+    let d = padded(p.data)
+    let wishes = [0u32, 5123, 3, n, 8, 0, 3, 5126, 3, n, 12, n * 8, 0xffffffff, 5125, 1, m, 4, n * 20]
+    let (one, more): (Vec<u8>, Vec<u8>) = (Vec.filled((n * 20 + m * 4).to_u64(), 0u8), Vec.filled((n * 20 + m * 4).to_u64(), 0u8))
+    assert blood_draco.decode_into(d, wishes, mut one) == blood_draco.OK
+    assert blood_draco.parallel.decode_into(d, wishes, mut more) == blood_draco.OK
+    assert one == more
+    // too little room, and a damaged file
+    assert blood_draco.parallel.decode_into(d, wishes, mut more[..100]) == blood_draco.MISMATCH
+    d[0] = 0
+    assert blood_draco.parallel.decode_into(d, wishes, mut more) == blood_draco.DAMAGED
+    assert blood_draco.parallel.decode([], 10) is .None
+} }
+
+test "damaged files give the same with one core and with several" { provide { std.tasks.PoolTasks } {
+    let (s, indices) = sheet(6, 3)
+    let .Some(p) = blood_draco.encode(s, indices, indices.len()) else { assert false; return }
+    for d in [SLOW_CUBE.to_vec(), p.data.clone()] {
+        assert same_mesh(blood_draco.decode(d, 1000), blood_draco.parallel.decode(padded(d), 1000))
+        for i in 11..d.len() { for x in [1u8, 16u8, 128u8, 255u8] {
+            let e = padded(d)
+            e[i] = e[i] ^ x
+            assert same_mesh(blood_draco.decode(e, 1000), blood_draco.parallel.decode(e, 1000))
+        } }
+    }
+} }

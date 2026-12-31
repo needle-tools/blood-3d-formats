@@ -112,3 +112,197 @@ test "numbers that aren't finite and triangles without a surface are refused" {
     let .Some(s) = blood_draco.quantized_attribute(.Position, 3, 14, [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0]) else { assert false; return }
     assert blood_draco.encode([move s], [0u32, 1, 1], 2) is .None
 }
+
+// A cube with 8 places whose sides have normals and texture coordinates of their own, from Draco's encoder at speeds 5 and 0. Texture coordinates and normals have seams.
+priv const CUBE: [u8; 190] = [68, 82, 65, 67, 79, 2, 2, 1, 1, 0, 0, 0, 8, 12, 2, 11, 0, 0, 3, 95, 75, 21, 1, 1, 16, 85, 4, 138, 172, 164, 70, 85, 4, 138, 172, 164, 70, 3, 255, 0, 0, 0, 1, 0, 1, 1, 0, 1, 0, 9, 3, 0, 0, 2, 1, 1, 9, 3, 0, 1, 3, 1, 3, 9, 2, 0, 2, 2, 1, 1, 1, 0, 3, 3, 1, 32, 1, 32, 3, 0, 80, 67, 149, 2, 17, 168, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 8, 0, 3, 1, 1, 2, 63, 89, 53, 119, 1, 8, 85, 1, 115, 85, 1, 7, 90, 23, 221, 11, 169, 199, 173, 63, 0, 0, 0, 31, 0, 0, 0, 6, 1, 1, 1, 0, 3, 3, 173, 42, 85, 21, 5, 118, 85, 209, 0, 144, 169, 224, 2, 50, 169, 88, 138, 26, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 8]
+priv const SLOW_CUBE: [u8; 187] = [68, 82, 65, 67, 79, 2, 2, 1, 1, 0, 0, 0, 8, 12, 2, 11, 0, 0, 3, 95, 75, 21, 1, 1, 16, 85, 4, 138, 172, 164, 70, 85, 4, 138, 172, 164, 70, 3, 255, 0, 1, 0, 1, 0, 1, 1, 0, 1, 0, 9, 3, 0, 0, 2, 1, 1, 9, 3, 0, 1, 3, 1, 3, 9, 2, 0, 2, 2, 1, 1, 1, 0, 3, 3, 1, 48, 1, 16, 3, 0, 40, 150, 149, 2, 16, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 8, 6, 3, 1, 1, 3, 1, 1, 64, 1, 0, 63, 0, 0, 0, 31, 0, 0, 0, 255, 2, 161, 65, 6, 5, 1, 1, 1, 4, 3, 1, 44, 173, 10, 85, 9, 10, 128, 216, 214, 133, 160, 227, 171, 80, 204, 128, 12, 0, 0, 0, 64, 3, 128, 251, 100, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 8]
+
+test "seams: each side of a cube has its own normal" {
+    for slow in [false, true] {
+        let d = if slow { SLOW_CUBE.to_vec() } else { CUBE.to_vec() }
+        let out: Vec<u8> = Vec.filled(24 * 32 + 72, 0u8)
+        let wishes = [0u32, 5126, 3, 24, 32, 0, 1, 5126, 3, 24, 32, 12, 2, 5126, 2, 24, 32, 24, 0xffffffff, 5123, 1, 36, 2, 24 * 32]
+        assert blood_draco.decode_into(d, wishes, mut out) == blood_draco.OK
+        let faces = [0u32; 6]
+        for t in 0..12u64 {
+            let side: u64 = 6
+            for k in 0..3u64 {
+                let at = std.bytes.load_u16_le(out, 24 * 32 + (t * 3 + k) * 2).to_u64() * 32
+                let v = [0.0f32; 8]
+                for c in 0..8u64 { v[c] = f32.from_bits(std.bytes.load_u32_le(out, at + c * 4)) }
+                // the axis that the normal is along, and which of the two sides
+                let axis: u64 = if v[3].abs() > 0.9 { 0 } else if v[4].abs() > 0.9 { 1 } else { 2 }
+                let up = v[3 + axis] > 0.0
+                assert (v[3 + axis].abs() - 1.0).abs() < 0.01 && (v[axis] - (if up { 1.0 } else { 0.0 })).abs() < 0.01
+                assert (v[6] - v[(axis + 1) % 3]).abs() < 0.01 && (v[7] - v[(axis + 2) % 3]).abs() < 0.01
+                let mine = axis * 2 + (if up { 1 } else { 0 })
+                assert side == 6 || side == mine
+                side = mine
+            }
+            faces[side] += 1
+        }
+        for n in faces { assert n == 2 }
+    }
+}
+
+test "damaged files with seams give an error or a mesh" {
+    for slow in [false, true] {
+        let d = if slow { SLOW_CUBE.to_vec() } else { CUBE.to_vec() }
+        for i in 11..d.len() { for x in [1u8, 16u8, 128u8, 255u8] {
+            let e = d.clone()
+            e[i] = e[i] ^ x
+            if blood_draco.decode(e, 1000) is .Some(o) { for v in o.indices { assert v.to_u64() < o.points } }
+        } }
+        for n in 0..d.len() { assert blood_draco.decode(d[0..n], 12) is .None }
+    }
+}
+
+/// The triangles of a mesh as sorted numbers that don't depend on where a triangle starts, or on their order. Those with two equal corners are left out
+priv fn triangles_of(indices: [u32], ids: [u32]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for t in 0..indices.len() / 3 {
+        let v = [ids[indices[t * 3].to_u64()].to_u64(), ids[indices[t * 3 + 1].to_u64()].to_u64(), ids[indices[t * 3 + 2].to_u64()].to_u64()]
+        if v[0] == v[1] || v[1] == v[2] || v[0] == v[2] { continue }
+        let k: u64 = if v[0] < v[1] && v[0] < v[2] { 0 } else if v[1] < v[2] { 1 } else { 2 }
+        out.push(v[k] << 40 | v[(k + 1) % 3] << 20 | v[(k + 2) % 3])
+    }
+    out.sort_unstable()
+    out
+}
+/// Whether all triangles come back, with their corners in the same direction.
+priv fn comes_back(indices: [u32], count: u64) -> bool {
+    let ids: Vec<i32> = [i.to_i32() for i in 0..count]
+    let s = [blood_draco.integer_attribute(.Generic, 5123, 1, move ids)].to_vec()
+    let .Some(p) = blood_draco.encode(s, indices, count) else { return false }
+    let .Some(o) = blood_draco.decode(p.data, p.faces) else { return false }
+    let made: Vec<u32> = [o.fields[0].values[o.rows[o.fields[0].rows][i].to_u64()].to_u32() for i in 0..o.points]
+    triangles_of(o.indices, made) == triangles_of(indices, numbers(count))
+}
+priv fn numbers(n: u64) -> Vec<u32> { [i.to_u32() for i in 0..n] }
+/// A closed surface with four sides, whose first corner is `a` and the others from `b` on
+priv fn pyramid(a: u32, b: u32) -> Vec<u32> { [a, b, b + 1, a, b + 1, b + 2, a, b + 2, b, b, b + 2, b + 1].to_vec() }
+
+test "surfaces that aren't manifold come back" {
+    assert comes_back(pyramid(0, 1), 4)
+    // two that touch at a point
+    let two = pyramid(0, 1)
+    two.append_move(pyramid(0, 4))
+    assert comes_back(two, 7)
+    // and an edge with three sides elsewhere
+    let fin = two.clone()
+    fin.append_move([7u32, 8, 9, 8, 7, 10, 7, 8, 11].to_vec())
+    assert comes_back(fin, 12)
+    // both sides of a sheet, a triangle that is there twice, one with two equal corners, and one that is turned around
+    assert comes_back([0u32, 1, 2, 0, 2, 1], 3)
+    assert comes_back([0u32, 1, 2, 0, 1, 2, 2, 1, 3, 3, 3, 1], 4)
+    assert comes_back([0u32, 1, 2, 1, 2, 3], 4)
+    // open and closed fans with few and many triangles
+    for n in [3u32, 8, 9, 64, 65, 200] {
+        let open: Vec<u32> = []
+        for i in 1..n { for k in [0u32, i, i + 1] { open.push(k) } }
+        assert comes_back(open, n.to_u64() + 1)
+        for k in [0u32, n, 1] { open.push(k) }
+        assert comes_back(open, n.to_u64() + 1)
+        // a second sheet on one of its edges
+        for k in [0u32, 1, n + 1] { open.push(k) }
+        assert comes_back(open, n.to_u64() + 2)
+    }
+    // triangles between random corners
+    let seed: u64 = 88172645463325252
+    for round in 0..60u64 {
+        let count = 4 + round % 13
+        let indices: Vec<u32> = []
+        for _ in 0..(3 + round) * 3 { seed = seed ^ (seed << 13); seed = seed ^ (seed >> 7); seed = seed ^ (seed << 17); indices.push((seed % count).to_u32()) }
+        if triangles_of(indices, numbers(count)).len() > 0 { assert comes_back(indices, count) }
+    }
+}
+
+/// All triangles as text, with the values of all attributes at their corners. Where a triangle starts, the order of triangles and that of points don't matter
+priv fn cloth_of(points: Vec<str>, indices: [u32]) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in 0..indices.len() / 3 {
+        let (a, b, c) = (points[indices[t * 3].to_u64()].clone(), points[indices[t * 3 + 1].to_u64()].clone(), points[indices[t * 3 + 2].to_u64()].clone())
+        if a == b || b == c || a == c { continue }
+        out.push(if a < b && a < c { "$a$b$c" } else if b < c { "$b$c$a" } else { "$c$a$b" })
+    }
+    out.sort_unstable()
+    out
+}
+/// Whether all triangles come back from a mesh with values of whole numbers: for each attribute its role, its size and its values
+priv fn all_back(streams: Vec<(blood_draco.Role, u64, Vec<i32>)>, indices: [u32], count: u64) -> bool {
+    let s = [blood_draco.integer_attribute(x.0, 5123, x.1, x.2.clone()) for x in streams]
+    let was: Vec<str> = []
+    for v in 0..count { let k = ""; for x in streams { for c in 0..x.1 { k = "$k ${x.2[v * x.1 + c]}" } }; was.push("$k;") }
+    let want = cloth_of(was, indices)
+    let .Some(p) = blood_draco.encode(s, indices, count) else { return want.len() == 0 }
+    let .Some(o) = blood_draco.decode(p.data, p.faces) else { return false }
+    let made: Vec<str> = []
+    for v in 0..o.points {
+        let k = ""
+        for id in 0..streams.len() { for f in o.fields { if f.id == id { for c in 0..f.size { k = "$k ${f.values[(if o.rows[f.rows].len() == 0 { v } else { o.rows[f.rows][v].to_u64() }) * f.size + c]}" } } } }
+        made.push("$k;")
+    }
+    p.vertices == o.points && p.faces * 3 == o.indices.len() && cloth_of(made, o.indices) == want
+}
+priv fn random(mut seed: u64, n: u64) -> i32 { seed = seed ^ (seed << 13); seed = seed ^ (seed >> 7); seed = seed ^ (seed << 17); (seed % n).to_i32() }
+
+test "seams are written, and every corner keeps its values" {
+    let seed: u64 = 88172645463325252
+    // a sheet whose attributes change at places of their own: along columns, along rows, at single triangles, and nowhere
+    for side in [2u64, 5, 20, 100] {
+        let (places, a, b, c, d): (Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>) = ([], [], [], [], [])
+        let indices: Vec<u32> = []
+        for y in 0..side { for x in 0..side { for k in [(0u64, 0u64), (0, 1), (1, 0), (1, 0), (0, 1), (1, 1)] {
+            let (u, v) = (x + k.0, y + k.1)
+            for w in [u * 7, (u * u + v * v) % 1000, v * 7] { places.push(w.to_i32()) }
+            a.push(u.to_i32() + (x / 7).to_i32() * 1000)
+            a.push(v.to_i32())
+            b.push((y / 5 % 2).to_i32())
+            for w in [u, v, u + v, if (x * 31 + y * 17) % 97 == 3 { 9u64 } else { 1 }] { c.push(w.to_i32()) }
+            d.push((u + v).to_i32())
+            indices.push(indices.len().to_u32())
+        } } }
+        let n = indices.len()
+        let all = [(blood_draco.Role.Position, 3u64, move places), (.TexCoord, 2u64, move a), (.Generic, 1u64, move b), (.Color, 4u64, move c), (.Generic, 1u64, move d)].to_vec()
+        assert all_back(all, indices, n)
+        // positions needn't come first, and can be missing
+        assert all_back([all[1].clone(), all[0].clone(), all[3].clone()].to_vec(), indices, n)
+        assert all_back([all[1].clone(), all[2].clone()].to_vec(), indices, n)
+        assert all_back([all[0].clone()].to_vec(), indices, n)
+    }
+    // triangles between random corners at few places with few values, many of them flat, doubled or with more than two at an edge
+    for round in 0..200u64 {
+        let count = 4 + round % 40
+        let spots = 3 + round % 11
+        let (places, a, b): (Vec<i32>, Vec<i32>, Vec<i32>) = ([], [], [])
+        for v in 0..count {
+            let s = v % spots
+            for w in [s % 3, s / 3, 0u64] { places.push(w.to_i32()) }
+            a.push(random(mut seed, 3)); a.push(random(mut seed, 2))
+            b.push(random(mut seed, 1 + round % 4))
+        }
+        let indices: Vec<u32> = [random(mut seed, count).to_u32() for _ in 0..(1 + round % 60) * 3]
+        assert all_back([(blood_draco.Role.Position, 3u64, move places), (.TexCoord, 2u64, move a), (.Generic, 1u64, move b)].to_vec(), indices, count)
+    }
+}
+
+test "damaged files with seams from this encoder" {
+    let (places, coords): (Vec<i32>, Vec<i32>) = ([], [])
+    let indices: Vec<u32> = []
+    for y in 0..6u64 { for x in 0..6u64 { for k in [(0u64, 0u64), (0, 1), (1, 0), (1, 0), (0, 1), (1, 1)] {
+        for w in [x + k.0, y + k.1, (x + k.0) * (y + k.1)] { places.push(w.to_i32()) }
+        coords.push((x + k.0 + x / 3 * 50).to_i32()); coords.push((y + k.1).to_i32())
+        indices.push(indices.len().to_u32())
+    } } }
+    let s = [blood_draco.integer_attribute(.Position, 5123, 3, move places), blood_draco.integer_attribute(.TexCoord, 5123, 2, move coords)].to_vec()
+    let .Some(p) = blood_draco.encode(s, indices, indices.len()) else { assert false; return }
+    let .Some(o) = blood_draco.decode(p.data, p.faces) else { assert false; return }
+    // only the seam has more than one point at a place
+    assert o.points == 56 && p.vertices == 56
+    for i in 11..p.data.len() { for x in [1u8, 8u8, 64u8, 255u8] {
+        let e = p.data.clone()
+        e[i] = e[i] ^ x
+        if blood_draco.decode(e, 1000) is .Some(o) { for v in o.indices { assert v.to_u64() < o.points } }
+    } }
+    for n in 0..p.data.len() { assert blood_draco.decode(p.data[0..n], p.faces) is .None }
+}

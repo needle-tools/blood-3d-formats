@@ -36,24 +36,60 @@ pub fn quantized_attribute(role: Role, size: u64, bits: u32, v: [f32]) -> Option
 /// The lowest corner and the longest side of the bounding box. None if a value isn't finite
 @overflow(wrap)
 pub fn bounds(size: u64, v: [f32]) -> Option<([f32; 4], f32)> {
-    let low = [0.0f32; 4]
+    // Twelve at a time, which are whole rows for all sizes up to 4
+    let low = [0.0f32; 12]
+    let high = [0.0f32; 12]
+    for c in 0..12u64 { low[c] = v[c % size]; high[c] = low[c] }
+    if !widen(v, mut low, mut high) { return .None }
     let range: f32 = 0.0
+    let least = [0.0f32; 4]
     for c in 0..size {
-        let lo = v[c]
-        let hi = v[c]
-        let i = c
-        while i < v.len() {
-            let x = v[i]
-            if x < lo { lo = x }
-            if x > hi { hi = x }
-            if x - x != 0.0 { return .None }
-            i += size
-        }
-        low[c] = lo
+        let (lo, hi) = (low[c], high[c])
+        for k in 0..12 / size { let i = k * size + c; if low[i] < lo { lo = low[i] }; if high[i] > hi { hi = high[i] } }
+        least[c] = lo
         if hi - lo > range { range = hi - lo }
     }
     if range - range != 0.0 { return .None }
-    .Some((low, if range == 0.0 { 1.0 } else { range }))
+    .Some((least, if range == 0.0 { 1.0 } else { range }))
+}
+/// False if a value isn't finite
+@inline(always)
+@overflow(wrap)
+priv fn widen(v: [f32], mut low: [f32; 12], mut high: [f32; 12]) -> bool {
+    let whole = v.len() / 12 * 12
+    // stays 0 for finite numbers
+    let odd = std.simd.f32x4.splat(0.0)
+    let i: u64 = 0
+    let (a, b, c) = (std.simd.f32x4.load_slice(low, 0), std.simd.f32x4.load_slice(low, 4), std.simd.f32x4.load_slice(low, 8))
+    let (p, q, r) = (a, b, c)
+    while i < whole {
+        let x = std.simd.f32x4.load_slice(v, i)
+        let y = std.simd.f32x4.load_slice(v, i + 4)
+        let z = std.simd.f32x4.load_slice(v, i + 8)
+        a = std.simd.f32x4.min(a, x)
+        b = std.simd.f32x4.min(b, y)
+        c = std.simd.f32x4.min(c, z)
+        p = std.simd.f32x4.max(p, x)
+        q = std.simd.f32x4.max(q, y)
+        r = std.simd.f32x4.max(r, z)
+        odd = std.simd.f32x4.add(odd, std.simd.f32x4.add(std.simd.f32x4.sub(x, x), std.simd.f32x4.add(std.simd.f32x4.sub(y, y), std.simd.f32x4.sub(z, z))))
+        i += 12
+    }
+    std.simd.f32x4.store_slice(a, mut low, 0)
+    std.simd.f32x4.store_slice(b, mut low, 4)
+    std.simd.f32x4.store_slice(c, mut low, 8)
+    std.simd.f32x4.store_slice(p, mut high, 0)
+    std.simd.f32x4.store_slice(q, mut high, 4)
+    std.simd.f32x4.store_slice(r, mut high, 8)
+    let fine = std.simd.f32x4.reduce_add(odd) == 0.0
+    while i < v.len() {
+        let x = v[i]
+        if x < low[i - whole] { low[i - whole] = x }
+        if x > high[i - whole] { high[i - whole] = x }
+        if x - x != 0.0 { fine = false }
+        i += 1
+    }
+    fine
 }
 
 /// Like `quantized_attribute`, with a grid that starts at `low` and is `range` wide. Meshes that share a grid fit together without gaps
@@ -61,146 +97,305 @@ pub fn bounds(size: u64, v: [f32]) -> Option<([f32; 4], f32)> {
 pub fn grid_attribute(role: Role, size: u64, bits: u32, v: [f32], low: [f32; 4], range: f32) -> Attribute {
     let scale = ((1u32 << bits) - 1).to_f32() / range
     let values: Vec<i32> = Vec.filled(v.len(), 0i32)
-    let c: u64 = 0
-    for i in 0..v.len() {
-        values[i] = ((v[i] - low[c]) * scale + 0.5).to_i32()
-        c += 1
-        if c == size { c = 0 }
+    let lows = [0.0f32; 12]
+    for c in 0..12u64 { lows[c] = low[c % size] }
+    let i: u64 = 0
+    while i + 12 <= v.len() {
+        for k in [0u64, 4, 8] { on_grid(v[i + k..i + k + 4], std.simd.f32x4.load_slice(lows, k), scale, mut values[i + k..i + k + 4]) }
+        i += 12
     }
+    let from = i
+    while i < v.len() { values[i] = ((v[i] - lows[i - from]) * scale + 0.5).to_i32(); i += 1 }
     Attribute { role, coding: .Quantized, stored: 9, size, wide: size, values: move values, low, range, bits }
+}
+
+@inline(always)
+priv fn on_grid(v: [f32], low: simd<f32, 4>, scale: f32, mut out: [i32]) {
+    std.simd.i32x4.store_slice(std.simd.f32x4.to_i32(std.simd.f32x4.add(std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.load_slice(v, 0), low), std.simd.f32x4.splat(scale)), std.simd.f32x4.splat(0.5))), mut out, 0)
 }
 
 /// Normals as directions on an octahedron, with `bits` bits for each of two numbers
 @overflow(wrap)
 pub fn octahedral_attribute(bits: u32, v: [f32]) -> Option<Attribute> {
     let n = v.len() / 3
-    let most = (1u32 << bits).to_i32() - 2
-    let half = most / 2
+    let half = ((1u32 << bits).to_i32() - 2) / 2
     let values: Vec<i32> = Vec.filled(n * 2, 0i32)
-    for i in 0..n {
-        let x = v[i * 3].to_f64()
-        let y = v[i * 3 + 1].to_f64()
-        let z = v[i * 3 + 2].to_f64()
-        let sum = std.f64.abs(x) + std.f64.abs(y) + std.f64.abs(z)
-        if sum - sum != 0.0 { return .None }
-        let k = if sum > 0.000001 { half.to_f64() / sum } else { 0.0 }
-        let a = if sum > 0.000001 { std.f64.floor(x * k + 0.5).to_i32() } else { half }
-        let b = std.f64.floor(y * k + 0.5).to_i32()
-        let c = half - size_i32(a) - size_i32(b)
-        if c < 0 { b = if b > 0 { b + c } else { b - c }; c = 0 }
-        if z < 0.0 { c = 0 - c }
-        let s = b + half
-        let t = c + half
-        if a < 0 {
-            s = if b < 0 { size_i32(c) } else { most - size_i32(c) }
-            t = if c < 0 { size_i32(b) } else { most - size_i32(b) }
+    let odd: f64 = 0.0
+    let i: u64 = 0
+    while i < n {
+        let many = if n - i < 4 { n - i } else { 4 }
+        let a = [0i32; 4]
+        let b = [0i32; 4]
+        let behind = [0i32; 4]
+        for k in 0..many {
+            let p = v[(i + k) * 3..(i + k) * 3 + 3]
+            let (x, y, z) = (p[0].to_f64(), p[1].to_f64(), p[2].to_f64())
+            let sum = std.f64.abs(x) + std.f64.abs(y) + std.f64.abs(z)
+            // stays 0 for finite numbers
+            odd += sum - sum
+            let k1 = if sum > 0.000001 { half.to_f64() / sum } else { 0.0 }
+            a[k] = if sum > 0.000001 { std.f64.floor(x * k1 + 0.5).to_i32() } else { half }
+            b[k] = std.f64.floor(y * k1 + 0.5).to_i32()
+            behind[k] = if z < 0.0 { 0 - 1 } else { 0 }
         }
-        // Points on the rim have two names: keep one.
-        if (s == 0 && t == 0) || (s == 0 && t == most) || (s == most && t == 0) { s = most; t = most }
-        else if s == 0 && t > half { t = most - t }
-        else if s == most && t < half { t = most - t }
-        else if t == most && s < half { s = most - s }
-        else if t == 0 && s > half { s = most - s }
-        values[i * 2] = s
-        values[i * 2 + 1] = t
+        let x = std.simd.i32x4.from_array(a)
+        let y = std.simd.i32x4.from_array(b)
+        let m = std.simd.i32x4.from_array(behind)
+        let z = less(less(i4(half), size4(x)), size4(y))
+        // what is too much is taken from y
+        let over = std.simd.i32x4.min(z, i4(0))
+        y = pick(y > i4(0), plus(y, over), less(y, over))
+        z = less(z, over)
+        let (s, t) = on_square(x, y, less(z ^ m, m), i4(half))
+        let xs = std.simd.i32x4.to_array(plus(s, i4(half)))
+        let ys = std.simd.i32x4.to_array(plus(t, i4(half)))
+        for k in 0..many { put(mut values[(i + k) * 2..(i + k) * 2 + 2], xs[k], ys[k]) }
+        i += 4
     }
+    if odd != 0.0 { return .None }
     .Some(Attribute { role: .Normal, coding: .Octahedral, stored: 9, size: 2, wide: 3, values: move values, low: [0.0f32; 4], range: 0.0, bits })
 }
 
-/// Which corner faces each corner across its edge, and the vertex at each corner.
-priv struct Surface { vertex: Vec<u32>, across: Vec<u32>, faces: u64, vertices: u64 }
+/// Which corner faces each corner across its edge, and the vertex at each corner. `rim` has for each vertex on the rim of a hole the next one along it, otherwise NONE. `tangled` if some edges had more than two sides.
+priv struct Surface { vertex: Vec<u32>, across: Vec<u32>, faces: u64, vertices: u64, rim: Vec<u32>, tangled: bool }
 
-/// One number for each different vertex among those `indices` name, and for each of these a vertex that has it.
+/// Puts a number for each of `indices` in `at`, the same for vertices that are the same. Answers how many there are.
+@inline(never)
 @overflow(wrap)
-priv fn welded(streams: Vec<Attribute>, indices: [u32], count: u64, mut at: Vec<u32>) -> Vec<u32> {
-    let slots: u64 = 16
-    while slots < count * 2 { slots *= 2 }
-    let table: Vec<u32> = Vec.filled(slots, NONE)
+priv fn welded(streams: [Attribute], indices: [u32], count: u64, mut at: Vec<u32>) -> u64 {
+    let shift: u64 = 60
+    while (1u64 << (64 - shift)) < count * 2 { shift -= 1 }
+    let hash: Vec<u64> = Vec.filled(count, 0x9e3779b97f4a7c15u64)
+    for s in streams { if s.size == 3 { mix(s.values, 3, mut hash) } else if s.size == 2 { mix(s.values, 2, mut hash) } else if s.size == 4 { mix(s.values, 4, mut hash) } else { mix(s.values, s.size, mut hash) } }
+    // the upper half of the hash, then the number
+    let table: Vec<u64> = Vec.filled(1u64 << (64 - shift), 0xffffffffffffffffu64)
     let one: Vec<u32> = Vec.with_capacity<u32>(count)
     let name: Vec<u32> = Vec.filled(count, NONE)
+    at = Vec.filled(indices.len(), 0u32)
+    let last = table.len() - 1
     for i in 0..indices.len() {
         let v = indices[i].to_u64()
-        if name[v] == NONE {
-            let h: u64 = 0x9e3779b97f4a7c15
-            for s in streams { for c in 0..s.size { h = (h ^ s.values[v * s.size + c].to_u32().to_u64()) * 0xd6e8feb86659fd93; h = h ^ (h >> 32) } }
-            let k = h & (slots - 1)
+        let known = name[v]
+        if known == NONE {
+            let h = hash[v]
+            h = (h ^ (h >> 32)) * 0xd6e8feb86659fd93
+            let k = h >> shift
+            let tag = h >> 32 << 32
             loop {
                 let t = table[k]
-                if t == NONE { table[k] = one.len().to_u32(); name[v] = one.len().to_u32(); one.push(v.to_u32()); break }
-                if same_vertex(streams, one[t.to_u64()].to_u64(), v) { name[v] = t; break }
-                k = (k + 1) & (slots - 1)
+                if t == 0xffffffffffffffff { known = one.len().to_u32(); table[k] = tag | known.to_u64(); one.push(v.to_u32()); break }
+                if t >> 32 << 32 == tag { if same_vertex(streams, one[t & 0xffffffff].to_u64(), v) { known = t.to_u32(); break } }
+                k = (k + 1) & last
             }
+            name[v] = known
         }
-        at.push(name[v])
+        at[i] = known
     }
-    one
+    one.len()
+}
+@inline(always)
+@overflow(wrap)
+priv fn mix(v: [i32], size: u64, mut hash: [u64]) {
+    for i in 0..hash.len() {
+        let h = hash[i]
+        let x = v[i * size..i * size + size]
+        for c in 0..size { h = (h ^ x[c].to_u32().to_u64()) * 0xd6e8feb86659fd93 }
+        hash[i] = h ^ (h >> 32)
+    }
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn same_vertex(streams: Vec<Attribute>, a: u64, b: u64) -> bool {
+priv fn same_vertex(streams: [Attribute], a: u64, b: u64) -> bool {
     for s in streams { for c in 0..s.size { if s.values[a * s.size + c] != s.values[b * s.size + c] { return false } } }
     true
 }
 
 @overflow(wrap)
-priv fn surface_of(at: [u32], count: u64, mut origin: Vec<u32>) -> Surface {
-    let vertex: Vec<u32> = Vec.with_capacity<u32>(at.len() / 3 * 4)
+priv fn surface_of(at: [u32], indices: [u32], count: u64, mut who: Vec<u32>) -> Surface {
+    let vertex: Vec<u32> = Vec.filled(at.len() / 3 * 4, NONE)
     let first: Vec<u32> = Vec.filled(count + 1, 0u32)
-    for f in 0..at.len() / 3 {
-        let a = at[f * 3]
-        let b = at[f * 3 + 1]
-        let c = at[f * 3 + 2]
-        if a == b || b == c || a == c { continue }
-        vertex.push(a)
-        vertex.push(b)
-        vertex.push(c)
-        vertex.push(NONE)
-        first[a.to_u64() + 1] += 1
-        first[b.to_u64() + 1] += 1
-        first[c.to_u64() + 1] += 1
-    }
+    who = Vec.filled(vertex.len(), 0u32)
+    let faces = take_faces(at, indices, mut vertex, mut who, mut first)
+    vertex.truncate(faces * 4)
+    who.truncate(faces * 4)
     for i in 0..count { first[i + 1] += first[i] }
-    let faces = vertex.len() / 4
-    let across: Vec<u32> = Vec.filled(vertex.len(), NONE)
-    // Edges still waiting for the other side, listed at the vertex they leave: where to, and the corner facing them.
-    let open: Vec<u64> = Vec.filled(faces * 3, 0u64)
-    let used: Vec<u32> = Vec.filled(count, 0u32)
-    for c4 in 0..vertex.len() {
-        if c4 & 3 == 3 { continue }
-        let c = c4.to_u32()
-        let from = vertex[after(c).to_u64()]
-        let to = vertex[before(c).to_u64()]
-        let base = first[to.to_u64()].to_u64()
-        let n = used[to.to_u64()].to_u64()
-        let k: u64 = 0
-        while k < n {
-            let e = open[base + k]
-            // Two sides of one sheet share all three corners and must stay apart.
-            if (e >> 32).to_u32() == from && vertex[e & 0xffffffff] != vertex[c4] { break }
-            k += 1
-        }
-        if k < n {
-            let other = (open[base + k] & 0xffffffff).to_u32()
-            open[base + k] = open[base + n - 1]
-            used[to.to_u64()] = (n - 1).to_u32()
-            across[c4] = other
-            across[other.to_u64()] = c
-        } else {
-            open[first[from.to_u64()].to_u64() + used[from.to_u64()].to_u64()] = (to.to_u64() << 32) | c4
-            used[from.to_u64()] += 1
-        }
+    let n = Surface { vertex: move vertex, across: Vec.filled(faces * 4, NONE), faces, vertices: count, rim: Vec.filled(count, NONE), tangled: false }
+    // Edges by the vertex they leave: where to, the corner facing them, and its vertex
+    let ends: Vec<u32> = Vec.filled(faces * 3 + 8, NONE)
+    let faced: Vec<u32> = Vec.filled(faces * 3 + 8, 0u32)
+    let tips: Vec<u32> = Vec.filled(faces * 3 + 8, 0u32)
+    list_edges(n.vertex, first.clone(), mut ends, mut faced, mut tips)
+    // 1 for vertices that may be on several rims, 2 for those of edges that have more than two sides
+    let odd: Vec<u8> = Vec.filled(count, 0u8)
+    let knots: Vec<u64> = []
+    let fine = join_edges(first, ends, faced, tips, mut n.across, mut n.rim, mut odd, mut knots)
+    if knots.len() > 0 {
+        n.tangled = true
+        untangle(n.vertex, first, ends, faced, mut knots, mut n.across, mut odd)
+        cut_folds(mut n, odd)
     }
-    let made = Surface { vertex: move vertex, across: move across, faces, vertices: count }
-    cut_folds(mut made)
-    part_fans(mut made, mut origin)
-    made
+    if knots.len() > 0 || !fine {
+        part_fans(mut n, odd)
+        n.rim = Vec.filled(n.vertices, NONE)
+        for c in 0..n.across.len() { if c & 3 != 3 && n.across[c] == NONE { n.rim[n.vertex[after(c.to_u32()).to_u64()].to_u64()] = n.vertex[before(c.to_u32()).to_u64()] } }
+    }
+    n
+}
+/// Triangles that have three different corners, four numbers for each: their vertices, and those of the caller in `who`. Counts at `first`[vertex + 1] how many corners a vertex has
+@inline(always)
+@overflow(wrap)
+priv fn take_faces(at: [u32], indices: [u32], mut vertex: [u32], mut who: [u32], mut first: [u32]) -> u64 {
+    let n: u64 = 0
+    for f in 0..at.len() / 3 {
+        let t = at[f * 3..f * 3 + 3]
+        let (a, b, c) = (t[0], t[1], t[2])
+        if a == b || b == c || a == c { continue }
+        put_face(mut vertex[n * 4..n * 4 + 4], a, b, c)
+        put_face(mut who[n * 4..n * 4 + 4], indices[f * 3], indices[f * 3 + 1], indices[f * 3 + 2])
+        n += 1
+        for v in [a, b, c] { first[v.to_u64() + 1] += 1 }
+    }
+    n
+}
+/// `next` is where each vertex's list begins, and is used up
+@inline(never)
+@overflow(wrap)
+priv fn list_edges(vertex: [u32], move next: Vec<u32>, mut ends: [u32], mut faced: [u32], mut tips: [u32]) {
+    let to: [u32] = next.items.slice_mut(0, next.len())
+    fill_edges(vertex, mut to, mut ends, mut faced, mut tips)
+}
+@inline(always)
+@overflow(wrap)
+priv fn fill_edges(vertex: [u32], mut next: [u32], mut ends: [u32], mut faced: [u32], mut tips: [u32]) {
+    for f in 0..vertex.len() / 4 {
+        let t = vertex[f * 4..f * 4 + 4]
+        let c = (f * 4).to_u32()
+        add_edge(mut next, mut ends, mut faced, mut tips, t[1], t[2], c, t[0])
+        add_edge(mut next, mut ends, mut faced, mut tips, t[2], t[0], c + 1, t[1])
+        add_edge(mut next, mut ends, mut faced, mut tips, t[0], t[1], c + 2, t[2])
+    }
+}
+@inline(always)
+@overflow(wrap)
+priv fn add_edge(mut next: [u32], mut ends: [u32], mut faced: [u32], mut tips: [u32], from: u32, to: u32, c: u32, tip: u32) {
+    let k = next[from.to_u64()].to_u64()
+    next[from.to_u64()] = (k + 1).to_u32()
+    ends[k] = to
+    faced[k] = c
+    tips[k] = tip
+}
+
+/// Joins the two sides of each edge, and finds the rims. All it needs for the edges that arrive at a vertex are those that leave it. False if a vertex has corners that don't hang together:
+/// these are 1 in `odd`. `knots` are edges with more than two sides or with both sides of a sheet, as pairs of vertices.
+@inline(never)
+@overflow(wrap)
+priv fn join_edges(first: [u32], ends: [u32], faced: [u32], tips: [u32], mut across: [u32], mut rim: [u32], mut odd: [u8], mut knots: Vec<u64>) -> bool {
+    let weight = std.simd.u32x4.from_array([1u32, 2, 4, 8])
+    let zero = std.simd.u32x4.splat(0)
+    let fine = true
+    // where vertices are in the list of one with many edges
+    let found: Vec<u32> = []
+    for a in 0..rim.len() {
+        let from = first[a].to_u64()
+        let n = first[a + 1].to_u64() - from
+        if n == 0 { continue }
+        if n > 8 {
+            if found.len() == 0 { found = Vec.filled(rim.len(), NONE) }
+            if !join_many(a, ends[from..from + n], faced[from..from + n], tips[from..from + n], mut found, mut across, mut rim, mut knots) { fine = false; odd[a] = 1 }
+            continue
+        }
+        let low = std.simd.u32x4.load_slice(ends, from)
+        let high = std.simd.u32x4.load_slice(ends, from + 4)
+        // four bits for each corner: the next one around the vertex, or 15
+        let next: u64 = 0xffffffffffffffff
+        let led: u64 = 0
+        let c = faced[from..from + n]
+        let t = tips[from..from + n]
+        for i in 0..n {
+            let from_there = std.simd.u32x4.splat(t[i])
+            // which of the edges that leave go where this one comes from, one bit for each
+            let m = std.simd.u32x4.reduce_add(std.simd.u32x4.select(low == from_there, weight, zero) | std.simd.u32x4.select(high == from_there, weight << 4, zero)).to_u64() & ((1u64 << n) - 1)
+            if m == 0 { rim[t[i].to_u64()] = a.to_u32(); continue }
+            let k = m.trailing_zeros()
+            across[before(c[i]).to_u64()] = c[k]
+            if m & (m - 1) != 0 || t[k] == ends[from + i] { knots.push(edge_of(a, t[i].to_u64())) }
+            next = next ^ ((15 ^ k) << (i * 4))
+            led = led | m
+        }
+        // Around it once, from the corner that no other leads to if there is one
+        let x = (led ^ 0xff).trailing_zeros()
+        if x >= n { x = 0 }
+        let met = 1u64 << x
+        for _ in 1..n { x = (next >> (x * 4)) & 15; met = met | (1u64 << x) }
+        if met != (1u64 << n) - 1 { fine = false; odd[a] = 1 }
+    }
+    fine
+}
+@inline(always)
+priv fn edge_of(a: u64, b: u64) -> u64 { if a < b { (a << 32) | b } else { (b << 32) | a } }
+/// The same for a vertex with many edges. `found` is NONE for all, before and after.
+@inline(never)
+@overflow(wrap)
+priv fn join_many(a: u64, ends: [u32], faced: [u32], tips: [u32], mut found: [u32], mut across: [u32], mut rim: [u32], mut knots: Vec<u64>) -> bool {
+    let n = ends.len()
+    let twice: u32 = 1u32 << 31
+    for i in 0..n { let e = ends[i].to_u64(); found[e] = if found[e] == NONE { i.to_u32() } else { found[e] | twice } }
+    let next: Vec<u32> = Vec.filled(n, NONE)
+    let led: Vec<u8> = Vec.filled(n, 0u8)
+    for i in 0..n {
+        let f = found[tips[i].to_u64()]
+        if f == NONE { rim[tips[i].to_u64()] = a.to_u32(); continue }
+        let k = (f & ~twice).to_u64()
+        across[before(faced[i]).to_u64()] = faced[k]
+        if f >= twice || tips[k] == ends[i] { knots.push(edge_of(a, tips[i].to_u64())) }
+        next[i] = k.to_u32()
+        led[k] = 1
+    }
+    for e in ends { found[e.to_u64()] = NONE }
+    let from: u64 = 0
+    for i in 0..n { if led[i] == 0u8 { from = i } }
+    let x = from
+    let met: u64 = 0
+    while met < n { met += 1; let k = next[x]; if k == NONE || k.to_u64() == from { break }; x = k.to_u64() }
+    met == n
+}
+
+/// Joins the sides of edges that have more than two, one after the other. Two sides of one sheet share all three corners and stay apart.
+@inline(never)
+@overflow(wrap)
+priv fn untangle(vertex: [u32], first: [u32], ends: [u32], faced: [u32], mut knots: Vec<u64>, mut across: [u32], mut odd: [u8]) {
+    knots.sort_unstable()
+    let last = 0xffffffffffffffffu64
+    // the corners facing the edge, twice, and 1 more if it goes from the vertex with the larger number to the other
+    let sides: Vec<u32> = []
+    for e in knots {
+        if e == last { continue }
+        last = e
+        let (a, b) = (e >> 32, e & 0xffffffff)
+        sides.clear()
+        for i in first[a].to_u64()..first[a + 1].to_u64() { if ends[i].to_u64() == b { sides.push(faced[i] * 2) } }
+        for i in first[b].to_u64()..first[b + 1].to_u64() { if ends[i].to_u64() == a { sides.push(faced[i] * 2 + 1) } }
+        sides.sort_unstable()
+        for s in sides { across[(s >> 1).to_u64()] = NONE }
+        for i in 0..sides.len() { for k in 0..i {
+            let (c, o) = (sides[i] >> 1, sides[k] >> 1)
+            if (sides[i] ^ sides[k]) & 1 == 0 || across[o.to_u64()] != NONE || vertex[c.to_u64()] == vertex[o.to_u64()] { continue }
+            join(mut across, c, o)
+            break
+        } }
+        odd[a] = 2
+        odd[b] = 2
+    }
+    // Those next to them may be on several rims now
+    for i in 0..first.len() - 1 { if odd[i] == 2 { for k in first[i].to_u64()..first[i + 1].to_u64() { let v = ends[k].to_u64(); if odd[v] == 0 { odd[v] = 1 } } } }
 }
 
 /// Cut edges so that walking around a vertex never meets the same neighbour twice.
 @overflow(wrap)
-priv fn cut_folds(mut n: Surface) {
+priv fn cut_folds(mut n: Surface, odd: [u8]) {
     let seen: Vec<u8> = Vec.filled(n.vertex.len(), 0u8)
+    for c in 0..seen.len() { if c & 3 != 3 { seen[c] = if odd[n.vertex[c].to_u64()] == 2 { 0 } else { 1 } } }
     let met: Vec<(u32, u32)> = []
     loop {
         let changed = false
@@ -243,14 +438,15 @@ priv fn cut_folds(mut n: Surface) {
 
 /// Give each separate fan around a shared vertex a vertex of its own.
 @overflow(wrap)
-priv fn part_fans(mut n: Surface, mut origin: Vec<u32>) {
+priv fn part_fans(mut n: Surface, odd: [u8]) {
     let taken: Vec<u8> = Vec.filled(n.vertices, 0u8)
     let seen: Vec<u8> = Vec.filled(n.vertex.len(), 0u8)
     for c4 in 0..n.vertex.len() {
         if c4 & 3 == 3 || seen[c4] != 0u8 { continue }
         let v = n.vertex[c4]
+        // the vertices that were added are in no list, but all their corners were seen
+        if odd[v.to_u64()] == 0 { continue }
         if taken[v.to_u64()] != 0u8 {
-            origin.push(origin[v.to_u64()])
             v = n.vertices.to_u32()
             n.vertices += 1
         } else { taken[v.to_u64()] = 1u8 }
@@ -280,41 +476,30 @@ priv const SEEN_LEFT: u8 = 3
 priv const SEEN_RIGHT: u8 = 5
 priv const SEEN_BOTH: u8 = 7
 
-priv struct Trail { symbols: Vec<u8>, corners: Vec<u32>, starts: Vec<u32>, inside: Vec<bool>, splits: Vec<(u32, u32, bool)>, split_count: u64 }
+priv struct Trail { symbols: Vec<u8>, corners: Vec<u32>, starts: Vec<u32>, inside: Vec<u8>, splits: Vec<(u32, u32, bool)>, split_count: u64 }
 
-/// The next edge of the hole that the open edge facing `c` belongs to, given by the corner facing it.
-@inline(always)
-@overflow(wrap)
-priv fn along(n: Surface, c: u32) -> u32 {
-    let k = after(c)
-    loop {
-        let o = n.across[k.to_u64()]
-        if o == NONE { return k }
-        k = after(o)
-    }
-}
+/// Whether a vertex is on a rim (2), and whether it was met (1)
+priv const RIM: u8 = 2
 
+@inline(never)
 @overflow(wrap)
-priv fn walked(n: Surface, mut hole: Vec<u32>) -> Trail {
-    let corners4 = n.vertex.len()
+priv fn walked(n: Surface) -> Trail {
+    let hole: Vec<u32> = Vec.filled(n.vertices, NONE)
+    let state: Vec<u8> = Vec.filled(n.vertices, 0u8)
     let holes: u32 = 0
-    for c4 in 0..corners4 {
-        if c4 & 3 == 3 || n.across[c4] != NONE { continue }
-        let c = c4.to_u32()
-        let v = n.vertex[after(c).to_u64()].to_u64()
-        if hole[v] != NONE { continue }
-        while hole[v] == NONE {
-            hole[v] = holes
-            c = along(n, c)
-            v = n.vertex[after(c).to_u64()].to_u64()
-        }
+    for from in 0..n.vertices {
+        if n.rim[from] == NONE || hole[from] != NONE { continue }
+        let v = from
+        while hole[v] == NONE { hole[v] = holes; state[v] = RIM; v = n.rim[v].to_u64() }
         holes += 1
     }
     let hole_done: Vec<bool> = Vec.filled(holes.to_u64(), false)
-    let been: Vec<u8> = Vec.filled(n.faces, 0u8)
-    let known: Vec<u8> = Vec.filled(n.vertices, 0u8)
+    // 1 for faces that were met, 3 if the surface was split there. One more for what isn't there
+    let been: Vec<u8> = Vec.filled(n.faces + 1, 0u8)
+    been[n.faces] = 1
     let split_at: Vec<u32> = Vec.filled(n.faces, NONE)
-    let w = Trail { symbols: Vec.with_capacity<u8>(n.faces), corners: Vec.with_capacity<u32>(n.faces), starts: [], inside: [], splits: [], split_count: 0 }
+    let w = Trail { symbols: Vec.filled(n.faces, 0u8), corners: Vec.filled(n.faces, 0u32), starts: [], inside: [], splits: [], split_count: 0 }
+    let count: u64 = 0
     let stack: Vec<u32> = []
     for f in 0..n.faces {
         if been[f] != 0u8 { continue }
@@ -323,7 +508,7 @@ priv fn walked(n: Surface, mut hole: Vec<u32>) -> Trail {
         let inside = true
         for _ in 0..3u32 {
             if n.across[start.to_u64()] == NONE { inside = false; break }
-            if hole[n.vertex[start.to_u64()].to_u64()] != NONE {
+            if state[n.vertex[start.to_u64()].to_u64()] >= RIM {
                 let c = start
                 loop { let r = swing_right(n.across, c); if r == NONE { break }; c = r }
                 start = before(c)
@@ -332,111 +517,208 @@ priv fn walked(n: Surface, mut hole: Vec<u32>) -> Trail {
             }
             start = after(start)
         }
-        w.inside.push(inside)
+        w.inside.push(if inside { 1 } else { 0 })
         if inside {
-            for k in 0..3u64 { known[n.vertex[(start & ~3u32).to_u64() + k].to_u64()] = 1u8 }
+            for k in 0..3u64 { state[n.vertex[(start & ~3u32).to_u64() + k].to_u64()] = 1u8 }
             been[f] = 1u8
             w.starts.push(after(start))
             let o = n.across[after(start).to_u64()]
             if o == NONE || been[(o >> 2).to_u64()] != 0u8 { continue }
             stack.push(o)
         } else {
-            round_hole(n, hole, after(start), true, mut known, mut hole_done)
+            let v = n.vertex[after(start).to_u64()].to_u64()
+            state[v] = state[v] | 1u8
+            round_hole(n.rim, v, mut state)
+            hole_done[hole[v].to_u64()] = true
             stack.push(start)
         }
         while stack.len() > 0 {
             let c = stack[stack.len() - 1]
             if c == NONE || been[(c >> 2).to_u64()] != 0u8 { stack.truncate(stack.len() - 1); continue }
-            loop {
-                let id = w.symbols.len().to_u32()
-                let face = (c >> 2).to_u64()
-                been[face] = 1u8
-                w.corners.push(c)
-                let v = n.vertex[c.to_u64()].to_u64()
-                let edge = hole[v] != NONE
-                let right = n.across[after(c).to_u64()]
-                if known[v] == 0u8 {
-                    known[v] = 1u8
-                    if !edge { w.symbols.push(SEEN_NONE); c = right; continue }
-                }
-                let left = n.across[before(c).to_u64()]
-                let r = right == NONE || been[(right >> 2).to_u64()] != 0u8
-                let l = left == NONE || been[(left >> 2).to_u64()] != 0u8
-                if r && right != NONE && split_at[(right >> 2).to_u64()] != NONE { w.splits.push((id, split_at[(right >> 2).to_u64()], true)) }
-                if l && left != NONE && split_at[(left >> 2).to_u64()] != NONE { w.splits.push((id, split_at[(left >> 2).to_u64()], false)) }
-                if r && l { w.symbols.push(SEEN_BOTH); stack.truncate(stack.len() - 1); break }
-                if r { w.symbols.push(SEEN_RIGHT); c = left; continue }
-                if l { w.symbols.push(SEEN_LEFT); c = right; continue }
-                w.symbols.push(SEEN_NEITHER)
-                w.split_count += 1
-                if edge && !hole_done[hole[v].to_u64()] { round_hole(n, hole, c, false, mut known, mut hole_done) }
-                split_at[face] = id
-                stack[stack.len() - 1] = left
-                stack.push(right)
-                break
-            }
+            let (k, last) = go_along(n.vertex, n.across, mut state, mut been, mut w.symbols, mut w.corners, c, count)
+            count = k
+            // The last face has none or two to go on to, or is next to one where the surface was split
+            let id = (count - 1).to_u32()
+            let face = (last >> 2).to_u64()
+            let v = n.vertex[last.to_u64()].to_u64()
+            let right = n.across[after(last).to_u64()]
+            let left = n.across[before(last).to_u64()]
+            let r = right == NONE || been[(right >> 2).to_u64()] != 0u8
+            let l = left == NONE || been[(left >> 2).to_u64()] != 0u8
+            if r && right != NONE && split_at[(right >> 2).to_u64()] != NONE { w.splits.push((id, split_at[(right >> 2).to_u64()], true)) }
+            if l && left != NONE && split_at[(left >> 2).to_u64()] != NONE { w.splits.push((id, split_at[(left >> 2).to_u64()], false)) }
+            if r && l { w.symbols[count - 1] = SEEN_BOTH; stack.truncate(stack.len() - 1); continue }
+            if r { w.symbols[count - 1] = SEEN_RIGHT; stack[stack.len() - 1] = left; continue }
+            if l { w.symbols[count - 1] = SEEN_LEFT; stack[stack.len() - 1] = right; continue }
+            w.symbols[count - 1] = SEEN_NEITHER
+            w.split_count += 1
+            if state[v] >= RIM && !hole_done[hole[v].to_u64()] { round_hole(n.rim, v, mut state); hole_done[hole[v].to_u64()] = true }
+            split_at[face] = id
+            been[face] = 3u8
+            stack[stack.len() - 1] = left
+            stack.push(right)
         }
     }
+    w.symbols.truncate(count)
+    w.corners.truncate(count)
     w
 }
-
-/// Mark the vertices of the hole at `c` as known.
+/// From corner `c` on as long as there is one way to go. Answers how many faces have a symbol now, and the corner of the last one, whose symbol is still open.
+@inline(always)
 @overflow(wrap)
-priv fn round_hole(n: Surface, hole: Vec<u32>, start: u32, first: bool, mut known: Vec<u8>, mut hole_done: Vec<bool>) {
-    let c = before(start)
-    while n.across[c.to_u64()] != NONE { c = after(n.across[c.to_u64()]) }
-    let v = n.vertex[start.to_u64()]
-    if first { known[v.to_u64()] = 1u8 }
-    hole_done[hole[v.to_u64()].to_u64()] = true
-    let now = n.vertex[before(c).to_u64()]
-    while now != v {
-        known[now.to_u64()] = 1u8
-        c = along(n, c)
-        now = n.vertex[before(c).to_u64()]
+priv fn go_along(vertex: [u32], across: [u32], mut state: [u8], mut been: [u8], mut symbols: [u8], mut corners: [u32], from: u32, count: u64) -> (u64, u32) {
+    let c = from
+    let n = count
+    let nowhere = (been.len() - 1).to_u32()
+    loop {
+        been[(c >> 2).to_u64()] = 1u8
+        corners[n] = c
+        let v = vertex[c.to_u64()].to_u64()
+        let s = state[v]
+        state[v] = s | 1u8
+        let right = across[after(c).to_u64()]
+        if s == 0u8 { symbols[n] = SEEN_NONE; n += 1; c = right; continue }
+        let left = across[before(c).to_u64()]
+        let r = been[(if right >> 2 < nowhere { right >> 2 } else { nowhere }).to_u64()]
+        let l = been[(if left >> 2 < nowhere { left >> 2 } else { nowhere }).to_u64()]
+        // one of them is 1, the other 0
+        if r + l != 1 { return (n + 1, c) }
+        symbols[n] = if r != 0 { SEEN_RIGHT } else { SEEN_LEFT }
+        c = if r != 0 { left } else { right }
+        n += 1
     }
 }
 
-/// The corner at which the decoder meets each vertex, in its order.
+/// Mark the other vertices of the hole at `v` as known.
 @overflow(wrap)
-priv fn meeting_order(n: Surface, hole: Vec<u32>, w: Trail) -> Vec<u32> {
-    let been: Vec<u8> = Vec.filled(n.faces, 0u8)
-    let known: Vec<u8> = Vec.filled(n.vertices, 0u8)
-    let out: Vec<u32> = Vec.with_capacity<u32>(n.vertices)
-    let stack: Vec<u32> = []
+priv fn round_hole(rim: [u32], v: u64, mut state: [u8]) {
+    let k = rim[v].to_u64()
+    while k != v { state[k] = RIM | 1u8; k = rim[k].to_u64() }
+}
+
+/// The surface as the decoder makes it, with its numbers for triangles, their corners and vertices. `who` is put in the same order. `noted` has the context of each step in the order
+/// of the decoder: see `grow`.
+@inline(never)
+@overflow(wrap)
+priv fn as_decoded(n: Surface, w: Trail, mut who: Vec<u32>, mut noted: Vec<u8>) -> Option<Hull> {
     let count = w.corners.len()
-    for i in 0..count + w.starts.len() {
-        let c = if i < count { w.corners[count - 1 - i] } else { w.starts[i - count] }
-        if been[(c >> 2).to_u64()] != 0u8 { continue }
-        for k in [after(c), before(c)] {
-            let v = n.vertex[k.to_u64()].to_u64()
-            if known[v] == 0u8 { known[v] = 1u8; out.push(k) }
-        }
-        stack.push(c)
-        while stack.len() > 0 {
-            c = stack[stack.len() - 1]
-            if c == NONE || been[(c >> 2).to_u64()] != 0u8 { stack.truncate(stack.len() - 1); continue }
-            loop {
-                been[(c >> 2).to_u64()] = 1u8
-                let v = n.vertex[c.to_u64()].to_u64()
-                let right = n.across[after(c).to_u64()]
-                if known[v] == 0u8 {
-                    known[v] = 1u8
-                    out.push(c)
-                    if hole[v] == NONE { c = right; continue }
-                }
-                let left = n.across[before(c).to_u64()]
-                let r = right == NONE || been[(right >> 2).to_u64()] != 0u8
-                let l = left == NONE || been[(left >> 2).to_u64()] != 0u8
-                if r && l { stack.truncate(stack.len() - 1); break }
-                if r { c = left; continue }
-                if l { c = right; continue }
-                stack[stack.len() - 1] = left
-                stack.push(right)
-                break
-            }
-        }
+    // vertices of the finished surface, and those that are only joined later
+    let limit = n.vertices + w.split_count
+    let s = Steps { count, limit, by_context: true, bit: 0, end: 0, codes: Vec.filled(count, 0i32), low: [0u64; 6], left: [0u64; 6], splits: [Split { from: x.0.to_u64(), to: x.1.to_u64(), right: x.2 } for x in w.splits] }
+    for i in 0..count { s.codes[i] = w.symbols[count - 1 - i].to_i32() }
+    let net = Net { vertex: Vec.filled(n.faces * 4, 0u32), across: Vec.filled(n.faces * 4, NONE), rim: Vec.filled(limit, 1u8) }
+    let first: Vec<u32> = Vec.filled(limit, NONE)
+    let (active, lost): (Vec<u32>, Vec<u32>) = ([], [])
+    let valence: Vec<u32> = Vec.filled(limit, 0u32)
+    noted = Vec.filled(count, 0u8)
+    let .Some(made) = grow([], s, true, true, mut noted, mut net.vertex, mut net.across, mut first, mut net.rim, mut valence, mut active, mut lost) else { return .None }
+    if active.len() != w.inside.len() { return .None }
+    let .Some(faces) = close_holes(mut net, first, move active, w.inside, count) else { return .None }
+    if faces != n.faces { return .None }
+    first.truncate(made)
+    net.rim.truncate(made)
+    let now: Vec<u32> = Vec.filled(n.faces * 4, NONE)
+    turn_faces(w.corners, w.starts, who, mut now)
+    who = move now
+    .Some(Hull { net: move net, first: move first, layers: [], cut: [] })
+}
+@inline(always)
+@overflow(wrap)
+priv fn turn_faces(corners: [u32], starts: [u32], who: [u32], mut now: [u32]) {
+    let n = corners.len()
+    for i in 0..n + starts.len() {
+        let c = if i < n { corners[n - 1 - i] } else { starts[i - n] }
+        put_face(mut now[i * 4..i * 4 + 4], who[c.to_u64()], who[after(c).to_u64()], who[before(c).to_u64()])
+    }
+}
+
+/// The steps of the decoder as six lists, one for each context, or an empty one if single steps with a fixed number of bits take less
+@overflow(wrap)
+priv fn steps_by_context(symbols: [u8], noted: [u8]) -> std.bytes.Bytes {
+    let counts: Vec<Vec<u32>> = [Vec.filled(5, 0u32) for _ in 0..6u64]
+    let n = symbols.len()
+    let plain: u64 = 0
+    for i in 0..n { let k = symbols[n - 1 - i]; plain += if k == 0 { 1 } else { 3 }; if noted[i] < 6 { counts[noted[i].to_u64()][((k + 1) >> 1).to_u64()] += 1 } }
+    let cost: f32 = 80.0
+    for c in counts { let all: u64 = 0; for x in c { all += x.to_u64() }; if all > 0 { let (bits, kinds) = ideal(c, all); cost += bits + (kinds * 16 + 48).to_f32() } }
+    let out = std.bytes.Bytes.new()
+    if cost > plain.to_f32() { return out }
+    let lists: Vec<Vec<u32>> = [Vec.with_capacity<u32>((c[0] + c[1] + c[2] + c[3] + c[4]).to_u64()) for c in counts]
+    // the last ones are read first
+    for back in 0..n { let k = noted[n - 1 - back]; if k < 6 { lists[k.to_u64()].push(((symbols[back] + 1) >> 1).to_u32()) } }
+    let all: Vec<Coded> = []
+    for l in move lists {
+        let head = std.bytes.Bytes.new()
+        put_varint(mut head, l.len())
+        if l.len() == 0 { all.push(Coded { head: move head, symbols: [], shares: [], bits: 0, tail: std.bytes.Bytes.new(), cost: 0.0 }); continue }
+        let p = plan_of(l, 1)
+        all.push(coded(move head, l.clone(), p, 1))
+    }
+    let bodies = coded_bodies([c.clone() for c in all if c.symbols.len() > 0])
+    let at: u64 = 0
+    for c in all {
+        out.push_bytes(c.head.view_of())
+        if c.symbols.len() == 0 { continue }
+        put_varint(mut out, bodies[at].len())
+        out.push_bytes(bodies[at])
+        out.push_bytes(c.tail.view_of())
+        at += 1
     }
     out
+}
+
+/// Edges where attributes change, by their number in `edges`, with one bit for each attribute that does
+@inline(never)
+@overflow(wrap)
+priv fn seams_of(streams: Vec<Attribute>, who: [u32], across: [u32], edges: [u32]) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for i in 0..edges.len() {
+        let c = edges[i]
+        let o = across[c.to_u64()]
+        let (a, b) = (who[after(c).to_u64()], who[before(o).to_u64()])
+        let (d, e) = (who[before(c).to_u64()], who[after(o).to_u64()])
+        if a == b && d == e { continue }
+        let m = changes(streams, a.to_u64(), b.to_u64()) | changes(streams, d.to_u64(), e.to_u64())
+        if m != 0 { out.push((i.to_u32(), m)) }
+    }
+    out
+}
+@inline(always)
+@overflow(wrap)
+priv fn changes(streams: Vec<Attribute>, a: u64, b: u64) -> u32 {
+    if a == b { return 0 }
+    let m: u32 = 0
+    for i in 0..streams.len() {
+        let s = streams[i].size
+        let differ: i32 = 0
+        for c in 0..s { differ = differ | (streams[i].values[a * s + c] ^ streams[i].values[b * s + c]) }
+        m = m | ((if differ != 0 { 1u32 } else { 0 }) << i.to_u32())
+    }
+    m
+}
+
+/// Triangles whose corners are different vertices, but not all at different places, have no room in a surface that is joined by places. Vertices at their places are joined where everything
+/// is the same instead. Answers how many vertices there are then.
+@overflow(wrap)
+priv fn keep_flat(streams: Vec<Attribute>, indices: [u32], mut at: [u32], count: u64, all: u64) -> u64 {
+    let flat: Vec<bool> = []
+    for f in 0..at.len() / 3 {
+        let (a, b, c) = (at[f * 3], at[f * 3 + 1], at[f * 3 + 2])
+        if a != b && b != c && a != c { continue }
+        let (x, y, z) = (indices[f * 3].to_u64(), indices[f * 3 + 1].to_u64(), indices[f * 3 + 2].to_u64())
+        if same_vertex(streams, x, y) || same_vertex(streams, y, z) || same_vertex(streams, x, z) { continue }
+        if flat.len() == 0 { flat = Vec.filled(count, false) }
+        flat[a.to_u64()] = true
+        flat[b.to_u64()] = true
+        flat[c.to_u64()] = true
+    }
+    if flat.len() == 0 { return count }
+    let corners: Vec<u32> = [i.to_u32() for i in 0..at.len() if flat[at[i].to_u64()]]
+    let apart: Vec<u32> = []
+    let named: Vec<u32> = [indices[i.to_u64()] for i in corners]
+    let more = welded(streams, named, all, mut apart)
+    for k in 0..corners.len() { at[corners[k].to_u64()] = count.to_u32() + apart[k] }
+    count + more
 }
 
 @overflow(wrap)
@@ -456,212 +738,438 @@ priv fn put_state(mut out: std.bytes.Bytes, state: u32, base: u32) {
     else { out.push_u32_le(s | 0xc0000000) }
 }
 
-/// Yes and no answers, first one read first.
+/// Yes (1) and no (0), as Draco's coder for single bits writes them: the share of no, the length, and the bytes
+@inline(never)
 @overflow(wrap)
-priv fn put_answers(mut out: std.bytes.Bytes, bits: Vec<bool>) {
-    let no: u64 = 0
-    for b in bits { if !b { no += 1 } }
+priv fn put_answers(mut out: std.bytes.Bytes, bits: [u8]) {
+    let yes: u64 = 0
+    for b in bits { yes += b.to_u64() }
     let total = if bits.len() == 0 { 1 } else { bits.len() }
-    let p0 = ((no * 512 + total) / (total * 2)).to_u32()
+    let p0 = (((bits.len() - yes) * 512 + total) / (total * 2)).to_u32()
     if p0 > 255 { p0 = 255 }
     if p0 == 0 { p0 = 1 }
-    let p1 = 256 - p0
-    let body = std.bytes.Bytes.with_capacity(bits.len() / 8 + 8)
-    let state: u32 = 4096
+    let share = [p0.to_u64(), 256 - p0.to_u64()]
+    // 1 / share as a whole number, exact for all states below 1 << 20
+    let part = [((1u64 << 40) + share[0] - 1) / share[0], ((1u64 << 40) + share[1] - 1) / share[1]]
+    let below = [share[1], 0u64]
+    let body: Vec<u8> = Vec.filled(bits.len() + 8, 0u8)
+    let at: u64 = 0
+    let state: u64 = 4096
     for back in 0..bits.len() {
-        let yes = bits[bits.len() - 1 - back]
-        let p = if yes { p1 } else { p0 }
-        if state >= 4096 * p { body.push_byte((state & 255).to_u8()); state = state >> 8 }
-        state = state / p * 256 + state % p + (if yes { 0u32 } else { p1 })
+        let k = (bits[bits.len() - 1 - back] & 1).to_u64()
+        body[at] = (state & 255).to_u8()
+        let full = state >= share[k] << 12
+        at += if full { 1 } else { 0 }
+        state = if full { state >> 8 } else { state }
+        let q = (state * part[k]) >> 40
+        state = q * 256 + (state - q * share[k]) + below[k]
     }
-    put_state(mut body, state, 4096)
+    body.truncate(at)
+    let last = std.bytes.Bytes.with_capacity(4)
+    put_state(mut last, state.to_u32(), 4096)
     out.push_byte(p0.to_u8())
-    put_varint(mut out, body.len())
-    out.push_bytes(body.view_of())
+    put_varint(mut out, at + last.len())
+    out.push_bytes(body)
+    out.push_bytes(last.view_of())
 }
 
-/// Counts scaled to sum to `1 << bits`, each at least 1 if it was, with the running sums; written out as a table.
+/// Numbers that are ready to be range coded: what is written before them, `shares` with four numbers for each symbol (see `share_of`), and what comes after. `cost` is about how many bits all of it takes.
+pub struct Coded { head: std.bytes.Bytes, symbols: Vec<u32>, shares: Vec<u32>, bits: u32, tail: std.bytes.Bytes, cost: f32 }
+
+/// What coding a symbol with `odds` out of `1 << bits` needs, after `below` for those before it: 1/odds as a whole number, the state from which on bytes have to go first, what
+/// each multiple of `odds` adds to the state, and `below` with the shift for the first of them on top.
+@inline(always)
 @overflow(wrap)
-priv fn put_odds(mut out: std.bytes.Bytes, counts: [u32], total: u64, bits: u32) -> Vec<(u32, u32)> {
+priv fn share_of(odds: u32, below: u32, bits: u32, mut out: [u32]) {
+    // exact for states below 1 << 31
+    let shift = 31 + (if odds > 1 { 32 - (odds - 1).leading_zeros() } else { 0 })
+    put_four_u32(mut out, (((1u64 << shift.to_u64()) + odds.to_u64() - 1) / odds.to_u64()).to_u32(), odds << 10, (1u32 << bits) - odds, below | (shift << 26))
+}
+
+/// Counts scaled to sum to `1 << bits`, each at least 1 if it was; written out as a table.
+@overflow(wrap)
+priv fn put_odds(mut out: std.bytes.Bytes, counts: [u32], total: u64, bits: u32) -> Vec<u32> {
     let full = 1u64 << bits
-    let odds: Vec<(u32, u32)> = Vec.filled(counts.len(), (0u32, 0u32))
+    let odds: Vec<u32> = Vec.filled(counts.len(), 0u32)
     let sum: u64 = 0
     let largest: u64 = 0
     for i in 0..counts.len() {
         if counts[i] == 0 { continue }
         let p = (counts[i].to_u64() * full * 2 + total) / (total * 2)
         if p == 0 { p = 1 }
-        odds[i] = (p.to_u32(), 0u32)
+        odds[i] = p.to_u32()
         sum += p
         if counts[i] > counts[largest] { largest = i }
     }
-    if sum < full { odds[largest] = (odds[largest].0 + (full - sum).to_u32(), 0u32) }
+    if sum < full { odds[largest] += (full - sum).to_u32() }
     while sum > full {
         // Take the excess from the common ones in proportion.
         let over = sum - full
         let spare: u64 = 0
-        for o in odds { if o.0 > 1 { spare += o.0.to_u64() - 1 } }
+        for o in odds { if o > 1 { spare += o.to_u64() - 1 } }
         for i in 0..odds.len() {
-            if odds[i].0 <= 1 || sum == full { continue }
-            let cut = ((odds[i].0.to_u64() - 1) * over + spare - 1) / spare
+            if odds[i] <= 1 || sum == full { continue }
+            let cut = ((odds[i].to_u64() - 1) * over + spare - 1) / spare
             if cut > sum - full { cut = sum - full }
-            odds[i] = (odds[i].0 - cut.to_u32(), 0u32)
+            odds[i] -= cut.to_u32()
             sum -= cut
         }
     }
-    let run: u32 = 0
-    for i in 0..odds.len() { let p = odds[i].0; odds[i] = (p, run); run += p }
     put_varint(mut out, odds.len())
+    let shares: Vec<u32> = Vec.filled(odds.len() * 4, 0u32)
+    let run: u32 = 0
     let i: u64 = 0
     while i < odds.len() {
-        let p = odds[i].0
+        let p = odds[i]
         if p == 0 {
             let more: u64 = 0
-            while more < 63 && odds[i + more + 1].0 == 0 { more += 1 }
+            while more < 63 && odds[i + more + 1] == 0 { more += 1 }
             out.push_byte(((more << 2) | 3).to_u8())
-            i += more
-        } else if p < 64 { out.push_byte((p << 2).to_u8()) }
+            i += more + 1
+            continue
+        }
+        if p < 64 { out.push_byte((p << 2).to_u8()) }
         else if p < 16384 { out.push_byte(((p << 2) & 255).to_u8() | 1u8); out.push_byte((p >> 6).to_u8()) }
         else { out.push_byte(((p << 2) & 255).to_u8() | 2u8); out.push_byte(((p >> 6) & 255).to_u8()); out.push_byte((p >> 14).to_u8()) }
+        share_of(p, run, bits, mut shares[i * 4..i * 4 + 4])
+        run += p
         i += 1
     }
-    odds
+    shares
 }
 
-/// Range code `symbols` so that they read back in order.
+/// A range coder that works backwards: how many symbols it has left, its state, and how many bytes it wrote.
+@derive(Copy)
+priv struct Pen { left: u64, state: u64, at: u64 }
+
+/// Range codes the symbols of all, so that they read back in order. Each symbol has to wait for the one before, so three are written at a time.
 @overflow(wrap)
-priv fn put_ranged(mut out: std.bytes.Bytes, symbols: [u32], counts: [u32], bits: u32) {
-    let odds = put_odds(mut out, counts, symbols.len(), bits)
-    let base = 4u32 << bits
-    let body = std.bytes.Bytes.with_capacity(symbols.len() * 2 + 16)
-    let state = base
-    for back in 0..symbols.len() {
-        let o = odds[symbols[symbols.len() - 1 - back].to_u64()]
-        while state.to_u64() >= 1024 * o.0.to_u64() { body.push_byte((state & 255).to_u8()); state = state >> 8 }
-        let q = state / o.0
-        state = (q << bits) + (state - q * o.0) + o.1
+priv fn coded_bodies(all: Vec<Coded>) -> Vec<Vec<u8>> {
+    let bodies: Vec<Vec<u8>> = []
+    let pens: Vec<Pen> = []
+    let turn: Vec<u64> = []
+    for i in 0..all.len() {
+        bodies.push(all[i].body_room())
+        pens.push(all[i].pen())
+        turn.push(i)
     }
-    put_state(mut body, state, base)
-    put_varint(mut out, body.len())
-    out.push_bytes(body.view_of())
+    // the longest are taken from the end first
+    turn.sort_unstable_by(|a, b| pens[a].left.cmp(pens[b].left))
+    while turn.len() > 2 {
+        let n = turn.len()
+        let (i, j, k) = (turn[n - 1], turn[n - 2], turn[n - 3])
+        let (a, b, c) = (std.mem.take(mut bodies[i]), std.mem.take(mut bodies[j]), std.mem.take(mut bodies[k]))
+        let (x, y, z) = (pens[i], pens[j], pens[k])
+        write_three(all[i].symbols, all[i].shares, mut a, mut x, all[j].symbols, all[j].shares, mut b, mut y, all[k].symbols, all[k].shares, mut c, mut z)
+        bodies[i] = move a
+        bodies[j] = move b
+        bodies[k] = move c
+        pens[i] = x
+        pens[j] = y
+        pens[k] = z
+        let rest: Vec<u64> = []
+        for t in turn { if pens[t].left > 0 { rest.push(t) } }
+        turn = move rest
+    }
+    for i in turn { let x = pens[i]; write_rest(all[i].symbols, all[i].shares, mut bodies[i], mut x); pens[i] = x }
+    for i in 0..all.len() { end_body(mut bodies[i], pens[i], all[i].bits) }
+    bodies
+}
+@overflow(wrap)
+priv fn Coded.body_room(c: Coded) -> Vec<u8> { Vec.filled(c.symbols.len() * (c.bits.to_u64() + 2) / 8 + 64, 0u8) }
+priv fn Coded.pen(c: Coded) -> Pen { Pen { left: c.symbols.len(), state: 4u64 << c.bits.to_u64(), at: 0 } }
+/// The same for a single one
+/// Its range coded bytes
+pub fn Coded.body(c: Coded) -> Vec<u8> {
+    let b = c.body_room()
+    let x = c.pen()
+    write_rest(c.symbols, c.shares, mut b, mut x)
+    end_body(mut b, x, c.bits)
+    b
+}
+priv fn end_body(mut b: Vec<u8>, p: Pen, bits: u32) {
+    b.truncate(p.at)
+    let last = std.bytes.Bytes.with_capacity(4)
+    put_state(mut last, p.state.to_u32(), 4u32 << bits)
+    b.append_move(std.bytes.Bytes.into_vec(move last))
+}
+/// Until one has none left
+@inline(never)
+@overflow(wrap)
+priv fn write_three(s: [u32], t: [u32], mut a: [u8], mut p: Pen, s2: [u32], t2: [u32], mut b: [u8], mut q: Pen, s3: [u32], t3: [u32], mut c: [u8], mut r: Pen) {
+    let (x, y, z) = (p, q, r)
+    while x.left > 0 && y.left > 0 && z.left > 0 {
+        write_one(s, t, mut a, mut x)
+        write_one(s2, t2, mut b, mut y)
+        write_one(s3, t3, mut c, mut z)
+    }
+    p = x
+    q = y
+    r = z
+}
+@inline(never)
+@overflow(wrap)
+priv fn write_rest(s: [u32], t: [u32], mut a: [u8], mut p: Pen) { let x = p; while x.left > 0 { write_one(s, t, mut a, mut x) }; p = x }
+@inline(always)
+@overflow(wrap)
+priv fn write_one(symbols: [u32], shares: [u32], mut out: [u8], mut p: Pen) {
+    p.left -= 1
+    let i = symbols[p.left].to_u64() * 4
+    let e = shares[i..i + 4]
+    let limit = e[1].to_u64()
+    // up to three bytes go first
+    let n = (if p.state >= limit { 1u64 } else { 0 }) + (if p.state >= limit << 8 { 1u64 } else { 0 }) + (if p.state >= limit << 16 { 1u64 } else { 0 })
+    std.bytes.store_u32_le_slice(mut out, p.at, p.state.to_u32())
+    p.at += n
+    let x = p.state >> (n * 8)
+    p.state = x + (e[3] & 0x3ffffff).to_u64() + ((x * e[0].to_u64()) >> (e[3] >> 26).to_u64()) * e[2].to_u64()
 }
 
-/// The bits an ideal coder needs for these counts.
+/// v * log2(v), nearly
+@inline(always)
+@overflow(wrap)
+priv fn times_log(v: u32) -> f32 {
+    let f = v.to_f32()
+    let b = f.to_bits()
+    let m = f32.from_bits((b & 0x7fffff) | 0x3f800000) - 1.0
+    f * ((b >> 23).to_f32() - 127.0 + m * (1.4419836 + m * (0.0 - 0.7096454 + m * (0.4145808 + m * (0.0 - 0.1924648 + m * 0.0455494)))))
+}
+/// The bits an ideal coder needs for these counts, and how many aren't 0
+@inline(never)
+@overflow(wrap)
 priv fn ideal(counts: [u32], total: u64) -> (f32, u64) {
-    let sum: f32 = 0.0
-    let kinds: u64 = 0
-    let all = std.f32.log2(total.to_f32())
-    for c in counts { if c > 0 { kinds += 1; sum += c.to_f32() * (all - std.f32.log2(c.to_f32())) } }
-    (sum, kinds)
+    // four sums, so that they can be added at the same time
+    let (s0, s1, s2, s3): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    let kinds: u32 = 0
+    let whole = counts.len() / 4
+    for i in 0..whole {
+        let c = counts[i * 4..i * 4 + 4]
+        let (a, b, d, e) = (c[0], c[1], c[2], c[3])
+        if a | b | d | e == 0 { continue }
+        s0 += times_log(a)
+        s1 += times_log(b)
+        s2 += times_log(d)
+        s3 += times_log(e)
+        kinds += (if a > 0 { 1u32 } else { 0 }) + (if b > 0 { 1u32 } else { 0 }) + (if d > 0 { 1u32 } else { 0 }) + (if e > 0 { 1u32 } else { 0 })
+    }
+    for i in whole * 4..counts.len() { s0 += times_log(counts[i]); kinds += if counts[i] > 0 { 1 } else { 0 } }
+    (times_log(total.to_u32()) - (s0 + s1 + s2 + s3), kinds.to_u64())
 }
 
-/// Write numbers in groups of `size`, either each by its frequency or as lengths and plain bits.
+/// How numbers in groups of `size` are written best: each by its frequency, or as lengths and plain bits. `cost` is about how many bits that takes.
+priv struct Plan { counts: Vec<u32>, per: Vec<u32>, ranged: bool, kinds: u64, plain: u64, cost: f32 }
+
+/// The plan with lengths and plain bits, and all numbers together: see `measure`
+priv struct Lengths { per: Vec<u32>, kinds: u64, plain: u64, cost: f32, most: u32 }
+@inline(never)
 @overflow(wrap)
-priv fn put_symbols(mut out: std.bytes.Bytes, symbols: [u32], size: u64) {
-    let most: u32 = 0
-    for s in symbols { if s > most { most = s } }
-    let lengths: Vec<u32> = Vec.with_capacity<u32>(symbols.len() / size)
-    let per: Vec<u32> = Vec.filled(33, 0u32)
-    let plain_bits: u64 = 0
-    let i: u64 = 0
-    while i < symbols.len() {
-        let all: u32 = 1
-        for c in 0..size { all |= symbols[i + c] }
-        let l = 32 - all.leading_zeros()
-        lengths.push(l)
-        per[l.to_u64()] += 1
-        plain_bits += l.to_u64() * size
-        i += size
-    }
-    let (tag_bits, tags) = ideal(per, lengths.len())
-    let tagged = tag_bits + (tags * 16).to_f32() + plain_bits.to_f32()
-    if most < 1u32 << 18 {
-        let counts: Vec<u32> = Vec.filled(most.to_u64() + 1, 0u32)
-        for s in symbols { counts[s.to_u64()] += 1 }
-        let (bits, kinds) = ideal(counts, symbols.len())
-        if bits + (kinds * 16 + (counts.len() - kinds) / 8).to_f32() <= tagged {
-            let l = 64 - kinds.leading_zeros()
-            l = if l > 2 { l - 2 } else { 1 }
-            let deep = l * 3 / 2
-            if deep < 12 { deep = 12 }
-            // More kinds than the table has room for need a finer one.
-            while (1u64 << deep) < kinds * 2 { l += 1; deep = l * 3 / 2 }
-            out.push_byte(1u8)
-            out.push_byte(l.to_u8())
-            put_ranged(mut out, symbols, counts, deep.to_u32())
-            return
+priv fn lengths_of(symbols: [u32], size: u64) -> Lengths {
+    let per = [0u32; 33]
+    let most = if size == 3 { measure(symbols, 3, mut per) } else if size == 2 { measure(symbols, 2, mut per) } else { measure(symbols, size, mut per) }
+    let plain: u64 = 0
+    for l in 0..33u64 { plain += per[l].to_u64() * l * size }
+    let (bits, kinds) = ideal(per, symbols.len() / size)
+    Lengths { per: per.to_vec(), kinds, plain, cost: bits + (kinds * 16).to_f32() + plain.to_f32(), most }
+}
+@inline(never)
+@overflow(wrap)
+priv fn plan_of(symbols: [u32], size: u64) -> Plan {
+    // Parts of a large attribute often tell that lengths take more
+    if symbols.len() > 32768 {
+        let most = largest(symbols)
+        if most < 1u32 << 18 {
+            let block = 256 * size
+            let parts = symbols.len() / (block * 8)
+            let some: Vec<u32> = Vec.filled(parts * block, 0u32)
+            for k in 0..parts { copy_part(symbols[k * block * 8..k * block * 8 + block], mut some[k * block..k * block + block]) }
+            let counts = counted(symbols, most.to_u64() + 1)
+            let (bits, kinds) = ideal(counts, symbols.len())
+            let ranged = bits + (kinds * 16 + (counts.len() - kinds) / 8).to_f32()
+            if ranged < lengths_of(some, size).cost * (symbols.len().to_f32() / some.len().to_f32()) * 0.97 { return Plan { counts: move counts, per: [], ranged: true, kinds, plain: 0, cost: ranged } }
         }
     }
-    out.push_byte(0u8)
-    put_ranged(mut out, lengths, per[..highest(per) + 1], 12)
-    let b = Bits.new(plain_bits / 8 + 16)
-    for k in 0..lengths.len() { for c in 0..size { b.put(symbols[k * size + c].to_u64(), lengths[k].to_u64()) } }
-    out.push_bytes(b.finish())
+    let l = lengths_of(symbols, size)
+    if l.most < 1u32 << 18 {
+        let counts = counted(symbols, l.most.to_u64() + 1)
+        let (bits, kinds) = ideal(counts, symbols.len())
+        let ranged = bits + (kinds * 16 + (counts.len() - kinds) / 8).to_f32()
+        if ranged <= l.cost { return Plan { counts: move counts, per: [], ranged: true, kinds, plain: l.plain, cost: ranged } }
+    }
+    let Lengths { per, kinds, plain, cost, .. } = move l
+    Plan { counts: [], per: move per, ranged: false, kinds, plain, cost }
+}
+@inline(always)
+priv fn copy_part(from: [u32], mut to: [u32]) { for i in 0..to.len() { to[i] = from[i] } }
+@inline(always)
+priv fn largest(symbols: [u32]) -> u32 { let most: u32 = 0; for s in symbols { most = if s > most { s } else { most } }; most }
+/// How often each number below `range` occurs
+@inline(never)
+@overflow(wrap)
+priv fn counted(symbols: [u32], range: u64) -> Vec<u32> {
+    if range > 8192 { let one: Vec<u32> = Vec.filled(range, 0u32); count_each(symbols, mut one); return one }
+    // The same number often comes several times in a row. Counting it in turn in two places saves waiting for the last count.
+    let two: Vec<u32> = Vec.filled(range * 2, 0u32)
+    count_pairs(symbols, range, mut two)
+    for i in 0..range { two[i] += two[range + i] }
+    two.truncate(range)
+    two
+}
+@inline(always)
+@overflow(wrap)
+priv fn count_pairs(symbols: [u32], range: u64, mut counts: [u32]) {
+    for i in 0..symbols.len() / 2 { let s = symbols[i * 2..i * 2 + 2]; counts[s[0].to_u64()] += 1; counts[range + s[1].to_u64()] += 1 }
+    if symbols.len() & 1 == 1 { counts[symbols[symbols.len() - 1].to_u64()] += 1 }
+}
+/// Counts how many bits the largest of each group has. Answers all numbers together: no less than the largest, with as many bits
+@inline(always)
+@overflow(wrap)
+priv fn measure(symbols: [u32], size: u64, mut per: [u32; 33]) -> u32 {
+    let most: u32 = 0
+    for i in 0..symbols.len() / size {
+        let g = symbols[i * size..i * size + size]
+        let all: u32 = 1
+        for c in 0..size { all = all | g[c]; if g[c] > most { most = g[c] } }
+        per[(32 - all.leading_zeros()).to_u64()] += 1
+    }
+    most
+}
+@inline(always)
+@overflow(wrap)
+priv fn count_each(symbols: [u32], mut counts: [u32]) { for s in symbols { counts[s.to_u64()] += 1 } }
+
+/// Numbers in groups of `size`, written after `head`.
+@overflow(wrap)
+priv fn coded(move head: std.bytes.Bytes, move symbols: Vec<u32>, p: Plan, size: u64) -> Coded {
+    if p.ranged {
+        let l = 64 - p.kinds.leading_zeros()
+        l = if l > 2 { l - 2 } else { 1 }
+        let deep = l * 3 / 2
+        if deep < 12 { deep = 12 }
+        // More kinds than the table has room for need a finer one.
+        while (1u64 << deep) < p.kinds * 2 { l += 1; deep = l * 3 / 2 }
+        head.push_byte(1u8)
+        head.push_byte(l.to_u8())
+        let shares = put_odds(mut head, p.counts, symbols.len(), deep.to_u32())
+        return Coded { head: move head, symbols: move symbols, shares: move shares, bits: deep.to_u32(), tail: std.bytes.Bytes.new(), cost: p.cost }
+    }
+    let lengths: Vec<u32> = Vec.filled(symbols.len() / size, 0u32)
+    let b = Bits.new(p.plain / 8 + 16)
+    for i in 0..lengths.len() {
+        let g = symbols[i * size..i * size + size]
+        let all: u32 = 1
+        for c in 0..size { all = all | g[c] }
+        let l = 32 - all.leading_zeros()
+        lengths[i] = l
+        for c in 0..size { b.put(g[c].to_u64(), l.to_u64()) }
+    }
+    head.push_byte(0u8)
+    let shares = put_odds(mut head, p.per[..highest(p.per) + 1], lengths.len(), 12)
+    let tail = std.bytes.Bytes.new()
+    tail.push_bytes(b.finish())
+    Coded { head: move head, symbols: move lengths, shares: move shares, bits: 12, tail: move tail, cost: p.cost }
 }
 
 priv fn highest(counts: [u32]) -> u64 { let h: u64 = 0; for i in 0..counts.len() { if counts[i] > 0 { h = i } }; h }
 
-/// For each vertex in its order, three that come before it: with the first two at the ends of an edge and the third across from it, the first and the second less the
-/// third would be the vertex if both triangles lay flat. Otherwise the first is the one before, and the others cancel out.
+/// The range that the values of an attribute span, for steps that are wrapped into it.
+@derive(Copy)
+priv struct Wrap { low: i32, high: i32, wide: i32, bottom: i32, top: i32, first: i32 }
+
+/// Steps from the guess at each value to it. The guess is the value before, or with `flat` the one that the triangles next to it suggest.
+@inline(always)
 @overflow(wrap)
-priv fn guesses_of(n: Surface, order: [u32]) -> Vec<u32> {
-    let row: Vec<u32> = Vec.filled(n.vertices, NONE)
-    for p in 0..order.len() { row[n.vertex[order[p].to_u64()].to_u64()] = p.to_u32() }
-    let out: Vec<u32> = Vec.filled(order.len() * 3, 0u32)
-    for p in 1..order.len() {
-        out[p * 3] = (p - 1).to_u32()
-        let o = n.across[order[p].to_u64()]
-        if o == NONE { continue }
-        let x = row[n.vertex[o.to_u64()].to_u64()]
-        let y = row[n.vertex[after(o).to_u64()].to_u64()]
-        let z = row[n.vertex[before(o).to_u64()].to_u64()]
-        if x.to_u64() < p && y.to_u64() < p && z.to_u64() < p { out[p * 3] = z; out[p * 3 + 1] = y; out[p * 3 + 2] = x }
+priv fn take_steps(v: [i32], near: [u32], size: u64, flat: bool, w: Wrap, from: u64, mut out: [u32]) {
+    for i in 0..out.len() / size {
+        let p = from + i
+        if p == 0 { let g = [w.first; 16]; put_steps(v[0..size], g[0..size], g[0..size], g[0..size], size, false, w, mut out[0..size]); continue }
+        if !flat { let e = v[(p - 1) * size..p * size]; put_steps(v[p * size..p * size + size], e, e, e, size, false, w, mut out[i * size..i * size + size]); continue }
+        let q = near[p * 4..p * 4 + 4]
+        let (a, b, e) = (q[1].to_u64() * size, q[2].to_u64() * size, q[3].to_u64() * size)
+        put_steps(v[p * size..p * size + size], v[a..a + size], v[b..b + size], v[e..e + size], size, true, w, mut out[i * size..i * size + size])
     }
-    out
+}
+@inline(always)
+@overflow(wrap)
+priv fn put_steps(x: [i32], a: [i32], b: [i32], e: [i32], size: u64, flat: bool, w: Wrap, mut o: [u32]) {
+    for c in 0..size {
+        let guess = e[c]
+        if flat { guess = guess + b[c] - a[c]; guess = if guess < w.low { w.low } else if guess > w.high { w.high } else { guess } }
+        let d = x[c] - guess
+        d = if d < w.bottom { d + w.wide } else if d > w.top { d - w.wide } else { d }
+        o[c] = ((d << 1) ^ (d >> 31)).to_u32()
+    }
+}
+@inline(never)
+priv fn steps_of(v: [i32], near: [u32], size: u64, flat: bool, w: Wrap, from: u64, mut out: [u32]) {
+    if size == 3 { if flat { take_steps(v, near, 3, true, w, from, mut out) } else { take_steps(v, near, 3, false, w, from, mut out) } }
+    else if size == 2 { if flat { take_steps(v, near, 2, true, w, from, mut out) } else { take_steps(v, near, 2, false, w, from, mut out) } }
+    else { take_steps(v, near, size, flat, w, from, mut out) }
 }
 
-/// Steps from a guess to each vertex, wrapped into the range that the values span. The guess is the vertex before or the one that the triangles next to it suggest,
-/// whatever takes less.
+/// The values of an attribute in the order of the vertices.
+@inline(always)
 @overflow(wrap)
-priv fn put_steps(mut out: std.bytes.Bytes, s: Attribute, order: [u32], guesses: [u32]) {
-    let n = order.len()
-    let v: Vec<i32> = Vec.with_capacity<i32>(n * s.size)
-    for o in order { for c in 0..s.size { v.push(s.values[o.to_u64() * s.size + c]) } }
+priv fn in_order(from: [i32], order: [u32], size: u64, mut out: [i32]) {
+    for i in 0..order.len() { let r = order[i].to_u64() * size; copy_row(from[r..r + size], size, mut out[i * size..i * size + size]) }
+}
+@inline(always)
+priv fn copy_row(x: [i32], size: u64, mut o: [i32]) { for c in 0..size { o[c] = x[c] } }
+@overflow(wrap)
+priv fn ordered(s: Attribute, order: [u32]) -> Vec<i32> {
+    let v: Vec<i32> = Vec.filled(order.len() * s.size, 0i32)
+    if s.size == 3 { in_order(s.values, order, 3, mut v) } else if s.size == 2 { in_order(s.values, order, 2, mut v) } else if s.size == 4 { in_order(s.values, order, 4, mut v) } else { in_order(s.values, order, s.size, mut v) }
+    v
+}
+
+/// An attribute as steps from guesses, whichever of the two takes less.
+@inline(never)
+@overflow(wrap)
+priv fn code_steps(s: Attribute, order: [u32], near: [u32]) -> Coded {
+    let v = ordered(s, order)
     let lo = v[0]
     let hi = lo
-    for x in v { if x < lo { lo = x }; if x > hi { hi = x } }
-    let span = hi - lo + 1
-    let top = if span & 1 == 0 { span / 2 - 1 } else { span / 2 }
-    let bottom = 0 - span / 2
-    let zero = if lo > 0 { lo } else if hi < 0 { hi } else { 0i32 }
-    let best: Vec<u8> = []
-    let way: u8 = 0
-    for flat in [false, true] {
-        let symbols: Vec<u32> = Vec.filled(n * s.size, 0u32)
-        for i in 0..n { for c in 0..s.size {
-            let guess = if i == 0 { zero } else if !flat { v[(i - 1) * s.size + c] } else {
-                let g = v[guesses[i * 3].to_u64() * s.size + c] + v[guesses[i * 3 + 1].to_u64() * s.size + c] - v[guesses[i * 3 + 2].to_u64() * s.size + c]
-                if g < lo { lo } else if g > hi { hi } else { g }
-            }
-            let d = v[i * s.size + c] - guess
-            if d < bottom { d += span } else if d > top { d -= span }
-            symbols[i * s.size + c] = ((d << 1) ^ (d >> 31)).to_u32()
-        } }
-        let made = std.bytes.Bytes.with_capacity(n * s.size + 64)
-        put_symbols(mut made, symbols, s.size)
-        if !flat || made.len() < best.len() { best = std.bytes.Bytes.into_vec(move made); way = if flat { 1 } else { 0 } }
+    for x in v { lo = if x < lo { x } else { lo }; hi = if x > hi { x } else { hi } }
+    let wide = hi - lo + 1
+    let w = Wrap { low: lo, high: hi, wide, bottom: 0 - wide / 2, top: if wide & 1 == 0 { wide / 2 - 1 } else { wide / 2 }, first: if lo > 0 { lo } else if hi < 0 { hi } else { 0i32 } }
+    // Parts of a large attribute often tell which guess is better
+    let known: u64 = 2
+    if order.len() > 8192 {
+        let block: u64 = 256
+        let parts = order.len() / 2048
+        let x: Vec<u32> = Vec.filled(parts * block * s.size, 0u32)
+        let y: Vec<u32> = Vec.filled(x.len(), 0u32)
+        for k in 0..parts {
+            let r = k * block * s.size
+            steps_of(v, near, s.size, false, w, k * 2048 + 1, mut x[r..r + block * s.size])
+            steps_of(v, near, s.size, true, w, k * 2048 + 1, mut y[r..r + block * s.size])
+        }
+        let p = lengths_of(x, s.size).cost
+        let q = lengths_of(y, s.size).cost
+        if p < q * 0.9 { known = 0 } else if q < p * 0.9 { known = 1 }
     }
-    out.push_byte(way)
-    out.push_byte(1u8)
-    out.push_byte(1u8)
-    out.push_bytes(best)
-    out.push_u32_le(lo.to_u32())
-    out.push_u32_le(hi.to_u32())
+    let symbols: Vec<u32> = []
+    let flat = known == 1
+    let plan = Plan { counts: [], per: [], ranged: false, kinds: 0, plain: 0, cost: 0.0 }
+    if known != 1 { symbols = Vec.filled(v.len(), 0u32); steps_of(v, near, s.size, false, w, 0, mut symbols); plan = plan_of(symbols, s.size) }
+    if known != 0 {
+        let other: Vec<u32> = Vec.filled(v.len(), 0u32)
+        steps_of(v, near, s.size, true, w, 0, mut other)
+        let q = plan_of(other, s.size)
+        if known == 1 || q.cost < plan.cost { flat = true; symbols = move other; plan = move q }
+    }
+    let head = std.bytes.Bytes.with_capacity(256)
+    head.push_byte(if flat { 1u8 } else { 0u8 })
+    head.push_byte(1u8)
+    head.push_byte(1u8)
+    let c = coded(move head, move symbols, plan, s.size)
+    c.tail.push_u32_le(lo.to_u32())
+    c.tail.push_u32_le(hi.to_u32())
+    c
 }
 
 /// Steps between directions, turned so that the one before is always near the same corner.
 @overflow(wrap)
-priv fn put_turns(mut out: std.bytes.Bytes, s: Attribute, order: [u32]) {
+priv fn code_turns(s: Attribute, order: [u32]) -> Coded {
     let full = (1u32 << s.bits).to_i32() - 1
     let half = (full - 1) / 2
     let symbols: Vec<u32> = Vec.filled(order.len() * 2, 0u32)
@@ -695,32 +1203,189 @@ priv fn put_turns(mut out: std.bytes.Bytes, s: Attribute, order: [u32]) {
         px = nx
         py = ny
     }
-    out.push_byte(0u8)
-    out.push_byte(3u8)
-    out.push_byte(1u8)
-    put_symbols(mut out, symbols, 2)
-    out.push_u32_le(full.to_u32())
-    out.push_u32_le(half.to_u32())
+    let head = std.bytes.Bytes.with_capacity(256)
+    head.push_byte(0u8)
+    head.push_byte(3u8)
+    head.push_byte(1u8)
+    let p = plan_of(symbols, 2)
+    let c = coded(move head, move symbols, p, 2)
+    c.tail.push_u32_le(full.to_u32())
+    c.tail.push_u32_le(half.to_u32())
+    c
 }
 
 /// Encodes triangles and their attributes as a Draco file. `count` is the number of vertices. None if no triangle has three different corners
-@overflow(wrap)
+///
+/// Triangles are joined wherever their positions are the same, and seams say where other attributes change. The file has its own order of triangles and vertices: read both from it.
 pub fn encode(streams: Vec<Attribute>, indices: [u32], count: u64) -> Option<EncodedMesh> {
-    let at: Vec<u32> = Vec.with_capacity<u32>(indices.len())
-    let origin = welded(streams, indices, count, mut at)
-    let n = surface_of(at, origin.len(), mut origin)
-    if n.faces == 0 { return .None }
-    let hole: Vec<u32> = Vec.filled(n.vertices, NONE)
-    let w = walked(n, mut hole)
-    let order = meeting_order(n, hole, w)
-    let guesses = guesses_of(n, order)
-    for i in 0..order.len() { order[i] = origin[n.vertex[order[i].to_u64()].to_u64()] }
+    let .Some(x) = Encoding.begin(streams, indices, count) else { return .None }
+    while x.jobs() > 0 { let made = [x.work(streams, i) for i in 0..x.jobs()]; if !x.take(streams, indices, count, move made) { return .None } }
+    let bodies = coded_bodies(x.all)
+    .Some(x.file(streams, bodies))
+}
 
-    let out = std.bytes.Bytes.with_capacity(indices.len() * 2 + 256)
-    out.push_bytes(b"DRACO\x02\x02\x01\x01\0\0\0")
-    put_varint(mut out, order.len())
+/// `encode` in steps, for `blood_draco.parallel`: as long as there are `jobs`, do them all with `work`, in any order or at the same time, and give the results to `take`. Then `file` needs
+/// the `body` of each of `all`.
+///
+/// Without seams there are more vertices, but nothing to say about seams, and the order is another one. The first attribute mostly tells which form takes less.
+pub struct Encoding { s: Shaped, all: Vec<Coded>, open: Vec<Shaped>, other: Vec<Vec<Coded>>, step: Form, todo: Vec<(u64, u64)>, quick: bool, better: bool }
+/// Which attributes are next: the first ones of the form with seams, the first one of that without, and the others of each
+@derive(Copy, Eq)
+priv enum Form { Seams, Open, MoreSeams, MoreOpen, Done }
+/// Joins the triangles. None if none has three different corners
+pub fn Encoding.begin(streams: Vec<Attribute>, indices: [u32], count: u64) -> Option<Encoding> {
+    let .Some(s) = shaped(streams, indices, count) else { return .None }
+    let quick = s.turn.len() > 1 && !s.soup && few_more(s)
+    let todo = s.turn[..if quick { 1 } else { s.turn.len() }].to_vec()
+    .Some(Encoding { s: move s, all: [], open: [], other: [], step: .Seams, todo: move todo, quick, better: false })
+}
+/// How many attributes can be written now. 0 if all are
+pub fn Encoding.jobs(x: Encoding) -> u64 { x.todo.len() }
+/// Writes one of them, with the same `streams` as before
+pub fn Encoding.work(x: Encoding, streams: Vec<Attribute>, i: u64) -> Coded {
+    let (a, group) = x.todo[i]
+    if x.step == .Open || x.step == .MoreOpen { code_attribute(streams[a], x.open[0], group) } else { code_attribute(streams[a], x.s, group) }
+}
+/// Goes on with the results of all jobs, in their order. False if the triangles can't be written
+pub fn Encoding.take(mut x: Encoding, streams: Vec<Attribute>, indices: [u32], count: u64, move made: Vec<Coded>) -> bool {
+    let was = x.step
+    if was == .Open { x.other.push(move made) } else if was == .MoreOpen { x.other[0].append_move(move made) } else { x.all.append_move(move made) }
+    x.todo = []
+    x.step = .Done
+    if was == .Seams {
+        if !x.quick && !worth_opening(x.s, x.all) { return true }
+        x.open = [(if x.s.soup { joined(streams, indices, count, NOWHERE) } else { opened(streams, mut x.s) }) ?? return false]
+        x.todo = x.open[0].turn[..1].to_vec()
+        x.step = .Open
+        return true
+    }
+    if was == .Open {
+        x.better = x.quick && surely_less(x.s, x.all[0], x.open[0], x.other[0][0])
+        if x.quick && !x.better { x.todo = x.s.turn[1..].to_vec(); x.step = .MoreSeams; return true }
+    }
+    if was != .MoreOpen {
+        if !x.better && !still_worth(x.s, x.all, x.open[0], x.other[0][0]) { return true }
+        if x.open[0].turn.len() > 1 { x.todo = x.open[0].turn[1..].to_vec(); x.step = .MoreOpen; return true }
+    }
+    if x.better || bits_of(x.open[0], x.other[0]) < bits_of(x.s, x.all) {
+        x.s = x.open.pop() ?? return false
+        x.all = x.other.pop() ?? return false
+    }
+    true
+}
+/// The file, once there are no jobs left. `bodies` has the `body` of each of `all`
+pub fn Encoding.file(move x: Encoding, streams: Vec<Attribute>, bodies: Vec<Vec<u8>>) -> EncodedMesh {
+    let Encoding { s, all, .. } = move x
+    ended(move s, streams, all, bodies)
+}
+
+/// About how many bits the file takes
+priv fn bits_of(s: Shaped, all: [Coded]) -> f32 { let n = (s.out.len() * 8).to_f32(); for c in all { n += c.cost }; n }
+/// How many more values attribute `i` has without seams, for each one that it has with them
+priv fn growth(s: Shaped, i: u64) -> f32 { s.points.to_f32() / s.groups[s.turn[i].1].order.len().to_f32() - 1.0 }
+/// Whether there are so few seams that the first attribute alone may tell which form takes less
+priv fn few_more(s: Shaped) -> bool { s.cuts.len() > 0 && growth(s, 0) < 0.02 }
+/// Whether a file without seams takes less even if the attributes after the first are much larger than that one
+priv fn surely_less(s: Shaped, a: Coded, open: Shaped, b: Coded) -> bool {
+    (open.out.len() * 8).to_f32() + b.cost + a.cost * growth(s, 0) * 4.0 < ((s.out.len() * 8).to_f32() + a.cost) * 0.98
+}
+/// How many bits more its values from attribute `from` on may take without seams
+priv fn more_values(s: Shaped, all: [Coded], from: u64) -> f32 { let more: f32 = 0.0; for i in from..all.len() { more += all[i].cost * growth(s, i) }; more }
+/// Whether a file without seams could take less, by the number of values
+priv fn worth_opening(s: Shaped, all: [Coded]) -> bool { s.cuts.len() > 0 && (s.soup || more_values(s, all, 0) < (s.out.len() * 8).to_f32() * 0.35 + bits_of(s, all) * 0.05) }
+/// Whether it still could, now that its first attribute takes as much as `c`
+priv fn still_worth(s: Shaped, all: [Coded], open: Shaped, c: Coded) -> bool {
+    s.soup || (open.out.len() * 8).to_f32() + c.cost + more_values(s, all, 1) < (s.out.len() * 8).to_f32() + all[0].cost + bits_of(s, all) * 0.035
+}
+
+/// The attribute with the positions, if others can have seams beside it: they need one bit for each attribute
+priv fn seam_place(streams: Vec<Attribute>) -> u64 {
+    if streams.len() < 2 || streams.len() > 32 { return NOWHERE }
+    for i in 0..streams.len() { if streams[i].role == .Position { return i } }
+    NOWHERE
+}
+
+/// Attributes that change at the same places, which is a layer of the surface if there are any. `order` has a vertex of the caller for each of their rows, and `near` is as in Order.
+priv struct Group { order: Vec<u32>, near: Vec<u32> }
+/// The triangles written, and how attributes follow them. `turn` has all attributes with their group, in the order they are written. `base` is the surface as
+/// the decoder has it and the caller's vertex at each of its corners, until `opened` takes them. `cuts` are all edges with a seam, and `soup` is for a few triangles without much of a surface.
+priv struct Shaped { out: std.bytes.Bytes, groups: Vec<Group>, turn: Vec<(u64, u64)>, points: u64, faces: u64, base: Vec<(Hull, Vec<u32>)>, cuts: Vec<u32>, soup: bool }
+priv fn code_attribute(s: Attribute, m: Shaped, group: u64) -> Coded { let g = m.groups[group]; if s.coding is .Octahedral { code_turns(s, g.order) } else { code_steps(s, g.order, g.near) } }
+
+/// Triangles are joined where the positions are the same, or where everything is if there can't be seams.
+priv fn shaped(streams: Vec<Attribute>, indices: [u32], count: u64) -> Option<Shaped> { joined(streams, indices, count, seam_place(streams)) }
+/// Triangles are joined where attribute `place` is the same, or where everything is.
+@overflow(wrap)
+priv fn joined(streams: Vec<Attribute>, indices: [u32], count: u64, place: u64) -> Option<Shaped> {
+    let at: Vec<u32> = []
+    let many = if place != NOWHERE { welded(streams[place..place + 1], indices, count, mut at) } else { welded(streams, indices, count, mut at) }
+    if place != NOWHERE { many = keep_flat(streams, indices, mut at, many, count) }
+    let who: Vec<u32> = []
+    let n = surface_of(at, indices, many, mut who)
+    if n.faces == 0 { return .None }
+    shape_of(streams, n, move who, seam_place(streams), place != NOWHERE)
+}
+/// The same triangles, cut open wherever there is a seam: then everything has one value at each vertex.
+@overflow(wrap)
+priv fn opened(streams: Vec<Attribute>, mut s: Shaped) -> Option<Shaped> {
+    let (h, who) = s.base.pop() ?? return .None
+    let .Some(x) = cut_of(h.net, h.first, s.cuts.clone()) else { return .None }
+    let Net { vertex, across, .. } = move h.net
+    for c in x.seams { let o = across[c.to_u64()]; across[o.to_u64()] = NONE; across[c.to_u64()] = NONE }
+    for f in 0..x.torn.len() { if x.torn[f] >= 16 { for k in 0..3u64 { if (x.torn[f] >> (k.to_u8() + 4)) & 1 != 0 { vertex[f * 4 + k] = x.own[f * 4 + k] } } } }
+    let rim: Vec<u32> = Vec.filled(x.rim.len(), NONE)
+    for c in 0..across.len() { if across[c] == NONE && c & 3 != 3 { rim[vertex[after(c.to_u32()).to_u64()].to_u64()] = vertex[before(c.to_u32()).to_u64()] } }
+    let n = Surface { faces: s.faces, vertices: rim.len(), vertex: move vertex, across: move across, rim: move rim, tangled: false }
+    shape_of(streams, n, move who, seam_place(streams), false)
+}
+/// Writes the triangles of a surface. Attribute `place` comes first if there is such a one, and with `apart`, others can have seams.
+@overflow(wrap)
+priv fn shape_of(streams: Vec<Attribute>, n: Surface, move who: Vec<u32>, place: u64, apart: bool) -> Option<Shaped> {
+    let w = walked(n)
+    let noted: Vec<u8> = []
+    let .Some(h) = as_decoded(n, w, mut who, mut noted) else { return .None }
+    let lists = steps_by_context(w.symbols, noted)
+
+    // A layer for each set of seams
+    let edges: Vec<u32> = if apart { inner_edges(h.net.across) } else { [] }
+    let seams = if apart { seams_of(streams, who, h.net.across, edges) } else { [] }
+    let bits: Vec<Vec<u8>> = []
+    let member: Vec<Vec<u64>> = [if place == NOWHERE { [] } else { [place] }]
+    for i in 0..streams.len() { if i != place { member[0].push(i) } }
+    if seams.len() > 0 {
+        // which attributes change anywhere, and for each one those that change elsewhere
+        let any: u32 = 0
+        let other = [0u32; 32]
+        for s in seams { any = any | s.1; for i in 0..streams.len() { other[i] = other[i] | (s.1 ^ (0 - (s.1 >> i.to_u32() & 1))) } }
+        member = [[place]]
+        for i in 0..streams.len() { if i != place && any >> i.to_u32() & 1 == 0 { member[0].push(i) } }
+        for i in 0..streams.len() {
+            if any >> i.to_u32() & 1 == 0 { continue }
+            let g: u64 = 1
+            while g < member.len() && other[i] >> member[g][0].to_u32() & 1 != 0 { g += 1 }
+            if g < member.len() { member[g].push(i); continue }
+            let flags: Vec<u8> = Vec.filled(edges.len(), 0u8)
+            let cuts: Vec<u32> = []
+            for s in seams { if s.1 >> i.to_u32() & 1 != 0 { flags[s.0.to_u64()] = 1; cuts.push(edges[s.0.to_u64()]) } }
+            let .Some(x) = cut_of(h.net, h.first, move cuts) else { return .None }
+            h.layers.push(h.cut.len())
+            h.cut.push(move x)
+            bits.push(move flags)
+            member.push([i])
+        }
+    }
+    let on: Vec<u64> = [NOWHERE]
+    for l in h.layers { on.push(l) }
+    let .Some(orders) = deep_orders(h, on) else { return .None }
+    let points = orders[0].near.len() / 4
+    if h.cut.len() > 0 { let made: Vec<u32> = []; let .Some(c) = points_of(h, mut made) else { return .None }; points = c.len() }
+
+    let out = std.bytes.Bytes.with_capacity(n.faces * 6 + 256)
+    out.push_bytes(b"DRACO\x02\x02\x01\x01\0\0")
+    out.push_byte(if lists.len() > 0 { 2u8 } else { 0u8 })
+    put_varint(mut out, orders[0].near.len() / 4)
     put_varint(mut out, n.faces)
-    out.push_byte(0u8)
+    out.push_byte(bits.len().to_u8())
     put_varint(mut out, w.symbols.len())
     put_varint(mut out, w.split_count)
     put_varint(mut out, w.splits.len())
@@ -729,32 +1394,64 @@ pub fn encode(streams: Vec<Attribute>, indices: [u32], count: u64) -> Option<Enc
     let sides = Bits.new(w.splits.len() / 8 + 16)
     for s in w.splits { sides.put(if s.2 { 1 } else { 0 }, 1) }
     if w.splits.len() > 0 { out.push_bytes(sides.finish()) }
-    let b = Bits.new(w.symbols.len() / 2 + 16)
-    for back in 0..w.symbols.len() { let s = w.symbols[w.symbols.len() - 1 - back]; b.put(s.to_u64(), if s == 0u8 { 1 } else { 3 }) }
-    let shape = b.finish()
-    put_varint(mut out, shape.len())
-    out.push_bytes(shape)
+    if lists.len() == 0 {
+        let b = Bits.new(w.symbols.len() / 2 + 16)
+        for back in 0..w.symbols.len() { let s = w.symbols[w.symbols.len() - 1 - back]; b.put(s.to_u64(), if s == 0u8 { 1 } else { 3 }) }
+        let shape = b.finish()
+        put_varint(mut out, shape.len())
+        out.push_bytes(shape)
+    }
     put_answers(mut out, w.inside)
+    for x in bits { put_answers(mut out, x) }
+    out.push_bytes(lists.view_of())
 
-    out.push_bytes([1u8, 255u8, 0u8, 0u8])
-    put_varint(mut out, streams.len())
-    for i in 0..streams.len() {
-        out.push_byte(match streams[i].role { .Position => 0u8, .Normal => 1u8, .Color => 2u8, .TexCoord => 3u8, .Generic => 4u8 })
-        out.push_byte(streams[i].stored.to_u8())
-        out.push_byte(streams[i].wide.to_u8())
-        out.push_byte(0u8)
-        put_varint(mut out, i)
-    }
-    for s in streams { out.push_byte(match s.coding { .Plain => 1u8, .Quantized => 2u8, .Octahedral => 3u8 }) }
-    for s in streams { if s.coding is .Octahedral { put_turns(mut out, s, order) } else { put_steps(mut out, s, order, guesses) } }
-    for s in streams {
-        if s.coding is .Quantized {
-            for c in 0..s.size { out.push_u32_le(s.low[c].to_bits()) }
-            out.push_u32_le(s.range.to_bits())
+    out.push_byte(member.len().to_u8())
+    for g in 0..member.len() { out.push_bytes(if g == 0 { [255u8, 0u8, 0u8] } else { [(g - 1).to_u8(), 1u8, 0u8] }) }
+    let turn: Vec<(u64, u64)> = []
+    for g in 0..member.len() {
+        put_varint(mut out, member[g].len())
+        for i in member[g] {
+            turn.push((i, g))
+            out.push_byte(match streams[i].role { .Position => 0u8, .Normal => 1u8, .Color => 2u8, .TexCoord => 3u8, .Generic => 4u8 })
+            out.push_byte(streams[i].stored.to_u8())
+            out.push_byte(streams[i].wide.to_u8())
+            out.push_byte(0u8)
+            put_varint(mut out, i)
         }
-        if !(s.coding is .Plain) { out.push_byte(s.bits.to_u8()) }
+        for i in member[g] { out.push_byte(match streams[i].coding { .Plain => 1u8, .Quantized => 2u8, .Octahedral => 3u8 }) }
     }
-    .Some(EncodedMesh { data: std.bytes.Bytes.into_vec(move out), vertices: order.len(), faces: n.faces })
+    let groups: Vec<Group> = []
+    for o in move orders { let order: Vec<u32> = Vec.filled(o.near.len() / 4, 0u32); name_rows(o.near, who, mut order); groups.push(Group { order: move order, near: o.near.clone() }) }
+    .Some(Shaped { out: move out, groups: move groups, turn: move turn, points, faces: n.faces, base: [(move h, move who)], cuts: [edges[s.0.to_u64()] for s in seams], soup: n.tangled && n.faces < 4096 })
+}
+@inline(always)
+@overflow(wrap)
+priv fn name_rows(near: [u32], who: [u32], mut out: [u32]) { for i in 0..out.len() { out[i] = who[near[i * 4].to_u64()] } }
+
+@overflow(wrap)
+priv fn ended(move m: Shaped, streams: Vec<Attribute>, all: Vec<Coded>, bodies: Vec<Vec<u8>>) -> EncodedMesh {
+    let Shaped { out, turn, points, faces, .. } = move m
+    let i: u64 = 0
+    while i < turn.len() {
+        let end = i
+        while end < turn.len() && turn[end].1 == turn[i].1 { end += 1 }
+        for k in i..end {
+            out.push_bytes(all[k].head.view_of())
+            put_varint(mut out, bodies[k].len())
+            out.push_bytes(bodies[k])
+            out.push_bytes(all[k].tail.view_of())
+        }
+        for k in i..end {
+            let s = streams[turn[k].0]
+            if s.coding is .Quantized {
+                for c in 0..s.size { out.push_u32_le(s.low[c].to_bits()) }
+                out.push_u32_le(s.range.to_bits())
+            }
+            if !(s.coding is .Plain) { out.push_byte(s.bits.to_u8()) }
+        }
+        i = end
+    }
+    EncodedMesh { data: std.bytes.Bytes.into_vec(move out), vertices: points, faces }
 }
 
 /// Bits, lowest first

@@ -1,0 +1,40 @@
+namespace blood_draco.parallel
+
+/// `blood_draco.decode` with several cores, for large meshes: layers, orders and attributes are done at the same time. The result is the same.
+pub fn decode(d: [u8], most: u64) -> Option<blood_draco.DecodedMesh> needs { std.tasks.Tasks } {
+    // Small files aren't worth the start of several threads, and those without a surface have to be read in order
+    if d.len() < 16384 || std.tasks.Tasks.width() < 2 || d[8] != 1u8 { return blood_draco.decode(d, most) }
+    let .Some(x) = blood_draco.Decoding.begin(d, most) else { return .None }
+    while x.jobs() > 0 {
+        let made = std.tasks.par_map_dynamic([i for i in 0..x.jobs()], 1) { i => x.work(d, i) }
+        if !x.take(d, move made) { return .None }
+    }
+    .Some(x.mesh())
+}
+
+/// How many values one core writes at a time
+priv const PART: u64 = 16384
+
+/// `blood_draco.decode_into` with several cores, for large meshes. `out` is the same.
+@overflow(wrap)
+pub fn decode_into(data: [u8], wishes: [u32], mut out: [u8]) -> u32 needs { std.tasks.Tasks } {
+    let words = blood_draco.REQUEST_WORDS
+    let .Some(o) = decode(data, blood_draco.most_faces(wishes)) else { return blood_draco.DAMAGED }
+    for w in 0..wishes.len() / words {
+        let .Some(x) = blood_draco.wish_of(o, wishes[w * words..(w + 1) * words], out.len()) else { return blood_draco.MISMATCH }
+        if x.count < PART { x.write(o, 0, x.count, mut out[x.to..x.to + x.count * x.row]); continue }
+        std.tasks.par_for_chunks_mut(mut out[x.to..x.to + x.count * x.row], PART * x.row) { i, mut part => x.write(o, i * PART, part.len() / x.row, mut part) }
+    }
+    blood_draco.OK
+}
+
+/// `blood_draco.encode` with several cores: attributes are written at the same time. The bytes are the same.
+pub fn encode(streams: Vec<blood_draco.Attribute>, indices: [u32], count: u64) -> Option<blood_draco.EncodedMesh> needs { std.tasks.Tasks } {
+    let .Some(x) = blood_draco.Encoding.begin(streams, indices, count) else { return .None }
+    while x.jobs() > 0 {
+        let made = std.tasks.par_map_dynamic([i for i in 0..x.jobs()], 1) { i => x.work(streams, i) }
+        if !x.take(streams, indices, count, move made) { return .None }
+    }
+    let bodies = std.tasks.par_map_dynamic(x.all, 1) { c => c.body() }
+    .Some(x.file(streams, bodies))
+}
