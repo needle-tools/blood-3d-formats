@@ -67,6 +67,7 @@ Files and compression:
 | `blood_jpeg` | [`jpeg/`](jpeg) | Baseline and progressive JPEG, as coefficients for a GPU |
 | `blood_png` | [`png/`](png) | The rows of PNG files |
 | `blood_webp` | [`webp/`](webp) | Lossy and lossless WebP, with alpha |
+| `blood_avif` | [`avif/`](avif) | AVIF with 8, 10 or 12 bits, HDR, alpha and lossless, in both directions. Reads planes for a GPU, bytes or linear half floats |
 | `blood_ktx2` | [`ktx2/`](ktx2) | KTX2 with UASTC, ETC1S, HDR, cube maps and prefiltered environments, as blocks for the GPU or as pixels. Also writes KTX2 files |
 | `blood_hdr` | [`hdr/`](hdr) | Radiance HDR: scan lines for a GPU, or whole files as floats or half floats, in both directions |
 | `blood_exr` | [`exr/`](exr) | OpenEXR: single chunks, or whole files with scan lines or tiles in every compression, as floats or half floats. Writes scan lines in the same compressions |
@@ -103,6 +104,7 @@ For ordinary pixels, use Blood's own `image` package: it reads and writes JPEG a
 | JPEG | Core | Blood's `image` | `blood_jpeg`: coefficients | Blood's `image` | 12-bit, lossless and arithmetic coding |
 | PNG | Core | Blood's `image` | `blood_png`: rows | Blood's `image` | |
 | WebP | `EXT_texture_webp` | `blood_webp`: RGBA | `blood_webp`: Y, U and V if lossy without alpha | Lossless: Blood's `image`. Lossy: no package here | Animations |
+| AVIF | `EXT_texture_avif` | `blood_avif`: RGBA, half floats | `blood_avif`: Y, U, V and alpha | `blood_avif` | Animations, gain maps, layers predicted from other layers |
 | KTX2 | `KHR_texture_basisu` | `blood_ktx2` | `blood_ktx2`: BC7, ASTC, ETC2, BC6H, RGB9E5 | `blood_ktx2`, from finished blocks | Arrays, volumes |
 | ↳ ETC1S | in KTX2 | RGBA | BC7, ETC2 | – | |
 | ↳ UASTC | in KTX2 | RGBA | BC7, ASTC | – | |
@@ -128,7 +130,7 @@ For ordinary pixels, use Blood's own `image` package: it reads and writes JPEG a
 
 Draco makes the smallest files. Meshopt unpacks several times faster and also packs morph targets, animations and skins, so with `Draco` these use meshopt. `How` also has the precision of each kind of attribute.
 
-Pictures come from your program, already compressed: `how.pictures` takes PNG, JPEG, WebP and KTX2 files, and textures get the extension that they need. `blood_ktx2.ktx2_write()` puts blocks that you have into a KTX2 file, with Zstandard if you like.
+Pictures come from your program, already compressed: `how.pictures` takes PNG, JPEG, WebP, AVIF and KTX2 files, and textures get the extension that they need. `blood_ktx2.ktx2_write()` puts blocks that you have into a KTX2 file, with Zstandard if you like.
 
 What `pack()` had to leave alone is in `m.notes`.
 
@@ -138,6 +140,8 @@ Most folders have a `cabi` package that exports their functions. `./build.sh` bu
 
 | | Size | With gzip |
 | --- | --: | --: |
+| `avif.wasm`, reads | 452 KB | 177 KB |
+| `avif_write.wasm`, writes | 417 KB | 163 KB |
 | `gltf.wasm` | 308 KB | 118 KB |
 | `ktx2.wasm` | 279 KB | 95 KB |
 | `draco.wasm` | 164 KB | 62 KB |
@@ -165,6 +169,7 @@ On an M2 Max, in the browser:
 
 ## Limits
 
+- `blood_avif` finds ICC profiles but doesn't apply them.
 - Draco files can hold triangles, but no strips.
 - `ktx2_write()` doesn't encode pixels: it takes finished BC7, ASTC, ETC2, UASTC, ETC1S or BC6H data. `blood_etc2` makes the ETC2 blocks.
 - `pack()` only packs triangles, and rounds their numbers to the precision in `How`.
@@ -188,4 +193,4 @@ If a file isn't read correctly, please open an issue and attach it.
 
 ## License
 
-[MIT](LICENSE), © Needle Tools GmbH, with these exceptions: [`draco/`](draco) follows Google's Draco and has its [Apache 2.0 license](draco/LICENSE), [`materialx/`](materialx) contains definitions from MaterialX (Apache 2.0) and noise from Open Shading Language (BSD), and the WebP decoder in [`webp/`](webp) follows libwebp (BSD). [NOTICE.md](NOTICE.md) names everything that comes from others.
+[MIT](LICENSE), © Needle Tools GmbH, with these exceptions: [`draco/`](draco) follows Google's Draco and has its [Apache 2.0 license](draco/LICENSE), [`materialx/`](materialx) contains definitions from MaterialX (Apache 2.0) and noise from Open Shading Language (BSD), and the WebP decoder in [`webp/`](webp) follows libwebp (BSD). The AV1 patent license in [PATENTS.md](PATENTS.md) has to go with every program that contains [`avif/`](avif). [NOTICE.md](NOTICE.md) names everything that comes from others.
