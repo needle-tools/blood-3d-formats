@@ -1,4 +1,4 @@
-blood-gltf is a workspace of Blood packages, one folder for each format or glTF extension. Folders of extensions have exactly the name of the extension, except that Draco and meshopt are named after their format. `cabi/` in a folder is a package with its exports for C and WebAssembly.
+blood-3d-formats is a workspace of Blood packages, one folder for each format or glTF extension. Folders of extensions have exactly the name of the extension, except that Draco and meshopt are named after their format. `cabi/` in a folder is a package with its exports for C and WebAssembly.
 
 - Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 - Run `blood check` and `blood test --release` after edits, and `./build.sh` to see that WebAssembly still builds. `wasm/` isn't committed.

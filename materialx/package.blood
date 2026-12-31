@@ -1,4 +1,4 @@
-/// `materialx`: reads MaterialX documents and turns their materials into numbers and WGSL for the shader of `blood-gltf`.
+/// `materialx`: reads MaterialX documents and turns their materials into numbers and WGSL for the shader of `blood-3d-formats`.
 Package {
     name: "materialx"
     version: "0.1.0"

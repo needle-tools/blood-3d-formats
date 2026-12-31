@@ -4,7 +4,7 @@ namespace blood_ktx2
 // nearest levels, across the edges of the faces, and compressed again.
 //
 // CUBES: a cube map, level l of n for the roughness 1 - sqrt(1 - l / (n - 1)), the last one with 8 x 8 pixels for each face. As three.js uses them since r187.
-// FLAT: the same as a flat texture, for blood-gltf and render. The faces lie below each other, and each goes on beyond its edges, by a tenth of the tile on each side.
+// FLAT: the same as a flat texture, for blood-3d-formats and render. The faces lie below each other, and each goes on beyond its edges, by a tenth of the tile on each side.
 // ATLAS: one picture without levels, as three.js used them before. 3 x 2 faces for each size down to 16, then six more of that size for rough surfaces. Each face has a
 // border of one pixel, and the first row is at the bottom.
 pub const CUBES: u32 = 0

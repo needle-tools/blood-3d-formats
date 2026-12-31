@@ -1,11 +1,11 @@
-# 🩸 blood-gltf
+# 🩸 blood-3d-formats
 
-blood-gltf reads and writes glTF files and everything that can be inside: compressed geometry, images, Gaussian splats, prefiltered light and MaterialX materials. It's a set of small packages in [Blood](https://github.com/anomalyco/blood), and each one also builds as WebAssembly or as a library for C. Use it when you write your own renderer, viewer or converter and need the data of a file in a form that a GPU takes.
+blood-3d-formats reads and writes glTF files and everything that can be inside: compressed geometry, images, Gaussian splats, prefiltered light and MaterialX materials. It's a set of small packages in [Blood](https://github.com/anomalyco/blood), and each one also builds as WebAssembly or as a library for C. Use it when you write your own renderer, viewer or converter and need the data of a file in a form that a GPU takes.
 
 ## Usage
 
 ```sh
-blood pkg add github:needle-tools/blood-gltf@v0.1.0 --name=blood_gltf --path=gltf
+blood pkg add github:needle-tools/blood-3d-formats@v0.1.0 --name=blood_gltf --path=gltf
 ```
 
 This program counts the triangles of a model:
@@ -177,7 +177,7 @@ On an M2 Max, in the browser:
 - The layout of the plan can change between versions. Word 0 is its version.
 - MaterialX materials become numbers and code for the shader of [blood-renderer](docs/plan.md#who-uses-it). Other shaders need the same names.
 
-Blood is an early pre-release, and so is blood-gltf. Pin the version of the compiler.
+Blood is an early pre-release, and so is blood-3d-formats. Pin the version of the compiler.
 
 ## Development
 
