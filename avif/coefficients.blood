@@ -63,8 +63,9 @@ fn Symbols.long(mut c: Symbols) -> u32 {
     while c.bit() == 0 { n += 1; if n == 20 { return 0 } }
     (1u32 << n) | c.bits(n)
 }
-@overflow(wrap)
-fn Tile.coefficients(mut t: Tile, g: Shared, b: Block, p: u64, tx: u64, row: u64, col: u64, w4: u64, h4: u64, at: u64) {
+/// Which probabilities belong to whether a transform is empty, and to the sign of its first coefficient, from what is around it
+@inline(always) @overflow(wrap)
+fn Tile.around(t: Tile, g: Shared, b: Block, p: u64, row: u64, col: u64, w4: u64, h4: u64) -> (u64, u64) {
     let (sx, sy) = if p > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
     let side = row & 31
     // What is around
@@ -85,6 +86,23 @@ fn Tile.coefficients(mut t: Tile, g: Shared, b: Block, p: u64, tx: u64, row: u64
         x = 7 + (if above != 0 { 1u64 } else { 0u64 }) + (if left != 0 { 1u64 } else { 0u64 })
         if most(b.w4 >> sx, 1) * most(b.h4 >> sy, 1) > w4 * h4 { x += 3 }
     }
+    (x, if sign < 0 { 1 } else if sign > 0 { 2 } else { 0 })
+}
+/// Notes for the next transforms how much there is in this one
+@inline(always) @overflow(wrap)
+fn Tile.note_levels(mut t: Tile, g: Shared, p: u64, row: u64, col: u64, w4: u64, h4: u64, state: u8) {
+    let (sx, sy) = if p > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
+    let side = row & 31
+    // nothing is outside of the picture
+    let (seen_w, seen_h) = (least(w4, (t.cols >> sx) - col), least(h4, (t.rows >> sy) - row))
+    put(mut t.up_level[p], col, seen_w, state)
+    if seen_w < w4 { put(mut t.up_level[p], col + seen_w, w4 - seen_w, 0) }
+    put32(mut t.left_level[p], side, seen_h, state)
+    if seen_h < h4 { put32(mut t.left_level[p], side + seen_h, h4 - seen_h, 0) }
+}
+@overflow(wrap)
+fn Tile.coefficients(mut t: Tile, g: Shared, b: Block, p: u64, tx: u64, row: u64, col: u64, w4: u64, h4: u64, at: u64) {
+    let (x, sign) = t.around(g, b, p, row, col, w4, h4)
     let size = ((TX_SQR[tx].to_u64() + TX_SQR_UP[tx].to_u64()) + 1) >> 1
     let colour: u64 = if p > 0 { 1 } else { 0 }
     let state = 0u8
@@ -93,14 +111,9 @@ fn Tile.coefficients(mut t: Tile, g: Shared, b: Block, p: u64, tx: u64, row: u64
     } else {
         let kind = t.kind_of(g, b, p, tx, row, col)
         if p == 0 && b.copied { t.set_types(row, col, w4, h4, kind.to_u8()) }
-        state = t.read_all(g, b, p, tx, kind, size, colour, if sign < 0 { 1 } else if sign > 0 { 2 } else { 0 }, at)
+        state = t.read_all(g, b, p, tx, kind, size, colour, sign, at)
     }
-    // nothing is outside of the picture
-    let (seen_w, seen_h) = (least(w4, (t.cols >> sx) - col), least(h4, (t.rows >> sy) - row))
-    put(mut t.up_level[p], col, seen_w, state)
-    if seen_w < w4 { put(mut t.up_level[p], col + seen_w, w4 - seen_w, 0) }
-    put32(mut t.left_level[p], side, seen_h, state)
-    if seen_h < h4 { put32(mut t.left_level[p], side + seen_h, h4 - seen_h, 0) }
+    t.note_levels(g, p, row, col, w4, h4, state)
 }
 priv const SIGNS: [i32; 4] = [0, -1, 1, 0]
 @overflow(wrap)

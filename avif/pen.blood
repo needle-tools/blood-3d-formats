@@ -1,0 +1,84 @@
+namespace blood_avif
+
+// Writes symbols: what the arithmetic coder of AV1 reads, see symbols.blood.
+
+/// The symbols of a tile. Each is noted as the part of the interval that it gets, so that some can still be put in between, and turned into bytes at the end:
+/// 10 bits for the upper end, 10 for the lower, 4 for how many values come after it. With the top bit set it's a place for something that is only known later.
+struct Pen { ops: Vec<u32> }
+priv const LATER: u32 = 0x80000000
+
+@inline(always) @overflow(wrap)
+fn Pen.note(mut o: Pen, upper: u32, lower: u32, after: u32) { o.ops.push((upper << 14) | (lower << 4) | after) }
+/// A symbol `k` of `n`, whose probabilities are in the list at `at`
+@overflow(wrap)
+fn Pen.put(mut o: Pen, mut p: [i16; 8192], at: u64, n: u32, k: u32) {
+    let upper = if k == 0 { 512 } else { p[(at + k.to_u64() - 1) & 8191].to_u32() >> 6 }
+    let lower = if k == n - 1 { 0 } else { p[(at + k.to_u64()) & 8191].to_u32() >> 6 }
+    o.note(upper, lower, n - 1 - k)
+    learn(mut p, at, n, k)
+}
+@inline(always)
+fn Pen.flag(mut o: Pen, mut p: [i16; 8192], at: u64, v: bool) { o.put(mut p, at, 2, if v { 1 } else { 0 }) }
+@inline(always)
+fn Pen.bit(mut o: Pen, v: u32) { if v == 0 { o.note(512, 256, 1) } else { o.note(256, 0, 0) } }
+@overflow(wrap)
+fn Pen.bits(mut o: Pen, v: u32, n: u32) { for i in 0..n { o.bit((v >> (n - 1 - i)) & 1) } }
+/// Whether something happens that has the chance `p` of 32768
+fn Pen.chance(mut o: Pen, p: u32, v: bool) { if v { o.note(p >> 6, 0, 0) } else { o.note(512, p >> 6, 1) } }
+/// A number above 0 with as many zeros in front as it has bits after the first
+@overflow(wrap)
+fn Pen.long(mut o: Pen, v: u32) { let n = 31 - v.leading_zeros(); for _ in 0..n { o.bit(0) }; o.bits(v, n + 1) }
+fn Pen.later(mut o: Pen, what: u32) { o.ops.push(LATER | what) }
+
+/// The other side of `Symbols`: `low` is the lower end of the interval, with `have` bits above its 16 that are not written yet
+struct Coder { low: u64, range: u32, have: i32, out: Vec<u8> }
+fn Coder.new() -> Coder { Coder { low: 0, range: 32768, have: -1, out: [] } }
+@inline(always) @overflow(wrap)
+fn Coder.add(mut c: Coder, op: u32) {
+    let r = c.range >> 8
+    let after = op & 15
+    let lower = ((r * ((op >> 4) & 1023)) >> 1) + 4 * after
+    let upper = if op >> 14 >= 512 { c.range } else { ((r * (op >> 14)) >> 1) + 4 * (after + 1) }
+    let size = upper - lower
+    let d = size.leading_zeros() - 16
+    c.low = (c.low + lower.to_u64()) << d
+    c.range = size << d
+    c.have += d.to_i32()
+    if c.have >= 24 { c.flush() }
+}
+@overflow(wrap)
+fn Coder.flush(mut c: Coder) {
+    while c.have >= 8 {
+        let at = (8 + c.have).to_u32()
+        let v = c.low >> at
+        c.low = c.low & ((1u64 << at) - 1)
+        c.have -= 8
+        if v > 255 { let i = c.out.len(); while i > 0 { i -= 1; if c.out[i] == 255u8 { c.out[i] = 0 } else { c.out[i] += 1; break } } }
+        c.out.push((v & 255).to_u8())
+    }
+}
+/// The bytes of a tile
+@overflow(wrap)
+fn Coder.end(mut c: Coder) -> Vec<u8> {
+    c.flush()
+    // the first number in the interval that ends in a 0 and then ones: this is a one and then zeros in the file
+    let v = c.low + (0x3fffu64 - (c.low & 0x7fff) & 0x7fff)
+    // up to the zero, that is one bit of the 16
+    let n = c.have + 2
+    let bits = v >> 14
+    let fill = ((8 - n % 8) % 8).to_u32()
+    bits = (bits << fill) | ((1u64 << fill) - 1)
+    c.low = bits << 16
+    c.have = n + fill.to_i32()
+    c.flush()
+    let out: Vec<u8> = std.mem.take(mut c.out)
+    for i in 0..out.len() { out[i] = 255 - out[i] }
+    out
+}
+
+/// What symbols cost: bits for probabilities in steps of 1/1024
+fn prices() -> [f32; 1025] {
+    let r = [11.0f32; 1025]
+    for i in 1..1025u64 { r[i] = 10.0 - std.f32.log2(i.to_f32()) }
+    r
+}

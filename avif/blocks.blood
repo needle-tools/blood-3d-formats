@@ -225,6 +225,24 @@ fn Tile.read_unit(mut t: Tile, g: Shared, p: u64, row: u64, col: u64) {
     if kind > 0 { t.units.push(u) }
 }
 
+/// Where the probabilities for splitting a block are
+@inline(always) @overflow(wrap)
+fn Tile.split_at(t: Tile, r: u64, c: u64, log: u32) -> u64 {
+    let above = r > 0 && t.up_size[c].to_u32() < log
+    let beside = c > 0 && t.left_size[r & 31].to_u32() < log
+    let x = (if above { 1u64 } else { 0u64 }) + (if beside { 2u64 } else { 0u64 })
+    if log == 1 { AT_SPLIT_8 + x * 4 } else if log == 2 { AT_SPLIT_16 + x * 16 } else if log == 3 { AT_SPLIT_32 + x * 16 } else if log == 4 { AT_SPLIT_64 + x * 16 } else { AT_SPLIT_128 + x * 8 }
+}
+/// The chance that a block at the end of the picture is split, from all kinds that would do so
+@overflow(wrap)
+fn split_chance(p: [i16; 8192], at: u64, log: u32, has_cols: bool) -> u32 {
+    let q = [0u32; 11]
+    q[0] = 32768
+    for i in 0..if log == 5 { 7u64 } else { 9u64 } { q[i + 1] = p[at + i].to_u32() }
+    let sum = 0u32
+    for k in if has_cols { [2u64, 3, 4, 6, 7, 9] } else { [1u64, 3, 4, 5, 6, 8] } { if k < 8 || log < 5 { sum += q[k] - q[k + 1] } }
+    sum
+}
 @overflow(wrap)
 fn Tile.partition(mut t: Tile, g: Shared, r: u64, c: u64, size: u64) {
     if r >= t.rows || c >= t.cols || t.bad { return }
@@ -235,19 +253,11 @@ fn Tile.partition(mut t: Tile, g: Shared, r: u64, c: u64, size: u64) {
     let has_cols = c + half < t.cols
     let kind: u64 = 0
     if log > 0 {
-        let above = r > 0 && t.up_size[c].to_u32() < log
-        let beside = c > 0 && t.left_size[r & 31].to_u32() < log
-        let x = (if above { 1u64 } else { 0u64 }) + (if beside { 2u64 } else { 0u64 })
-        let at = if log == 1 { AT_SPLIT_8 + x * 4 } else if log == 2 { AT_SPLIT_16 + x * 16 } else if log == 3 { AT_SPLIT_32 + x * 16 } else if log == 4 { AT_SPLIT_64 + x * 16 } else { AT_SPLIT_128 + x * 8 }
+        let at = t.split_at(r, c, log)
         if has_rows && has_cols { kind = t.c.get(at, if log == 1 { 4 } else if log == 5 { 8 } else { 10 }).to_u64() }
         else if has_rows || has_cols {
-            // whether it's split, from all kinds that would do so
-            let q = [0u32; 11]
-            q[0] = 32768
-            for i in 0..if log == 5 { 7u64 } else { 9u64 } { q[i + 1] = t.c.p[at + i].to_u32() }
-            let sum = 0u32
-            for k in if has_cols { [2u64, 3, 4, 6, 7, 9] } else { [1u64, 3, 4, 5, 6, 8] } { if k < 8 || log < 5 { sum += q[k] - q[k + 1] } }
-            kind = if t.c.chance(sum) { 3 } else if has_cols { 1 } else { 2 }
+            let split = split_chance(t.c.p, at, log, has_cols)
+            kind = if t.c.chance(split) { 3 } else if has_cols { 1 } else { 2 }
         } else { kind = 3 }
     }
     let sub = SUBSIZE[kind * 22 + size].to_u64()
@@ -272,8 +282,7 @@ fn put(mut v: Vec<u8>, at: u64, n: u64, x: u8) { for i in 0..n { v[at + i] = x }
 fn put32(mut v: [u8; 32], at: u64, n: u64, x: u8) { for i in 0..n { v[(at + i) & 31] = x } }
 
 @overflow(wrap)
-fn Tile.block(mut t: Tile, g: Shared, r: u64, c: u64, size: u64) {
-    if t.bad { return }
+fn Block.new(g: Shared, r: u64, c: u64, size: u64) -> Block {
     let (w4, h4) = (1u64 << MI_W_LOG2[size].to_u32(), 1u64 << MI_H_LOG2[size].to_u32())
     let colour = g.planes > 1 && !(h4 == 1 && g.sy == 1 && r & 1 == 0) && !(w4 == 1 && g.sx == 1 && c & 1 == 0)
     let b = Block { row: r, col: c, size, w4, h4, colour, up: r > 0, left: c > 0, up_uv: false, left_uv: false, skip: false, segment: 0, exact: false, copied: false, tx: 0, mode: 0, angle: 0, mode_uv: 0, angle_uv: 0, alpha: [0i32; 2], filter: 5, colors: 0, colors_uv: 0, move_y: 0, move_x: 0, q: 0, smooth: false, smooth_uv: false }
@@ -281,11 +290,43 @@ fn Tile.block(mut t: Tile, g: Shared, r: u64, c: u64, size: u64) {
         b.up_uv = if g.sy == 1 && h4 == 1 { r > 1 } else { r > 0 }
         b.left_uv = if g.sx == 1 && w4 == 1 { c > 1 } else { c > 0 }
     }
+    b
+}
+@overflow(wrap)
+fn Tile.block(mut t: Tile, g: Shared, r: u64, c: u64, size: u64) {
+    if t.bad { return }
+    let b = Block.new(g, r, c, size)
+    let (w4, h4) = (b.w4, b.h4)
     t.block_header(g, mut b)
     if b.colors > 0 || b.colors_uv > 0 { t.read_maps(g, b) }
+    t.read_tx(g, mut b)
+    t.settle(g, mut b)
+    let side = r & 31
+    let (w, h) = (least(w4, t.cols - c), least(h4, t.rows - r))
+    if g.f.copies {
+        put(mut t.up_copied, c, w4, if b.copied { (w4 * 4).to_u8() } else { 0 })
+        put32(mut t.left_copied, side, h4, if b.copied { (h4 * 4).to_u8() } else { 0 })
+        for y in r..r + h { for x in c..c + w { t.vectors[y * t.cols + x] = if b.copied { (b.move_y, b.move_x) } else { (1i32, 1i32) }; t.sizes[y * t.cols + x] = size.to_u8() } }
+        if b.copied { t.copy_block(g, b) }
+    }
+    if g.f.delta_q || t.steps_q != b.q { t.set_steps(g, b.q) }
+    t.residual(g, b)
+}
+/// Whether a neighbour is predicted as smooth
+@overflow(wrap)
+fn Tile.look_smooth(t: Tile, g: Shared, mut b: Block) {
+    let (r, c, side) = (b.row, b.col, b.row & 31)
+    if g.s.edge_filter {
+        b.smooth = (b.up && is_smooth(t.up_mode[c])) || (b.left && is_smooth(t.left_mode[side]))
+        b.smooth_uv = (b.up_uv && is_smooth(t.up_mode_uv[c | g.sx.to_u64()])) || (b.left_uv && is_smooth(t.left_mode_uv[(r | g.sy.to_u64()) & 31]))
+    }
+}
+/// Notes what is known about a block, for those after it. Also finds out whether those before it are smooth
+@overflow(wrap)
+fn Tile.settle(mut t: Tile, g: Shared, mut b: Block) {
+    let (r, c, size, w4, h4, colour) = (b.row, b.col, b.size, b.w4, b.h4, b.colour)
     let (w, h) = (least(w4, t.cols - c), least(h4, t.rows - r))
     let side = r & 31
-    t.read_tx(g, mut b)
     if b.skip {
         for p in 0..if colour { 3u64 } else { 1u64 } {
             let (sx, sy) = if p > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
@@ -293,10 +334,7 @@ fn Tile.block(mut t: Tile, g: Shared, r: u64, c: u64, size: u64) {
             put32(mut t.left_level[p], r >> sy, most(h4 >> sy, 1), 0)
         }
     }
-    if g.s.edge_filter {
-        b.smooth = (b.up && is_smooth(t.up_mode[c])) || (b.left && is_smooth(t.left_mode[side]))
-        b.smooth_uv = (b.up_uv && is_smooth(t.up_mode_uv[c | g.sx.to_u64()])) || (b.left_uv && is_smooth(t.left_mode_uv[(r | g.sy.to_u64()) & 31]))
-    }
+    t.look_smooth(g, mut b)
     // for the blocks to come
     put(mut t.up_mode, c, w4, b.mode.to_u8())
     put32(mut t.left_mode, side, h4, b.mode.to_u8())
@@ -320,14 +358,6 @@ fn Tile.block(mut t: Tile, g: Shared, r: u64, c: u64, size: u64) {
             if n > 0 { for i in 0..w4 { t.up_palette[p][c + i] = t.colors[p] }; for i in 0..h4 { t.left_palette[p][(side + i) & 31] = t.colors[p] } }
         }
     }
-    if g.f.copies {
-        put(mut t.up_copied, c, w4, if b.copied { (w4 * 4).to_u8() } else { 0 })
-        put32(mut t.left_copied, side, h4, if b.copied { (h4 * 4).to_u8() } else { 0 })
-        for y in r..r + h { for x in c..c + w { t.vectors[y * t.cols + x] = if b.copied { (b.move_y, b.move_x) } else { (1i32, 1i32) }; t.sizes[y * t.cols + x] = size.to_u8() } }
-        if b.copied { t.copy_block(g, b) }
-    }
-    if g.f.delta_q || t.steps_q != b.q { t.set_steps(g, b.q) }
-    t.residual(g, b)
 }
 /// The levels of the deblocking filter for a block: Y across, Y down, U and V
 fn Tile.level_of(t: Tile, g: Shared, b: Block) -> u32 {
@@ -793,32 +823,42 @@ fn Tile.branch(mut t: Tile, g: Shared, b: Block, row: u64, col: u64, w: u64, h: 
 @overflow(wrap)
 fn Tile.piece(mut t: Tile, g: Shared, b: Block, p: u64, tx: u64, row: u64, col: u64, x: u64, y: u64) {
     let (sx, sy) = if p > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
-    let (rows, cols) = (t.rows >> sy, t.cols >> sx)
-    if row >= rows || col >= cols { return }
+    if row >= t.rows >> sy || col >= t.cols >> sx { return }
     let (w4, h4) = (1u64 << TX_W_LOG2[tx].to_u32() >> 2, 1u64 << TX_H_LOG2[tx].to_u32() >> 2)
+    let at = row * 4 * t.stride[p] + col * 4
+    if !b.copied { t.predict_piece(g, b, p, row, col, w4, h4, x, y) }
+    if !b.skip { t.coefficients(g, b, p, tx, row, col, w4, h4, at) }
+    t.mark(g, p, tx, row, col, w4, h4)
+}
+@inline(always) @overflow(wrap)
+fn Tile.predict_piece(mut t: Tile, g: Shared, b: Block, p: u64, row: u64, col: u64, w4: u64, h4: u64, x: u64, y: u64) {
+    if (if p == 0 { b.colors } else { b.colors_uv }) > 0 {
+        let at = row * 4 * t.stride[p] + col * 4
+        for i in 0..h4 * 4 { for j in 0..w4 * 4 {
+            let o = ((y * 4 + i) * 64 + x * 4 + j) & 4095
+            t.px[p][at + i * t.stride[p] + j] = t.colors[p][((if p == 0 { t.map[o] } else { t.map_uv[o] }) & 7).to_u64()]
+        } }
+        return
+    }
+    let (sx, sy) = if p > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
     let mask: u64 = if g.s.big_blocks { 31 } else { 15 }
     let (in_row, in_col) = (row & (mask >> sy), col & (mask >> sx))
-    let at = row * 4 * t.stride[p] + col * 4
-    if !b.copied {
-        if (if p == 0 { b.colors } else { b.colors_uv }) > 0 {
-            for i in 0..h4 * 4 { for j in 0..w4 * 4 {
-                let o = ((y * 4 + i) * 64 + x * 4 + j) & 4095
-                t.px[p][at + i * t.stride[p] + j] = t.colors[p][((if p == 0 { t.map[o] } else { t.map_uv[o] }) & 7).to_u64()]
-            } }
-        } else {
-            let above = (if p == 0 { b.up } else { b.up_uv }) || y > 0
-            let left = (if p == 0 { b.left } else { b.left_uv }) || x > 0
-            let mode = if p == 0 { b.mode } else { b.mode_uv }
-            let more_above = t.is_done(p, in_row, in_col + 1 + w4)
-            let more_left = t.is_done(p, in_row + 1 + h4, in_col)
-            t.predict(g, b, p, row, col, w4 * 4, h4 * 4, mode, above, left, more_above, more_left)
-            if mode == 13 { t.from_luma(g, b, p, row, col, w4 * 4, h4 * 4) }
-        }
-    }
-    if !b.skip { t.coefficients(g, b, p, tx, row, col, w4, h4, at) }
-    // for the filter between blocks, and for the next predictions
-    let k = if p == 0 { 0u64 } else { 1u64 }
-    if p < 2 { for i in 0..least(h4, rows - row) { put(mut t.tx[k], (row + i) * cols + col, least(w4, cols - col), tx.to_u8()) } }
+    let above = (if p == 0 { b.up } else { b.up_uv }) || y > 0
+    let left = (if p == 0 { b.left } else { b.left_uv }) || x > 0
+    let mode = if p == 0 { b.mode } else { b.mode_uv }
+    let more_above = t.is_done(p, in_row, in_col + 1 + w4)
+    let more_left = t.is_done(p, in_row + 1 + h4, in_col)
+    t.predict(g, b, p, row, col, w4 * 4, h4 * 4, mode, above, left, more_above, more_left)
+    if mode == 13 { t.from_luma(g, b, p, row, col, w4 * 4, h4 * 4) }
+}
+/// Notes a transform for the filter between blocks, and for the next predictions
+@inline(always) @overflow(wrap)
+fn Tile.mark(mut t: Tile, g: Shared, p: u64, tx: u64, row: u64, col: u64, w4: u64, h4: u64) {
+    let (sx, sy) = if p > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
+    let (rows, cols) = (t.rows >> sy, t.cols >> sx)
+    let mask: u64 = if g.s.big_blocks { 31 } else { 15 }
+    let (in_row, in_col) = (row & (mask >> sy), col & (mask >> sx))
+    if p < 2 { for i in 0..least(h4, rows - row) { put(mut t.tx[p], (row + i) * cols + col, least(w4, cols - col), tx.to_u8()) } }
     let bits = ((1u64 << w4.to_u32()) - 1) << (in_col + 1).to_u32()
     for i in 0..h4 { t.done[p][in_row + 1 + i] |= bits }
 }
