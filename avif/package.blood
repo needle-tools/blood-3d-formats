@@ -1,7 +1,7 @@
 /// `blood_avif`: AVIF files, with HDR and alpha.
 Package {
     name: "blood_avif"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     test_caps: [.Scheduler]
 }

@@ -133,6 +133,11 @@ fn Boxes.picture(b: Boxes, x: [u8], t: Item) -> (Raw, Sequence) needs { std.task
     let s = c.sequence
     (Raw { p, w, h, sx: if s.half_x { 1 } else { 0 }, sy: if s.half_y { 1 } else { 0 }, mono: s.mono, depth: s.depth, full: s.full }, s)
 }
+/// The same as a value, for `pictures`
+@inline(never)
+fn Boxes.try_picture(b: Boxes, x: [u8], t: Item) -> std.Result<(Raw, Sequence), Error> needs { std.tasks.Tasks } { try { .Ok(b.picture(x, t)?) } catch { e => .Err(e) } }
+@inline(never)
+fn Boxes.pictures(b: Boxes, x: [u8], which: [u64]) -> Vec<std.Result<(Raw, Sequence), Error>> needs { std.tasks.Tasks } { std.tasks.par_map_dynamic(which, 1) { at => b.try_picture(x, b.items[at]) } }
 /// Decodes an image, which can be a grid of pictures
 fn Boxes.image(b: Boxes, x: [u8], t: Item, w: u64, h: u64) -> (Raw, Sequence) needs { std.tasks.Tasks } fails { Error } {
     if t.kind != name4("grid") {
@@ -150,6 +155,7 @@ fn Boxes.image(b: Boxes, x: [u8], t: Item, w: u64, h: u64) -> (Raw, Sequence) ne
     let whole: Vec<Raw> = []
     let first: Option<Sequence> = .None
     let (tw, th) = (0u64, 0u64)
+    let which: Vec<u64> = []
     for i in 0..parts.len() {
         let at = b.find(parts[i]) ?? b.items.len()
         if at >= b.items.len() || b.items[at].kind != name4("av01") { fail broken("a damaged grid") }
@@ -160,7 +166,16 @@ fn Boxes.image(b: Boxes, x: [u8], t: Item, w: u64, h: u64) -> (Raw, Sequence) ne
             if tw * cols < w || th * rows < h || (cols > 1 && tw * (cols - 1) >= w) || (rows > 1 && th * (rows - 1) >= h) { fail broken("a damaged grid") }
         }
         if pw != tw || ph != th { fail broken("a grid of different pictures") }
-        let (r, s) = b.picture(x, b.items[at])?
+        which.push(at)
+    }
+    let done: Vec<std.Result<(Raw, Sequence), Error>> = []
+    for i in 0..parts.len() {
+        if std.os.target_os() != 3u8 && done.len() == 0 {
+            // as many as there are threads, so that only those are in memory
+            done = b.pictures(x, which[i..least(i + hands(), which.len())])
+            done.reverse()
+        }
+        let (r, s) = if std.os.target_os() == 3u8 { b.picture(x, b.items[which[i]])? } else { match done.try_pop() { .Some(.Ok(v)) => v, .Some(.Err(e)) => { fail e }, .None => { fail broken("a damaged grid") } } }
         if i == 0 {
             if (r.sx == 1 && cols > 1 && tw & 1 == 1) || (r.sy == 1 && rows > 1 && th & 1 == 1) { fail broken("a grid of pictures with an odd size") }
             let (uw, uh) = if r.mono { (0u64, 0u64) } else { ((w + r.sx.to_u64()) >> r.sx, (h + r.sy.to_u64()) >> r.sy) }
@@ -189,14 +204,27 @@ fn Boxes.image(b: Boxes, x: [u8], t: Item, w: u64, h: u64) -> (Raw, Sequence) ne
 }
 /// Everything that is decoded, before colours are made of it
 fn File.raw(f: File) -> (Raw, Option<Raw>, Sequence) needs { std.tasks.Tasks } fails { Error } {
-    let (r, s) = f.boxes.image(f.bytes, f.main, f.full_width, f.full_height)?
-    if f.main.nclx is .Some(_) { r.full = f.full }
-    let a: Option<Raw> = .None
-    if f.cover is .Some(c) {
-        let (v, _) = f.boxes.image(f.bytes, c, f.full_width, f.full_height)?
-        a = .Some(v)
+    // colours and alpha are pictures of their own
+    if std.os.target_os() == 3u8 {
+        let (r, s) = f.boxes.image(f.bytes, f.main, f.full_width, f.full_height)?
+        if f.main.nclx is .Some(_) { r.full = f.full }
+        let a: Option<Raw> = .None
+        if f.cover is .Some(c) { let (v, _) = f.boxes.image(f.bytes, c, f.full_width, f.full_height)?; a = .Some(v) }
+        return (r, a, s)
     }
+    let done = f.images()
+    done.reverse()
+    let (r, s) = match done.try_pop() { .Some(.Ok(v)) => v, .Some(.Err(e)) => { fail e }, .None => { fail broken("no picture") } }
+    let a: Option<Raw> = match done.try_pop() { .Some(.Ok((v, _))) => .Some(v), .Some(.Err(e)) => { fail e }, .None => .None }
+    if f.main.nclx is .Some(_) { r.full = f.full }
     (r, a, s)
+}
+@inline(never)
+fn File.images(f: File) -> Vec<std.Result<(Raw, Sequence), Error>> needs { std.tasks.Tasks } { std.tasks.par_map_dynamic(if f.cover is .Some(_) { [false, true][..] } else { [false][..] }, 1) { cover => f.try_image(cover) } }
+@inline(never)
+fn File.try_image(f: File, cover: bool) -> std.Result<(Raw, Sequence), Error> needs { std.tasks.Tasks } {
+    let t = if cover { f.cover ?? f.main } else { f.main }
+    try { .Ok(f.boxes.image(f.bytes, t, f.full_width, f.full_height)?) } catch { e => .Err(e) }
 }
 @overflow(wrap)
 fn pack(p: Plane, w: u64, h: u64, depth: u32) -> Vec<u8> needs { std.tasks.Tasks } {
