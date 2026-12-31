@@ -3,7 +3,6 @@ Package {
     name: "blood_avif.cabi_write"
     version: "0.1.0"
     src: "."
-    caps: [.Scheduler]
-    deps: [Dep { name: "blood_avif", caps: [.Scheduler] }]
+    deps: [Dep { name: "blood_avif" }]
     ffi: Ffi { symbols: ["avif_encode_rgba8", "avif_encode_f16"] }
 }

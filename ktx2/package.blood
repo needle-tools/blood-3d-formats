@@ -3,7 +3,6 @@ Package {
     name: "blood_ktx2"
     version: "0.1.0"
     src: "."
-    caps: [.Scheduler]
     test_caps: [.Scheduler]
-    deps: [Dep { name: "blood_deflate" }, Dep { name: "blood_zstd", caps: [.Scheduler] }]
+    deps: [Dep { name: "blood_deflate" }, Dep { name: "blood_zstd" }]
 }

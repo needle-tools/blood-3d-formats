@@ -3,7 +3,6 @@ Package {
     name: "blood_hdr.cabi"
     version: "0.1.0"
     src: "."
-    caps: [.Scheduler]
-    deps: [Dep { name: "blood_hdr", caps: [.Scheduler] }]
+    deps: [Dep { name: "blood_hdr" }]
     ffi: Ffi { symbols: ["hdr_decode_rows"] }
 }

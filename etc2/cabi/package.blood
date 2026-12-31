@@ -3,7 +3,6 @@ Package {
     name: "blood_etc2.cabi"
     version: "0.1.0"
     src: "."
-    caps: [.Scheduler]
-    deps: [Dep { name: "blood_etc2", caps: [.Scheduler] }]
+    deps: [Dep { name: "blood_etc2" }]
     ffi: Ffi { symbols: ["etc2_encode"] }
 }
