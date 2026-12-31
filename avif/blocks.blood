@@ -707,21 +707,7 @@ fn Tile.copy_block(mut t: Tile, g: Shared, b: Block) {
     for p in 0..if b.colour { 3u64 } else { 1u64 } {
         let (sx, sy) = if p > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
         let (w, h) = (most(b.w4 * 4 >> sx, 4), most(b.h4 * 4 >> sy, 4))
-        let (row, col) = (b.row >> sy << sy, b.col >> sx << sx)
-        // colour of small blocks belongs to several of them. If all were copied, each part has its own vector
-        let apart = row != b.row || col != b.col
-        if apart { for y in row..b.row + 1 { for x in col..b.col + 1 { if t.vectors[y * t.cols + x].0 & 7 != 0 { apart = false } } } }
-        let (pw, ph) = if apart { (b.w4 * 4 >> sx, b.h4 * 4 >> sy) } else { (w, h) }
-        let y: u64 = 0
-        while y < h {
-            let x: u64 = 0
-            while x < w {
-                let v = if apart { t.vectors[(row + (if ph < h { y / ph } else { 0 })) * t.cols + col + (if pw < w { x / pw } else { 0 })] } else { (b.move_y, b.move_x) }
-                t.copy_part(p, (b.row >> sy) * 4 + y, (b.col >> sx) * 4 + x, pw, ph, v, sx, sy)
-                x += pw
-            }
-            y += ph
-        }
+        t.copy_part(p, (b.row >> sy) * 4, (b.col >> sx) * 4, w, h, (b.move_y, b.move_x), sx, sy)
     }
 }
 @overflow(wrap)

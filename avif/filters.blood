@@ -249,16 +249,17 @@ fn Picture.smooth_edges(mut p: Picture, g: Shared) needs { std.tasks.Tasks } {
         let start = margin / stride * stride
         let left = margin - start
         let size = lines * 4 * stride
-        let last = start + seen_h * 4 * stride
+        let last = start + p.p[i].high * stride
         std.tasks.par_for_chunks_mut(mut p.p[i].px[start..last], size) { k, mut part =>
-            let (row, rows) = (k * lines, part.len() / stride / 4)
+            let row = k * lines
+            let rows = if row < seen_h { least(part.len() / stride / 4, seen_h - row) } else { 0 }
             e.across(mut part, left, stride, row, rows)
             for y in 1..rows { e2.down(mut part, left + y * 4 * stride, stride, row + y) }
         }
         // what touches two of these parts
         if seen_h > lines {
             std.tasks.par_for_chunks_mut(mut p.p[i].px[start + size / 2..last], size) { k, mut part =>
-                if part.len() > size / 2 { e2.down(mut part, left + size / 2, stride, (k + 1) * lines) }
+                if (k + 1) * lines < seen_h { e2.down(mut part, left + size / 2, stride, (k + 1) * lines) }
             }
         }
     }
