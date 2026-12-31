@@ -106,21 +106,15 @@ priv fn side(v: u64, level: u64) -> u64 { if (v >> level) == 0 { 1 } else { v >>
 @overflow(wrap)
 pub fn transcode(d: [u8], first: u64, many: u64, to: u32, srgb: bool, alpha: bool, mut out: [u8]) -> u32 {
     let k = EMPTY_HEADER
-    let state = read_header(d, mut k)
+    let end: u64 = 0
+    let state = levels_for(d, first, many, to, alpha, out.len(), mut k, mut end)
     if state != OK { return state }
-    if first >= k.levels || 80 + k.levels * 24 > d.len() { return DAMAGED }
-    if (if k.hdr() { to < ASTC_HDR || to > RGB9E5 || (to == BC6H_SIGNED && k.kind != BC6H_SIGNED) } else if k.kind == UASTC { to > ASTC } else if k.kind == ETC1S { to == ASTC || to > ETC2 || (to != RGBA8 && k.second == GREEN) } else if k.kind == ETC2_ALPHA { to != ETC2 } else { to != k.kind }) { return UNSUPPORTED }
-    if !alpha && k.kind == ETC1S && k.second == ALPHA { k.second = ONE; k.alpha = false }
-    let end = if many < k.levels - first { first + many } else { k.levels }
-    let need: u64 = 0
-    for l in first..end { need += level_len(k, l, to) }
-    if out.len() < need { return DAMAGED }
     if k.kind == ETC1S { return if etc1s_levels(d, k, first, end, to, mut out) { OK } else { DAMAGED } }
     let plain = new_plain()
     let at: u64 = 0
     for l in first..end {
         let size = level_len(k, l, to)
-        let blocks = if k.kind == UASTC { level_len(k, l, BC7) } else if k.hdr() { level_len(k, l, k.kind) } else { size }
+        let blocks = stored_len(k, l, size)
         let from = std.bytes.load_u64_le(d, 80 + l * 24)
         let data = match piece(d, from, std.bytes.load_u64_le(d, 88 + l * 24)) { .Some(x) => x, .None => { return DAMAGED } }
         if k.scheme == 0 {
@@ -133,6 +127,20 @@ pub fn transcode(d: [u8], first: u64, many: u64, to: u32, srgb: bool, alpha: boo
         at += size
     }
     OK
+}
+
+/// Reads the header and checks what `transcode` is asked for. end: behind the last level
+@overflow(wrap)
+priv fn levels_for(d: [u8], first: u64, many: u64, to: u32, alpha: bool, room: u64, mut k: Header, mut end: u64) -> u32 {
+    let state = read_header(d, mut k)
+    if state != OK { return state }
+    if first >= k.levels || 80 + k.levels * 24 > d.len() { return DAMAGED }
+    if (if k.hdr() { to < ASTC_HDR || to > RGB9E5 || (to == BC6H_SIGNED && k.kind != BC6H_SIGNED) } else if k.kind == UASTC { to > ASTC } else if k.kind == ETC1S { to == ASTC || to > ETC2 || (to != RGBA8 && k.second == GREEN) } else if k.kind == ETC2_ALPHA { to != ETC2 } else { to != k.kind }) { return UNSUPPORTED }
+    if !alpha && k.kind == ETC1S && k.second == ALPHA { k.second = ONE; k.alpha = false }
+    end = if many < k.levels - first { first + many } else { k.levels }
+    let need: u64 = 0
+    for l in first..end { need += level_len(k, l, to) }
+    if room < need { DAMAGED } else { OK }
 }
 
 /// The unpacked bytes of a level, with some more behind them, and what it takes to get there. For one level after another
@@ -168,6 +176,9 @@ priv fn adler(d: [u8]) -> u32 {
     (b << 16) | a
 }
 
+/// Bytes of a level in the file once it is unpacked. size: those that it becomes
+priv fn stored_len(k: Header, l: u64, size: u64) -> u64 { if k.kind == UASTC { level_len(k, l, BC7) } else if k.hdr() { level_len(k, l, k.kind) } else { size } }
+
 @overflow(wrap)
 priv fn level(data: [u8], k: Header, l: u64, to: u32, srgb: bool, size: u64, mut out: [u8], at: u64) {
     if k.hdr() && to != k.kind {
@@ -182,42 +193,56 @@ priv fn level(data: [u8], k: Header, l: u64, to: u32, srgb: bool, size: u64, mut
     else { uastc_to_rgba(data, 0, across, size / 16 / across, srgb, mut out, at) }
 }
 
+/// What all levels of an ETC1S file share, and the part of the file where the pictures are listed
+struct Shelf { book: Book, looks: Looks, list: u64 }
 @overflow(wrap)
-priv fn etc1s_levels(d: [u8], k: Header, first: u64, end: u64, to: u32, mut out: [u8]) -> bool {
+priv fn shelf_of(d: [u8], k: Header, to: u32) -> Option<Shelf> {
     let start = std.bytes.load_u64_le(d, 64)
-    let all = match piece(d, start, std.bytes.load_u64_le(d, 72)) { .Some(x) => x, .None => { return false } }
+    let all = piece(d, start, std.bytes.load_u64_le(d, 72))?
     let head = 20 + k.levels * k.faces * 20
-    if all.len() < head { return false }
+    if all.len() < head { return .None }
     let colors = word(all, 4)
     let patterns = word(all, 8)
     let tables = word(all, 12)
-    if head + colors + patterns + tables > all.len() { return false }
+    if head + colors + patterns + tables > all.len() { return .None }
     let a = head + colors
     let count = word(all, 0)
-    let book = match read_book(all[head..a], count & 0xffff, all[a..a + patterns], count >> 16, all[a + patterns..a + patterns + tables]) { .Some(x) => x, .None => { return false } }
+    let book = read_book(all[head..a], count & 0xffff, all[a..a + patterns], count >> 16, all[a + patterns..a + patterns + tables])?
+    let looks = Looks.of(book, to)
+    .Some(Shelf { book: move book, looks: move looks, list: start + 20 })
+}
+/// The data of picture `f` of a level. second: the one for alpha or green
+@overflow(wrap)
+fn Shelf.picture(s: Shelf, d: [u8], k: Header, l: u64, f: u64, second: bool) -> Option<[u8]> from { d } {
+    let i = s.list + (l * k.faces + f) * 20
+    // pictures that build upon the one before are only in films
+    if (word(d, i) & 2) != 0 { return .None }
+    let data = piece(d, std.bytes.load_u64_le(d, 80 + l * 24), std.bytes.load_u64_le(d, 88 + l * 24))?
+    let at = i + (if second { 12 } else { 4 })
+    piece(data, word(d, at), word(d, at + 4))
+}
+
+@overflow(wrap)
+priv fn etc1s_levels(d: [u8], k: Header, first: u64, end: u64, to: u32, mut out: [u8]) -> bool {
+    let shelf = match shelf_of(d, k, to) { .Some(x) => x, .None => { return false } }
     let most = (side(k.width, first) + 3) / 4 * ((side(k.height, first) + 3) / 4)
     let blocks: Vec<u32> = Vec.filled(most, 0u32)
     let other: Vec<u32> = Vec.filled(if k.second == ONE { 0 } else { most }, 0u32)
+    let memo = Memo.of(shelf.book, k.second, to)
     let at: u64 = 0
     for l in first..end {
         let across = (side(k.width, l) + 3) / 4
         let down = (side(k.height, l) + 3) / 4
         let n = across * down
-        let data = match piece(d, std.bytes.load_u64_le(d, 80 + l * 24), std.bytes.load_u64_le(d, 88 + l * 24)) { .Some(x) => x, .None => { return false } }
         let o = if k.second == ONE { 0 } else { n }
         for f in 0..k.faces {
-            let i = 20 + (l * k.faces + f) * 20
-            // pictures that build upon the one before are only in films
-            if (word(all, i) & 2) != 0 { return false }
-            let one = match piece(data, word(all, i + 4), word(all, i + 8)) { .Some(x) => x, .None => { return false } }
-            if !read_blocks(one, book, across, down, mut blocks) { return false }
+            let one = match shelf.picture(d, k, l, f, false) { .Some(x) => x, .None => { return false } }
+            if !read_blocks(one, shelf.book, across, down, mut blocks) { return false }
             if k.second != ONE {
-                let two = match piece(data, word(all, i + 12), word(all, i + 16)) { .Some(x) => x, .None => { return false } }
-                if !read_blocks(two, book, across, down, mut other) { return false }
+                let two = match shelf.picture(d, k, l, f, true) { .Some(x) => x, .None => { return false } }
+                if !read_blocks(two, shelf.book, across, down, mut other) { return false }
             }
-            if to == RGBA8 { etc1s_to_rgba(book, blocks[0..n], other[0..o], k.second, across, down, mut out, at) }
-            else if to == BC7 { etc1s_to_bc7(book, blocks[0..n], other[0..o], k.second, mut out, at) }
-            else { etc1s_to_etc2(book, blocks[0..n], other[0..o], k.second, mut out, at) }
+            etc1s_to(shelf.book, shelf.looks, mut memo, blocks[0..n], other[0..o], k.second, across, to, mut out, at)
             at += level_len(k, l, to) / k.faces
         }
     }

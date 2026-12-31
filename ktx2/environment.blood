@@ -46,9 +46,9 @@ priv fn level_bytes(w: u64, h: u64, layout: u32, to: u32) -> u64 { if to == RGBA
 
 /// Six pictures of `n` pixels with a border of one pixel, which shows what is next to them. at: where they are
 @derive(Copy)
-priv struct Faces { n: u64, at: u64 }
+struct Faces { n: u64, at: u64 }
 /// All pictures of a file, four floats for a pixel: red, green, blue, 0
-priv struct Sky { layout: u32, side: u64, levels: Vec<Faces>, p: Vec<f32> }
+struct Sky { layout: u32, side: u64, levels: Vec<Faces>, p: Vec<f32> }
 
 /// The faces of the older layout in the order of a cube map: +x -x +y -y +z -z
 priv const SLOTS: [u64; 6] = [3, 0, 1, 4, 2, 5]
@@ -104,7 +104,7 @@ priv fn file_level(d: [u8], k: Header, l: u64, mut plain: Plain) -> bool {
 
 /// Pixels of a picture into the faces, at x, y with `w` pixels to the next row. up: the first row is at the bottom
 @overflow(wrap)
-priv fn fill(src: [u8], kind: u32, wide: u64, x0: u64, y0: u64, n: u64, up: bool, mut out: Vec<f32>, at: u64, w: u64) {
+priv fn fill(src: [u8], kind: u32, wide: u64, x0: u64, y0: u64, n: u64, up: bool, mut out: [f32], at: u64, w: u64) {
     let p = [[0i32; 16]; 4]
     let across = (wide + 3) / 4
     for by in 0..(n + 3) / 4 { for bx in 0..(n + 3) / 4 {
@@ -121,8 +121,9 @@ priv fn fill(src: [u8], kind: u32, wide: u64, x0: u64, y0: u64, n: u64, up: bool
     } }
 }
 
+/// Room for all pixels of an environment
 @overflow(wrap)
-priv fn read_sky(d: [u8], k: Header) -> Option<Sky> {
+priv fn empty_sky(k: Header) -> Sky {
     let side = environment_face_size(k)
     let s = Sky { layout: environment_layout(k), side: side, levels: [], p: [] }
     let all: u64 = 0
@@ -132,11 +133,17 @@ priv fn read_sky(d: [u8], k: Header) -> Option<Sky> {
         all += (n + 2) * (n + 2) * 6
     }
     s.p = Vec.filled(all * 4, 0.0f32)
+    s
+}
+
+@overflow(wrap)
+priv fn read_sky(d: [u8], k: Header) -> Option<Sky> {
+    let s = empty_sky(k)
     let plain = new_plain()
     if s.layout == CUBE_ATLAS {
         if !file_level(d, k, 0, mut plain) { return .None }
         for l in 0..s.levels.len() {
-            let (w, x, y) = atlas_level(side, l)
+            let (w, x, y) = atlas_level(s.side, l)
             for f in 0..6u64 { fill(plain.bytes, k.kind, k.width, x + SLOTS[f] % 3 * w, y + SLOTS[f] / 3 * w, w, true, mut s.p, s.levels[l].at + f * w * w, w) }
         }
         return .Some(move s)
@@ -146,19 +153,26 @@ priv fn read_sky(d: [u8], k: Header) -> Option<Sky> {
         let q = s.levels[l]
         let w = q.n + 2
         for f in 0..6u64 { fill(plain.bytes, k.kind, q.n, 0, f * q.n, q.n, false, mut s.p, q.at + f * w * w + w + 1, w) }
-        // the border: the pixel on the other side of the edge
-        let near = 1.0f32 + 0.01f32 / q.n.to_f32()
-        for f in 0..6u64 { for i in 0..w { for e in 0..4u64 {
-            let (x, y) = if e == 0 { (i, 0u64) } else if e == 1 { (i, w - 1) } else if e == 2 { (0u64, i) } else { (w - 1, i) }
-            let u = std.num.max(0.0f32 - near, std.num.min(near, (x.to_f32() - 0.5f32) * 2.0f32 / q.n.to_f32() - 1.0f32))
-            let v = std.num.max(0.0f32 - near, std.num.min(near, 1.0f32 - (y.to_f32() - 0.5f32) * 2.0f32 / q.n.to_f32()))
-            let (g, a, b) = face_of(direction(f, u, v))
-            let X = std.num.min(((a + 1.0f32) * 0.5f32 * q.n.to_f32()).to_u64(), q.n - 1) + 1
-            let Y = std.num.min(((1.0f32 - b) * 0.5f32 * q.n.to_f32()).to_u64(), q.n - 1) + 1
-            for c in 0..3u64 { s.p[(q.at + (f * w + y) * w + x) * 4 + c] = s.p[(q.at + (g * w + Y) * w + X) * 4 + c] }
-        } } }
+        s.border(l)
     }
     .Some(move s)
+}
+
+/// The border of the faces of a level: the pixel on the other side of the edge
+@overflow(wrap)
+fn Sky.border(mut s: Sky, l: u64) {
+    let q = s.levels[l]
+    let w = q.n + 2
+    let near = 1.0f32 + 0.01f32 / q.n.to_f32()
+    for f in 0..6u64 { for i in 0..w { for e in 0..4u64 {
+        let (x, y) = if e == 0 { (i, 0u64) } else if e == 1 { (i, w - 1) } else if e == 2 { (0u64, i) } else { (w - 1, i) }
+        let u = std.num.max(0.0f32 - near, std.num.min(near, (x.to_f32() - 0.5f32) * 2.0f32 / q.n.to_f32() - 1.0f32))
+        let v = std.num.max(0.0f32 - near, std.num.min(near, 1.0f32 - (y.to_f32() - 0.5f32) * 2.0f32 / q.n.to_f32()))
+        let (g, a, b) = face_of(direction(f, u, v))
+        let X = std.num.min(((a + 1.0f32) * 0.5f32 * q.n.to_f32()).to_u64(), q.n - 1) + 1
+        let Y = std.num.min(((1.0f32 - b) * 0.5f32 * q.n.to_f32()).to_u64(), q.n - 1) + 1
+        for c in 0..3u64 { s.p[(q.at + (f * w + y) * w + x) * 4 + c] = s.p[(q.at + (g * w + Y) * w + X) * 4 + c] }
+    } } }
 }
 
 /// Between four pixels. u, v from -1 to 1
@@ -206,9 +220,9 @@ priv fn Sky.levels_for(s: Sky, r: f32) -> (u64, f32) {
 @derive(Copy)
 priv struct Tile { w: u64, more: f32, rough: f32, x: u64, y: u64 }
 
-/// The faces of one tile, as blocks or pixels. src, own: the level of the file with the same pixels in blocks, for a cube map
+/// The faces of one tile, as blocks or pixels, as far as they are in the rows of blocks `lo..hi` of the picture, which start at `out`. src, own: the level of the file with the same pixels in blocks, for a cube map
 @overflow(wrap)
-priv fn Sky.draw(s: Sky, layout: u32, t: Tile, wide: u64, to: u32, src: [u8], own: u32, mut out: [u8], at: u64) {
+priv fn Sky.draw(s: Sky, layout: u32, t: Tile, wide: u64, to: u32, src: [u8], own: u32, lo: u64, hi: u64, mut out: [u8]) {
     let (a, mixed) = s.levels_for(t.rough)
     let atlas = layout == CUBE_ATLAS
     let plain = to == RGBA16F || to == RGB9E5
@@ -222,13 +236,13 @@ priv fn Sky.draw(s: Sky, layout: u32, t: Tile, wide: u64, to: u32, src: [u8], ow
     for f in 0..(if layout == FACE_COLUMN { 1u64 } else { 6u64 }) {
         let x0 = t.x + (if atlas { SLOTS[f] % 3 * t.w } else { 0 })
         let y0 = t.y + (if atlas { SLOTS[f] / 3 * t.w } else { f * t.w })
-        for by in 0..(high + 3) / 4 { for bx in 0..(t.w + 3) / 4 {
+        for by in 0..(high + 3) / 4 { if y0 / 4 + by < lo || y0 / 4 + by >= hi { continue }; for bx in 0..(t.w + 3) / 4 {
             if same {
                 let g = by * 4 / t.w
                 let y = by * 4 - g * t.w
                 if bx * 4 >= edge && bx * 4 + 4 <= edge + n && y >= edge && y + 4 <= edge + n && by * 4 >= g * t.w {
                     let b = load_two(src, (((if layout == FACE_COLUMN { g } else { f }) * n + y - edge) / 4 * (n / 4) + bx - edge / 4) * 16)
-                    save_two(mut out, at + (((y0 / 4 + by) * across) + x0 / 4 + bx) * 16, if to == own { b } else { astc_to_bc6h_block(b) })
+                    save_two(mut out, ((y0 / 4 + by - lo) * across + x0 / 4 + bx) * 16, if to == own { b } else { astc_to_bc6h_block(b) })
                     continue
                 }
             }
@@ -247,12 +261,12 @@ priv fn Sky.draw(s: Sky, layout: u32, t: Tile, wide: u64, to: u32, src: [u8], ow
                 if mixed != 0.0f32 { c = c + (s.at(a + 1, F, u, v) - c) * all4(mixed) }
                 let h = floats_as_halves(c)
                 if plain && bx * 4 + (i & 3) < t.w && by * 4 + (i >> 2) < high {
-                    let q = at + ((y0 + Y) * wide + x0 + x) * (if to == RGBA16F { 8 } else { 4 })
+                    let q = ((y0 + Y - lo * 4) * wide + x0 + x) * (if to == RGBA16F { 8 } else { 4 })
                     if to == RGBA16F { std.bytes.store_u64_le_slice(mut out, q, h[0].to_u64() | (h[1].to_u64() << 16) | (h[2].to_u64() << 32) | (0x3c00u64 << 48)) } else { std.bytes.store_u32_le_slice(mut out, q, rgb9e5(h[0], h[1], h[2])) }
                 }
                 for k in 0..3u64 { p[k][i] = h[k] }
             }
-            if !plain { save_two(mut out, at + (((y0 / 4 + by) * across) + x0 / 4 + bx) * 16, if to == ASTC_HDR { encoded_astc(p) } else { encoded6(cells6(p)) }) }
+            if !plain { save_two(mut out, ((y0 / 4 + by - lo) * across + x0 / 4 + bx) * 16, if to == ASTC_HDR { encoded_astc(p) } else { encoded6(cells6(p)) }) }
         } }
     }
 }
@@ -261,38 +275,54 @@ priv fn Sky.draw(s: Sky, layout: u32, t: Tile, wide: u64, to: u32, src: [u8], ow
 @overflow(wrap)
 pub fn convert_environment(d: [u8], layout: u32, to: u32, mut out: [u8]) -> u32 {
     let k = EMPTY_HEADER
-    let state = read_header(d, mut k)
+    let state = environment_for(d, layout, to, out.len(), mut k)
     if state != OK { return state }
-    if 80 + k.levels * 24 > d.len() { return DAMAGED }
-    let from = environment_layout(k)
-    if from == 255 || layout > CUBE_ATLAS || (to != ASTC_HDR && to != BC6H && to != RGBA16F && to != RGB9E5) { return UNSUPPORTED }
-    let side = environment_face_size(k)
-    if out.len() < environment_len(side, layout, to) { return DAMAGED }
     let s = match read_sky(d, k) { .Some(x) => x, .None => { return DAMAGED } }
-    let (wide, high) = environment_level_size(side, layout, 0)
-    if layout == CUBE_ATLAS {
-        // what no face covers is black
-        if to == ASTC_HDR || to == BC6H { let b = if to == ASTC_HDR { plain_astc_hdr(0, 0, 0) } else { plain6(0, 0, 0) }; for i in 0..wide * high / 16 { save_two(mut out, i * 16, b) } }
-        else { for i in 0..environment_len(side, layout, to) { out[i] = 0u8 } }
-        let n = atlas_count(side)
-        for l in 0..n {
-            let (w, x, y) = atlas_level(side, l)
-            // the middle of what cubeUV_roughnessToMip() of three.js uses the level for
-            let m = n - 1 - l
-            let r = if l == 0 { 0.0f32 } else if m >= 6 { std.f32.pow(2.0f32, 0.0f32 - (m - 2).to_f32() * 0.5f32) / 1.16f32 } else { [1.0f32, 0.8, 0.6666667, 0.5333333, 0.4, 0.305][m] }
-            s.draw(layout, Tile { w: w, more: w.to_f32() / (w - 2).to_f32(), rough: r, x: x, y: y }, wide, to, [], 0, mut out, 0)
-        }
-        return OK
-    }
     let plain = new_plain()
     let at: u64 = 0
-    let n = environment_level_count(side)
-    for l in 0..n {
-        let (w, h) = environment_level_size(side, layout, l)
-        // its blocks can be moved if the GPU has them, or if they convert
-        if from == CUBE_MAP && (k.kind == to || (k.kind == ASTC_HDR && to == BC6H)) { if !file_level(d, k, l, mut plain) { return DAMAGED } } else { plain.bytes.clear() }
-        s.draw(layout, Tile { w: w, more: if layout == FACE_COLUMN { 1.25 } else { 1.0 }, rough: 1.0f32 - (1.0f32 - l.to_f32() / (n - 1).to_f32()).sqrt(), x: 0, y: 0 }, w, to, plain.bytes, k.kind, mut out, at)
+    for l in 0..(if layout == CUBE_ATLAS { 1u64 } else { environment_level_count(s.side) }) {
+        let (w, h) = environment_level_size(s.side, layout, l)
+        if !moved_level(d, k, layout, to, l, mut plain) { return DAMAGED }
+        s.draw_level(k, layout, to, l, plain.bytes, 0, (h + 3) / 4, mut out[at..])
         at += level_bytes(w, h, layout, to)
     }
     OK
+}
+
+/// Reads the header and checks what `convert_environment` is asked for
+@overflow(wrap)
+priv fn environment_for(d: [u8], layout: u32, to: u32, room: u64, mut k: Header) -> u32 {
+    let state = read_header(d, mut k)
+    if state != OK { return state }
+    if 80 + k.levels * 24 > d.len() { return DAMAGED }
+    if environment_layout(k) == 255 || layout > CUBE_ATLAS || (to != ASTC_HDR && to != BC6H && to != RGBA16F && to != RGB9E5) { return UNSUPPORTED }
+    if room < environment_len(environment_face_size(k), layout, to) { DAMAGED } else { OK }
+}
+
+/// The level of the file whose blocks can be moved: if the GPU has them, or if they convert. False if it's damaged
+priv fn moved_level(d: [u8], k: Header, layout: u32, to: u32, l: u64, mut plain: Plain) -> bool {
+    if (to == ASTC_HDR || to == BC6H) && layout != CUBE_ATLAS && environment_layout(k) == CUBE_MAP && (k.kind == to || (k.kind == ASTC_HDR && to == BC6H)) { return file_level(d, k, l, mut plain) }
+    plain.bytes.clear()
+    true
+}
+
+/// The rows of blocks `lo..hi` of a level, or of the atlas. moved: as from moved_level
+@overflow(wrap)
+fn Sky.draw_level(s: Sky, k: Header, layout: u32, to: u32, l: u64, moved: [u8], lo: u64, hi: u64, mut out: [u8]) {
+    let (w, _) = environment_level_size(s.side, layout, l)
+    if layout != CUBE_ATLAS {
+        s.draw(layout, Tile { w: w, more: if layout == FACE_COLUMN { 1.25 } else { 1.0 }, rough: 1.0f32 - (1.0f32 - l.to_f32() / (environment_level_count(s.side) - 1).to_f32()).sqrt(), x: 0, y: 0 }, w, to, moved, k.kind, lo, hi, mut out)
+        return
+    }
+    // what no face covers is black
+    if to == ASTC_HDR || to == BC6H { let b = if to == ASTC_HDR { plain_astc_hdr(0, 0, 0) } else { plain6(0, 0, 0) }; for i in 0..(w + 3) / 4 * (hi - lo) { save_two(mut out, i * 16, b) } }
+    else { for i in 0..w * (hi - lo) * 4 * (if to == RGBA16F { 8 } else { 4 }) { out[i] = 0u8 } }
+    let n = atlas_count(s.side)
+    for i in 0..n {
+        let (w1, x, y) = atlas_level(s.side, i)
+        // the middle of what cubeUV_roughnessToMip() of three.js uses the level for
+        let m = n - 1 - i
+        let r = if i == 0 { 0.0f32 } else if m >= 6 { std.f32.pow(2.0f32, 0.0f32 - (m - 2).to_f32() * 0.5f32) / 1.16f32 } else { [1.0f32, 0.8, 0.6666667, 0.5333333, 0.4, 0.305][m] }
+        s.draw(layout, Tile { w: w1, more: w1.to_f32() / (w1 - 2).to_f32(), rough: r, x: x, y: y }, w, to, [], 0, lo, hi, mut out)
+    }
 }

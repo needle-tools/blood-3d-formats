@@ -1,8 +1,8 @@
 /// `blood_ktx2.cabi`: `blood_ktx2` for C and JavaScript. `ktx2.wasm` is made from it.
 Package {
     name: "blood_ktx2.cabi"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
-    deps: [Dep { name: "blood_ktx2" }]
+    deps: [Dep { name: "blood_ktx2", caps: [.Scheduler] }]
     ffi: Ffi { symbols: ["ktx2_transcode", "ktx2_*"] }
 }

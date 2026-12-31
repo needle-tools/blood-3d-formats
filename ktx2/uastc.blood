@@ -455,10 +455,16 @@ priv fn plain_rgba(color: u64, mut out: [u8], at: u64, pitch: u64) {
 /// A picture of `across` x `down` blocks as RGBA pixels. srgb: rounds as the specification asks for in sRGB textures
 @overflow(wrap)
 fn uastc_to_rgba(src: [u8], from: u64, across: u64, down: u64, srgb: bool, mut out: [u8], at: u64) {
+    for y in 0..down { row_to_rgba(src, from + y * across * 16, across, srgb, mut out, at + y * across * 64) }
+}
+/// One row of blocks. In a function of its own, because browsers replace WebAssembly with faster code only from one call to the next
+@inline(never)
+@overflow(wrap)
+priv fn row_to_rgba(src: [u8], from: u64, across: u64, srgb: bool, mut out: [u8], at: u64) {
     let pitch = across * 16
-    for y in 0..down { for x in 0..across {
-        let b = load_block(src, from + (y * across + x) * 16)
-        let q = at + y * pitch * 4 + x * 16
+    for x in 0..across {
+        let b = load_block(src, from + x * 16)
+        let q = at + x * 16
         let m = MODES[b.lo & 127].to_u64()
         if m == SOLID { plain_rgba((b.lo >> 5) & 0xffffffff, mut out, q, pitch) }
         else {
@@ -470,7 +476,7 @@ fn uastc_to_rgba(src: [u8], from: u64, across: u64, down: u64, srgb: bool, mut o
                 else if m == 17 { rgba_block(b, 17, srgb, mut out, q, pitch) } else { rgba_block(b, 18, srgb, mut out, q, pitch) }
             if !good { plain_rgba(ERROR, mut out, q, pitch) }
         }
-    } }
+    }
 }
 
 // ---- BC7, 25.8.2. The weights keep their place, only the two ends of a region have to be rounded to what BC7 can store. An end that is off by l and one that is

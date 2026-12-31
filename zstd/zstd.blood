@@ -25,9 +25,21 @@ pub struct Decoder { codes: Vec<u64>, logs: [u64; 3], huffman: Vec<u16>, literal
 /// A decoder, which can be used for any number of files
 pub fn new_decoder() -> Decoder { Decoder { codes: [], logs: [0u64; 3], huffman: [], literals: [], recent: [1u64, 4, 8] } }
 
+/// How far `decompress_step` has come. The first `written` bytes of the result are done. src: the next byte to read. start: where the frame's data begins. checked: the frame ends with a checksum. inside: within a frame
+@derive(Copy)
+pub struct Position { written: u64 = 0, src: u64 = 0, start: u64 = 0, checked: bool = false, inside: bool = false }
+
 /// Decompresses all frames of `src` into `out`, which needs 64 bytes more than `size`. `size` is the exact length of the result. False if the data is damaged
 @overflow(wrap)
 pub fn decompress_into(mut z: Decoder, src: [u8], mut out: [u8], size: u64) -> bool {
+    let at = Position {}
+    decompress_step(mut z, src, mut out, size, 0xffffffffffffffff, mut at) && at.written == size
+}
+
+/// Like `decompress_into`, but stops once `until` bytes are there, so that a program can use them while the rest is on its way. Start with `Position {}`, and pass the same decoder and `out` each time.
+/// False if the data is damaged. At the end of `src`, fewer than `until` bytes can be there
+@overflow(wrap)
+pub fn decompress_step(mut z: Decoder, src: [u8], mut out: [u8], size: u64, until: u64, mut position: Position) -> bool {
     if out.len() < size + 64 { return false }
     if z.codes.len() == 0 {
         z.codes = Vec.filled(1536, 0u64)
@@ -35,54 +47,63 @@ pub fn decompress_into(mut z: Decoder, src: [u8], mut out: [u8], size: u64) -> b
         z.literals = Vec.filled(131072 + 64, 0u8)
     }
     let n = src.len()
-    let p: u64 = 0
-    let at: u64 = 0
-    while p < n {
-        if p + 8 > n { return false }
-        let mark = std.bytes.load_u32_le(src, p)
-        if mark & 0xfffffff0 == 0x184d2a50 { p += 8 + std.bytes.load_u32_le(src, p + 4).to_u64(); continue }
-        let flags = src[p + 4].to_u64()
-        // a dictionary, or a bit that has no meaning yet
-        if mark != 0xfd2fb528 || flags & 11 != 0 { return false }
-        let one = (flags >> 5) & 1
-        p += 5 + (1 - one) + (if flags >> 6 == 0 { one } else { 1 << (flags >> 6) })
-        z.recent = [1u64, 4, 8]
-        z.logs = [99u64; 3]
-        // no bytes have a length yet
-        z.huffman[0] = 0u16
-        let start = at
-        while true {
-            if p + 3 > n { return false }
-            let head = src[p].to_u64() | (src[p + 1].to_u64() << 8) | (src[p + 2].to_u64() << 16)
-            let long = head >> 3
-            let kind = (head >> 1) & 3
-            p += 3
-            if kind == 1 {
-                if p >= n || long > size - at { return false }
-                let v = src[p]
-                for i in at..at + long { out[i] = v }
-                p += 1
+    let p = position.src
+    let at = position.written
+    let start = position.start
+    let checked = position.checked
+    let inside = position.inside
+    while inside || p < n {
+        if at >= until && inside { break }
+        if !inside {
+            if p + 8 > n { return false }
+            let mark = std.bytes.load_u32_le(src, p)
+            if mark & 0xfffffff0 == 0x184d2a50 { p += 8 + std.bytes.load_u32_le(src, p + 4).to_u64(); continue }
+            let flags = src[p + 4].to_u64()
+            // a dictionary, or a bit that has no meaning yet
+            if mark != 0xfd2fb528 || flags & 11 != 0 { return false }
+            let one = (flags >> 5) & 1
+            p += 5 + (1 - one) + (if flags >> 6 == 0 { one } else { 1 << (flags >> 6) })
+            z.recent = [1u64, 4, 8]
+            z.logs = [99u64; 3]
+            // no bytes have a length yet
+            z.huffman[0] = 0u16
+            start = at
+            checked = flags & 4 != 0
+            inside = true
+        }
+        if p + 3 > n { return false }
+        let head = src[p].to_u64() | (src[p + 1].to_u64() << 8) | (src[p + 2].to_u64() << 16)
+        let long = head >> 3
+        let kind = (head >> 1) & 3
+        p += 3
+        if kind == 1 {
+            if p >= n || long > size - at { return false }
+            let v = src[p]
+            for i in at..at + long { out[i] = v }
+            p += 1
+            at += long
+        } else {
+            if kind == 3 || long > n - p { return false }
+            if kind == 0 {
+                if long > size - at { return false }
+                let _ = std.slice.copy_from(mut out[at..at + long], src[p..p + long])
                 at += long
             } else {
-                if kind == 3 || long > n - p { return false }
-                if kind == 0 {
-                    if long > size - at { return false }
-                    let _ = std.slice.copy_from(mut out[at..at + long], src[p..p + long])
-                    at += long
-                } else {
-                    at = zstd_block(mut z, src, p, p + long, mut out, start, at, size)
-                    if at > size { return false }
-                }
-                p += long
+                at = zstd_block(mut z, src, p, p + long, mut out, start, at, size)
+                if at > size { return false }
             }
-            if head & 1 != 0 { break }
+            p += long
         }
-        if flags & 4 != 0 {
-            if p + 4 > n || std.hash.xxh64(out[start..at], 0) & 0xffffffff != std.bytes.load_u32_le(src, p).to_u64() { return false }
-            p += 4
+        if head & 1 != 0 {
+            inside = false
+            if checked {
+                if p + 4 > n || std.hash.xxh64(out[start..at], 0) & 0xffffffff != std.bytes.load_u32_le(src, p).to_u64() { return false }
+                p += 4
+            }
         }
     }
-    at == size
+    position = Position { written: at, src: p, start, checked, inside }
+    true
 }
 
 /// The 57 bits or more before place `e`, the next one on top. There are at least 8 bytes before any stream

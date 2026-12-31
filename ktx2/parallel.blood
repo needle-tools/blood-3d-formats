@@ -1,0 +1,181 @@
+namespace blood_ktx2
+
+// `transcode` and `convert_environment` with several cores. A level is unpacked in order, because everything in it can refer to what came before. The rows of blocks that are there become
+// something else meanwhile: whoever needs a piece that isn't there yet unpacks up to its end, and then lets go of the rest.
+
+/// How many bytes of blocks a thread takes at once, about
+priv const PIECE: u64 = 131072
+
+/// Like `transcode`, with several cores. The result is the same. Small pictures, and formats that are only copied, use one core
+@overflow(wrap)
+pub fn transcode_parallel(d: [u8], first: u64, many: u64, to: u32, srgb: bool, alpha: bool, mut out: [u8]) -> u32 needs { std.tasks.Tasks } {
+    let k = EMPTY_HEADER
+    let end: u64 = 0
+    let state = levels_for(d, first, many, to, alpha, out.len(), mut k, mut end)
+    if state != OK { return state }
+    let blocks = k.kind == UASTC || k.kind == ETC1S || (k.kind >= ASTC_HDR && k.kind <= BC6H_SIGNED && k.kind != to)
+    if !blocks || std.tasks.Tasks.width() < 2 || side(k.width, first) * side(k.height, first) * k.faces < 65536 || (k.kind == ETC1S && d.len() < 65536) { return transcode(d, first, many, to, srgb, alpha, mut out) }
+    let need: u64 = 0
+    for l in first..end { need += level_len(k, l, to) }
+    if k.kind != ETC1S { return if levels_apart(d, k, .None, first, end, to, srgb, mut out[0..need]) { OK } else { DAMAGED } }
+    let shelf = match shelf_of(d, k, to) { .Some(x) => x, .None => { return DAMAGED } }
+    if levels_apart(d, k, .Some(shelf), first, end, to, srgb, mut out[0..need]) { OK } else { DAMAGED }
+}
+
+/// All levels: the first one, and at the same time those behind it, which take less than half as much together
+@overflow(wrap)
+priv fn levels_apart(d: [u8], k: Header, shelf: Option<view Shelf>, first: u64, end: u64, to: u32, srgb: bool, mut out: [u8]) -> bool needs { std.tasks.Tasks } {
+    let size = level_len(k, first, to)
+    if out.len() > size * 2 { return levels_after(d, k, shelf, first, end, to, srgb, mut out) }
+    let good = std.sync.Atomic.new(true)
+    std.tasks.par_for_chunks_mut(mut out, size) { i, mut part =>
+        if !levels_after(d, k, shelf, first + i, if i == 0 { first + 1 } else { end }, to, srgb, mut part) { good.store(false, .Relaxed) }
+    }
+    std.sync.Atomic.into_inner(move good)
+}
+@overflow(wrap)
+priv fn levels_after(d: [u8], k: Header, shelf: Option<view Shelf>, first: u64, end: u64, to: u32, srgb: bool, mut out: [u8]) -> bool needs { std.tasks.Tasks } {
+    let at: u64 = 0
+    for l in first..end {
+        let n = level_len(k, l, to)
+        if !one_level(d, k, shelf, l, to, srgb, mut out[at..at + n]) { return false }
+        at += n
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn one_level(d: [u8], k: Header, shelf: Option<view Shelf>, l: u64, to: u32, srgb: bool, mut out: [u8]) -> bool needs { std.tasks.Tasks } {
+    if shelf is .Some(s) {
+        let good = std.sync.Atomic.new(true)
+        std.tasks.par_for_chunks_mut(mut out, out.len() / k.faces) { f, mut part => if !one_picture(d, k, s, l, f, to, mut part) { good.store(false, .Relaxed) } }
+        return std.sync.Atomic.into_inner(move good)
+    }
+    let size = stored_len(k, l, out.len())
+    let data = match piece(d, std.bytes.load_u64_le(d, 80 + l * 24), std.bytes.load_u64_le(d, 88 + l * 24)) { .Some(x) => x, .None => { return false } }
+    // a piece is a number of rows of blocks, with all their pixels
+    let down = (side(k.height, l) + 3) / 4 * k.faces
+    let row = size / down
+    let rows = rows_in(row)
+    if k.scheme != 2 {
+        let plain = new_plain()
+        if k.scheme != 0 { if !unpacked_level(data, k.scheme, size, mut plain) { return false } } else if data.len() < size { return false }
+        let from = if k.scheme == 0 { data } else { plain.bytes.view_of() }
+        std.tasks.par_for_chunks_mut(mut out, out.len() / down * rows) { i, mut part => rows_of(from[i * rows * row..std.num.min((i + 1) * rows * row, size)], k, l, to, srgb, mut part) }
+        return true
+    }
+    let line = std.sync.Mutex.new(Line { z: blood_zstd.new_decoder(), bytes: std.Vec.zeroed_u8(size + 64), at: blood_zstd.Position {}, good: true, ready: Vec.new<Vec<u8>>() })
+    std.tasks.par_for_chunks_mut(mut out, out.len() / down * rows) { i, mut part =>
+        let own = next_piece(line, data, size, i, rows * row)
+        if own.len() > 0 { rows_of(own, k, l, to, srgb, mut part) }
+    }
+    let done = std.sync.Mutex.into_inner(move line)
+    // the rest of the stream, with its checksum
+    done.good && blood_zstd.decompress_step(mut done.z, data, mut done.bytes, size, 0xffffffffffffffff, mut done.at) && done.at.written == size
+}
+priv fn rows_in(row: u64) -> u64 { std.num.max(PIECE / row, 1) }
+
+/// Some rows of blocks of a level
+@overflow(wrap)
+priv fn rows_of(from: [u8], k: Header, l: u64, to: u32, srgb: bool, mut out: [u8]) {
+    if k.kind == UASTC {
+        let n = from.len() / 16
+        if to == ASTC { uastc_to_astc(from, 0, n, mut out, 0) } else if to == BC7 { uastc_to_bc7(from, 0, n, srgb, k.alpha, mut out, 0) }
+        else { let across = (side(k.width, l) + 3) / 4; uastc_to_rgba(from, 0, across, n / across, srgb, mut out, 0) }
+    } else if k.kind == ASTC_HDR && to == BC6H { astc_to_bc6h(from, from.len() / 16, mut out, 0) }
+    else { let across = (side(k.width, l) + 3) / 4; hdr_level(from, k.kind, side(k.width, l), from.len() / 16 / across * 4, 1, to, mut out, 0) }
+}
+
+priv fn next_piece(line: std.sync.Mutex<Line>, data: [u8], size: u64, i: u64, n: u64) -> Vec<u8> { line.with { mut a => a.take(data, size, i, n) } }
+/// A level on its way out of Zstandard. ready: the pieces that are done, empty once someone has taken them
+priv struct Line { z: blood_zstd.Decoder, bytes: Vec<u8>, at: blood_zstd.Position, good: bool, ready: Vec<Vec<u8>> }
+/// Piece `i` with `n` bytes, the last one with fewer. Nothing if the data is damaged
+@overflow(wrap)
+priv fn Line.take(mut a: Line, data: [u8], size: u64, i: u64, n: u64) -> Vec<u8> {
+    while a.good && a.ready.len() <= i {
+        let from = a.ready.len() * n
+        let end = std.num.min(from + n, size)
+        a.good = blood_zstd.decompress_step(mut a.z, data, mut a.bytes, size, end, mut a.at) && a.at.written >= end
+        if a.good { a.ready.push(a.bytes[from..end].to_vec()) }
+    }
+    if i < a.ready.len() { std.mem.take(mut a.ready[i]) } else { [] }
+}
+
+priv fn next_rows(rows: std.sync.Mutex<Rows>, d: [u8], k: Book, from: u64, to: u64) -> Vec<u32> { rows.with { mut r => r.take(d, k, from, to) } }
+priv fn any_memo(all: std.sync.Mutex<Vec<Memo>>) -> Option<Memo> { all.with { mut m => m.try_pop() } }
+priv fn keep_memo(all: std.sync.Mutex<Vec<Memo>>, mut own: Vec<Memo>) { all.with { mut m => m.append_move(std.mem.take(mut own)) } }
+/// Blocks of an ETC1S picture on their way out of the bit stream
+priv struct Rows { s: Slice, blocks: Vec<u32>, done: u64, good: bool }
+/// The blocks of rows `from..to`
+@overflow(wrap)
+priv fn Rows.take(mut r: Rows, d: [u8], k: Book, from: u64, to: u64) -> Vec<u32> {
+    if r.good && r.done < to { r.good = r.s.rows(d, k, r.done, to, mut r.blocks); r.done = to }
+    if r.good { r.blocks[from * r.s.across..to * r.s.across].to_vec() } else { [] }
+}
+
+@overflow(wrap)
+priv fn one_picture(d: [u8], k: Header, s: Shelf, l: u64, f: u64, to: u32, mut out: [u8]) -> bool needs { std.tasks.Tasks } {
+    let across = (side(k.width, l) + 3) / 4
+    let down = (side(k.height, l) + 3) / 4
+    let one = match s.picture(d, k, l, f, false) { .Some(x) => x, .None => { return false } }
+    let two = if k.second == ONE { one } else { match s.picture(d, k, l, f, true) { .Some(x) => x, .None => { return false } } }
+    let first = std.sync.Mutex.new(Rows { s: Slice.new(s.book, across), blocks: Vec.filled(across * down, 0u32), done: 0, good: true })
+    let second = std.sync.Mutex.new(Rows { s: Slice.new(s.book, across), blocks: Vec.filled(if k.second == ONE { 0 } else { across * down }, 0u32), done: 0, good: true })
+    // what one thread found out helps the next one
+    let memos = std.sync.Mutex.new(Vec.new<Memo>())
+    let rows = std.num.max(8192 / across, 1)
+    std.tasks.par_for_chunks_mut(mut out, out.len() / down * rows) { i, mut part =>
+        let (from, end) = (i * rows, std.num.min((i + 1) * rows, down))
+        let blocks = next_rows(first, one, s.book, from, end)
+        let other: Vec<u32> = if k.second == ONE { [] } else { next_rows(second, two, s.book, from, end) }
+        if blocks.len() > 0 && (k.second == ONE || other.len() > 0) {
+            let memo: Vec<Memo> = [any_memo(memos) ?? Memo.of(s.book, k.second, to)]
+            etc1s_to(s.book, s.looks, mut memo[0], blocks, other, k.second, across, to, mut part, 0)
+            keep_memo(memos, mut memo)
+        }
+    }
+    let (a, b) = (std.sync.Mutex.into_inner(move first), std.sync.Mutex.into_inner(move second))
+    let _ = std.sync.Mutex.into_inner(move memos)
+    a.good && b.good
+}
+
+/// Like `convert_environment`, with several cores. The result is the same
+@overflow(wrap)
+pub fn convert_environment_parallel(d: [u8], layout: u32, to: u32, mut out: [u8]) -> u32 needs { std.tasks.Tasks } {
+    let k = EMPTY_HEADER
+    let state = environment_for(d, layout, to, out.len(), mut k)
+    if state != OK { return state }
+    let s = match sky_from(d, k) { .Some(x) => x, .None => { return DAMAGED } }
+    let side = s.side
+    let plain = new_plain()
+    let at: u64 = 0
+    for l in 0..(if layout == CUBE_ATLAS { 1u64 } else { environment_level_count(side) }) {
+        let (w, h) = environment_level_size(side, layout, l)
+        if !moved_level(d, k, layout, to, l, mut plain) { return DAMAGED }
+        let size = level_bytes(w, h, layout, to)
+        let down = (h + 3) / 4
+        // rows of blocks for a thread. All of a level that isn't as high as its rows of blocks
+        let rows = if h & 3 != 0 { down } else { std.num.max(down / 64, 1) }
+        let from = plain.bytes.view_of()
+        std.tasks.par_for_chunks_mut(mut out[at..at + size], size / down * rows) { i, mut part => s.draw_level(k, layout, to, l, from, i * rows, std.num.min((i + 1) * rows, down), mut part) }
+        at += size
+    }
+    OK
+}
+
+/// `read_sky` with several cores
+@overflow(wrap)
+priv fn sky_from(d: [u8], k: Header) -> Option<Sky> needs { std.tasks.Tasks } {
+    if environment_layout(k) == CUBE_ATLAS { return read_sky(d, k) }
+    let s = empty_sky(k)
+    let plain = new_plain()
+    for l in 0..s.levels.len() {
+        if !file_level(d, k, l, mut plain) { return .None }
+        let q = s.levels[l]
+        let w = q.n + 2
+        let from = plain.bytes.view_of()
+        std.tasks.par_for_chunks_mut(mut s.p[q.at * 4..(q.at + 6 * w * w) * 4], w * w * 4) { f, mut part => fill(from, k.kind, q.n, 0, f * q.n, q.n, false, mut part, w + 1, w) }
+        s.border(l)
+    }
+    .Some(move s)
+}

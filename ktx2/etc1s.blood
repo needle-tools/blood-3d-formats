@@ -205,23 +205,34 @@ priv fn pieces(d: [u8], mut b: Bits, n: u64) -> u64 {
 }
 
 /// One picture of `across` x `down` blocks: for each, the number of its color | that of its pattern << 16
-@overflow(wrap)
 fn read_blocks(d: [u8], k: Book, across: u64, down: u64, mut out: [u32]) -> bool {
     if out.len() < across * down { return false }
-    let b = Bits { p: 0 }
+    let s = Slice.new(k, across)
+    s.rows(d, k, 0, down, mut out)
+}
+
+/// What the next row of a picture needs to know. recent: the last patterns, those used often further in front
+struct Slice { b: Bits, across: u64, recent: Vec<u32>, rover: u64, below: Vec<u8>, last: u64, repeats: u64, run: u64, color: u64 }
+@overflow(wrap)
+fn Slice.new(k: Book, across: u64) -> Slice { Slice { b: Bits { p: 0 }, across, recent: Vec.filled(k.recent, 0u32), rover: k.recent / 2, below: Vec.filled(across / 2 + 1, 0u8), last: 0, repeats: 0, run: 0, color: 0 } }
+
+/// Reads the rows of blocks `from..to`. `out` has the whole picture
+@overflow(wrap)
+fn Slice.rows(mut t: Slice, d: [u8], k: Book, from: u64, to: u64, mut out: [u32]) -> bool {
+    let across = t.across
+    let b = Bits { p: t.b.p }
     let end = d.len() * 8
     let count = k.colors.len()
     let patterns = k.patterns.len()
-    // the last patterns, those used often further in front
-    let recent: Vec<u32> = Vec.filled(k.recent, 0u32)
-    let rover = k.recent / 2
-    let below: Vec<u8> = Vec.filled(across / 2 + 1, 0u8)
+    let recent = t.recent.view_of_mut()
+    let below = t.below.view_of_mut()
+    let rover = t.rover
     let bits: u64 = 0
-    let last: u64 = 0
-    let repeats: u64 = 0
-    let run: u64 = 0
-    let color: u64 = 0
-    for y in 0..down {
+    let last = t.last
+    let repeats = t.repeats
+    let run = t.run
+    let color = t.color
+    for y in from..to {
         let row = y * across
         for x in 0..across {
             // how the colors of two by two blocks are predicted
@@ -270,7 +281,66 @@ fn read_blocks(d: [u8], k: Book, across: u64, down: u64, mut out: [u32]) -> bool
         }
         if b.p > end { return false }
     }
+    t.b.p = b.p
+    t.rover = rover
+    t.last = last
+    t.repeats = repeats
+    t.run = run
+    t.color = color
     true
+}
+
+/// What the ways to write blocks look up. Made once for a file. rgba: the four pixels of each color. heads, turned: the halves of ETC2 blocks for each color and each pattern
+struct Looks { rgba: Vec<u32>, heads: Vec<u64>, turned: Vec<u64> }
+@overflow(wrap)
+fn Looks.of(k: Book, to: u32) -> Looks {
+    let r = Looks { rgba: [], heads: [], turned: [] }
+    if to == RGBA8 {
+        r.rgba = Vec.with_capacity<u32>(k.colors.len() * 4)
+        for i in 0..k.colors.len() {
+            let c = k.colors[i]
+            let row = (c >> 24).to_u64()
+            let red = four(c & 31, row)
+            let green = four((c >> 8) & 31, row)
+            let blue = four((c >> 16) & 31, row)
+            for j in 0..4 { r.rgba.push((red[j] | (green[j] << 8) | (blue[j] << 16)).to_u32()) }
+        }
+    } else if to != BC7 {
+        r.heads = Vec.with_capacity<u64>(k.colors.len())
+        for i in 0..k.colors.len() {
+            let c = k.colors[i].to_u64()
+            let row = c >> 24
+            r.heads.push(((c & 31) << 3) | (((c >> 8) & 31) << 11) | (((c >> 16) & 31) << 19) | (((row << 5) | (row << 2) | 2) << 24))
+        }
+        // the lower bits of the 16 pixels, then the upper ones; the bytes from the highest to the lowest
+        r.turned = Vec.with_capacity<u64>(k.patterns.len())
+        for i in 0..k.patterns.len() {
+            let s = k.patterns[i].to_u64()
+            let low = columns(s)
+            let high = columns(s >> 1)
+            // 0 1 2 3 are 11 10 00 01
+            r.turned.push(((((high ^ 0xffff) << 16) | ((low ^ high) ^ 0xffff)) << 32).swap_bytes() << 32)
+        }
+    }
+    r
+}
+
+/// What was found out about colors and patterns so far, for the blocks that follow. Entries that aren't known are 0. It only saves time: what a block becomes doesn't depend on it.
+/// known: for a color and a set of used values: the best line. lines, done: for a row, a set and a way, and all 32 values of a channel: the best line of that channel. alphas, wide: for blocks with alpha
+struct Memo { known: Vec<u64>, lines: Vec<u32>, done: [bool; 88], alphas: Vec<u64>, wide: Vec<u64> }
+@overflow(wrap)
+fn Memo.of(k: Book, second: u32, to: u32) -> Memo {
+    let n = k.colors.len()
+    let bc7 = to == BC7
+    let both = second == ALPHA
+    Memo { known: Vec.filled(if bc7 || both && to != RGBA8 { n * 16 } else { 0 }, 0u64), lines: Vec.filled(if bc7 && !both { 88 * 256 } else { 0 }, 0u32), done: [false; 88], alphas: Vec.filled(if bc7 && both { n * 16 } else { 0 }, 0u64), wide: Vec.filled(if bc7 && both { n * 32 } else { 0 }, 0u64) }
+}
+
+/// Blocks as format `to`. blocks: as from read_blocks. other: those of the second picture
+fn etc1s_to(k: Book, looks: Looks, mut memo: Memo, blocks: [u32], other: [u32], second: u32, across: u64, to: u32, mut out: [u8], at: u64) {
+    if to == RGBA8 { etc1s_to_rgba(k, looks.rgba, blocks, other, second, across, mut out, at) }
+    else if to == BC7 { etc1s_to_bc7(k, mut memo, blocks, other, second, mut out, at) }
+    else { etc1s_to_etc2(k, looks, mut memo, blocks, other, second, mut out, at) }
 }
 
 // ---- pixels
@@ -296,22 +366,20 @@ pub const ONE: u32 = 0
 pub const ALPHA: u32 = 1
 pub const GREEN: u32 = 2
 
-/// blocks: as from read_blocks. other: those of the second picture
 @overflow(wrap)
-fn etc1s_to_rgba(k: Book, blocks: [u32], other: [u32], second: u32, across: u64, down: u64, mut out: [u8], at: u64) {
-    // four pixels for each color
-    let table: Vec<u32> = Vec.with_capacity<u32>(k.colors.len() * 4)
-    for i in 0..k.colors.len() {
-        let c = k.colors[i]
-        let row = (c >> 24).to_u64()
-        let r = four(c & 31, row)
-        let g = four((c >> 8) & 31, row)
-        let b = four((c >> 16) & 31, row)
-        for j in 0..4 { table.push((r[j] | (g[j] << 8) | (b[j] << 16)).to_u32()) }
+priv fn etc1s_to_rgba(k: Book, table: [u32], blocks: [u32], other: [u32], second: u32, across: u64, mut out: [u8], at: u64) {
+    for y in 0..blocks.len() / across {
+        let i = y * across
+        etc1s_row_to_rgba(k, table, blocks[i..i + across], if second == ONE { other } else { other[i..i + across] }, second, mut out, at + i * 64)
     }
-    let pitch = across * 16
-    for i in 0..across * down {
-        let from = at + i / across * pitch * 4 + i % across * 16
+}
+/// One row of blocks. In a function of its own for the same reason as `row_to_rgba`
+@inline(never)
+@overflow(wrap)
+priv fn etc1s_row_to_rgba(k: Book, table: [u32], blocks: [u32], other: [u32], second: u32, mut out: [u8], at: u64) {
+    let pitch = blocks.len() * 16
+    for i in 0..blocks.len() {
+        let from = at + i * 16
         let e = (blocks[i] & 0xffff).to_u64() * 4
         let s = k.patterns[blocks[i] >> 16].to_u64()
         let v: [u32; 4] = [table[e], table[e + 1], table[e + 2], table[e + 3]]
@@ -433,28 +501,15 @@ priv fn with_picks(r: u64, v: [i32; 4]) -> u64 {
 
 /// Without a second picture 8 bytes per block: exactly the same pixels. With alpha 16, where only alpha may be off a little
 @overflow(wrap)
-fn etc1s_to_etc2(k: Book, blocks: [u32], other: [u32], second: u32, mut out: [u8], at: u64) {
-    let heads: Vec<u64> = Vec.with_capacity<u64>(k.colors.len())
-    for i in 0..k.colors.len() {
-        let c = k.colors[i].to_u64()
-        let row = c >> 24
-        heads.push(((c & 31) << 3) | (((c >> 8) & 31) << 11) | (((c >> 16) & 31) << 19) | (((row << 5) | (row << 2) | 2) << 24))
-    }
-    // the lower bits of the 16 pixels, then the upper ones; the bytes from the highest to the lowest
-    let turned: Vec<u64> = Vec.with_capacity<u64>(k.patterns.len())
-    for i in 0..k.patterns.len() {
-        let s = k.patterns[i].to_u64()
-        let low = columns(s)
-        let high = columns(s >> 1)
-        // 0 1 2 3 are 11 10 00 01
-        turned.push(((((high ^ 0xffff) << 16) | ((low ^ high) ^ 0xffff)) << 32).swap_bytes() << 32)
-    }
+priv fn etc1s_to_etc2(k: Book, looks: Looks, mut memo: Memo, blocks: [u32], other: [u32], second: u32, mut out: [u8], at: u64) {
+    let heads = looks.heads.view_of()
+    let turned = looks.turned.view_of()
     let n = blocks.len()
     if second != ALPHA {
         for i in 0..n { std.bytes.store_u64_le_slice(mut out, at + i * 8, heads[blocks[i] & 0xffff] | turned[blocks[i] >> 16]) }
         return
     }
-    let known: Vec<u64> = Vec.filled(k.colors.len() * 16, 0u64)
+    let known = memo.known.view_of_mut()
     for i in 0..n {
         let e = (other[i] & 0xffff).to_u64()
         let s = k.patterns[other[i] >> 16].to_u64()
@@ -599,20 +654,16 @@ priv fn quarters(used: u64, way: u64) -> u64 {
 
 /// A picture as BC7
 @overflow(wrap)
-fn etc1s_to_bc7(k: Book, blocks: [u32], other: [u32], second: u32, mut out: [u8], at: u64) {
-    // for a color and a set of used values: the best line. Known ones are not 0
-    let known: Vec<u64> = Vec.filled(k.colors.len() * 16, 0u64)
+priv fn etc1s_to_bc7(k: Book, mut memo: Memo, blocks: [u32], other: [u32], second: u32, mut out: [u8], at: u64) {
+    let known = memo.known.view_of_mut()
     if second != ALPHA {
-        // for a row, a set and a way, and all 32 values of a channel: the best line of that channel
-        let lines: Vec<u32> = Vec.filled(88 * 256, 0u32)
-        let done = [false; 88]
         for i in 0..blocks.len() {
             let e = (blocks[i] & 0xffff).to_u64()
             let s = k.patterns[blocks[i] >> 16].to_u64()
             let used = used_of(s)
             store_block(if (used & (used - 1)) == 0 { one_color(k.colors[e], used, 255) } else {
                 let r = known[e * 16 + used]
-                if r == 0 { r = best_line(k.colors[e], used, mut lines, mut done); known[e * 16 + used] = r }
+                if r == 0 { r = best_line(k.colors[e], used, mut memo.lines, mut memo.done); known[e * 16 + used] = r }
                 // 7 bits for each end of red, green and blue, then the places
                 let index = placed_wide(s, r >> 42)
                 let ends = r & 0x3ffffffffff
@@ -625,8 +676,8 @@ fn etc1s_to_bc7(k: Book, blocks: [u32], other: [u32], second: u32, mut out: [u8]
         }
         return
     }
-    let alphas: Vec<u64> = Vec.filled(k.colors.len() * 16, 0u64)
-    let wide: Vec<u64> = Vec.filled(k.colors.len() * 32, 0u64)
+    let alphas = memo.alphas.view_of_mut()
+    let wide = memo.wide.view_of_mut()
     for i in 0..blocks.len() {
         let e = (blocks[i] & 0xffff).to_u64()
         let s = k.patterns[blocks[i] >> 16].to_u64()

@@ -47,7 +47,7 @@ pub fn write(k: Header, levels: [Vec<u8>], shared: [u8]) -> Option<Vec<u8>> need
     if (k.scheme == 1) != (k.kind == ETC1S) || k.scheme > 2 || (k.faces != 1 && k.faces != 6) || (k.faces == 6 && k.width != k.height) || (k.srgb && s.vulkan[0] != 0 && s.vulkan[1] == 0) { return .None }
     if k.kind != ETC1S { for l in 0..k.levels { if levels[l].len() != level_len(k, l, k.kind) { return .None } } }
     let packed: Vec<Vec<u8>> = []
-    if k.scheme == 2 { for l in levels { packed.push(blood_zstd.compress(l)) } }
+    if k.scheme == 2 { packed = std.tasks.par_map_dynamic(levels, 1) { l => blood_zstd.compress(l) } }
 
     let out = std.bytes.Bytes.with_capacity(1024)
     out.push_bytes([0xabu8, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a])

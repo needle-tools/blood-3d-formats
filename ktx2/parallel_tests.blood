@@ -1,0 +1,86 @@
+namespace blood_ktx2.parallel_tests
+
+/// `n` bytes that look random, the same for the same `seed`. Some repeat, so that Zstandard finds something
+@overflow(wrap)
+priv fn noise(n: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let x = seed * 0x9e3779b97f4a7c15 + 12345
+    for i in 0..n {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        out.push(if i > 4096 && (x >> 40) & 3 != 0 { out[i - 4096] } else { (x >> 24 & 255).to_u8() })
+    }
+    out
+}
+priv fn file(kind: u32, w: u64, h: u64, count: u64, faces: u64, scheme: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let k = blood_ktx2.Header { width: w, height: h, levels: count, kind, second: 0, alpha: false, srgb: false, scheme, faces }
+    let levels: Vec<Vec<u8>> = []
+    for l in 0..count { levels.push(noise(blood_ktx2.level_len(k, l, kind), l + kind.to_u64())) }
+    blood_ktx2.write(k, levels, []) ?? []
+}
+/// Whether both ways to transcode a file give the same
+priv fn same(f: [u8], first: u64, to: u32) -> bool needs { std.tasks.Tasks } {
+    let k = blood_ktx2.EMPTY_HEADER
+    if blood_ktx2.read_header(f, mut k) != blood_ktx2.OK { let none: Vec<u8> = []; return blood_ktx2.transcode_parallel(f, first, 16, to, true, true, mut none) != blood_ktx2.OK }
+    let size: u64 = 0
+    for l in first..k.levels { size += blood_ktx2.level_len(k, l, to) }
+    let (a, b) = (Vec.filled(size + 5, 1u8), Vec.filled(size + 5, 1u8))
+    let (x, y) = (blood_ktx2.transcode(f, first, 16, to, true, true, mut a), blood_ktx2.transcode_parallel(f, first, 16, to, true, true, mut b))
+    x == y && (x != blood_ktx2.OK || a == b)
+}
+
+test "several cores transcode to the same bytes" { provide { std.tasks.PoolTasks } {
+    for scheme in [0u64, 2] { for (w, h, count, faces) in [(516u64, 260u64, 10u64, 1u64), (128, 128, 8, 6), (1024, 64, 1, 1), (4, 16384, 3, 1)] {
+        let f = file(blood_ktx2.UASTC, w, h, count, faces, scheme)
+        for to in [blood_ktx2.RGBA8, blood_ktx2.BC7, blood_ktx2.ASTC, blood_ktx2.ETC2] { assert same(f, 0, to) }
+        if count > 1 { assert same(f, 1, blood_ktx2.BC7) }
+        for kind in [blood_ktx2.ASTC_HDR, blood_ktx2.BC6H, blood_ktx2.BC6H_SIGNED, blood_ktx2.RGBA16F] {
+            let f = file(kind, w, h, std.num.min(count, 2), faces, scheme)
+            for to in [blood_ktx2.ASTC_HDR, blood_ktx2.BC6H, blood_ktx2.RGBA16F, blood_ktx2.RGB9E5] { assert same(f, 0, to) }
+        }
+    } }
+} }
+
+test "several cores refuse damaged files like one" { provide { std.tasks.PoolTasks } {
+    let f = file(blood_ktx2.UASTC, 256, 256, 9, 1, 2)
+    for i in 0..40u64 { assert same(f[0..f.len() * i / 40], 0, blood_ktx2.BC7) }
+    for i in 0..200u64 {
+        let at = if i < 100 { i * 3 } else { f.len() * (i - 100) / 100 }
+        let was = f[at]
+        f[at] = was ^ 0x35u8
+        assert same(f, 0, blood_ktx2.BC7)
+        f[at] = was
+    }
+} }
+
+test "several cores convert environments to the same bytes" { provide { std.tasks.PoolTasks } {
+    for kind in [blood_ktx2.RGBA16F, blood_ktx2.ASTC_HDR, blood_ktx2.BC6H] { for scheme in [0u64, 2] {
+        let cube = file(kind, 32, 32, 3, 6, scheme)
+        for f in [cube.clone(), file(kind, 336, 128, 1, 1, scheme)] { for layout in [blood_ktx2.CUBE_MAP, blood_ktx2.FACE_COLUMN, blood_ktx2.CUBE_ATLAS] { for to in [blood_ktx2.ASTC_HDR, blood_ktx2.BC6H, blood_ktx2.RGBA16F, blood_ktx2.RGB9E5] {
+            let n = blood_ktx2.environment_len(32, layout, to)
+            let (a, b) = (Vec.filled(n, 1u8), Vec.filled(n, 2u8))
+            assert blood_ktx2.convert_environment(f, layout, to, mut a) == blood_ktx2.OK
+            assert blood_ktx2.convert_environment_parallel(f, layout, to, mut b) == blood_ktx2.OK
+            assert a == b
+        } } }
+        let out = Vec.filled(blood_ktx2.environment_len(32, 0, blood_ktx2.RGB9E5), 0u8)
+        for i in 0..20u64 { assert blood_ktx2.convert_environment_parallel(cube[0..cube.len() * i / 20], 0, blood_ktx2.RGB9E5, mut out) != blood_ktx2.OK }
+    } }
+} }
+
+test "an environment in half floats keeps its pixels" { provide { std.tasks.PoolTasks } {
+    let k = blood_ktx2.Header { width: 16, height: 16, levels: 2, kind: blood_ktx2.RGBA16F, second: 0, alpha: false, srgb: false, scheme: 0, faces: 6 }
+    let levels: Vec<Vec<u8>> = []
+    let all: Vec<u8> = []
+    for l in 0..2u64 {
+        let one: Vec<u8> = []
+        for i in 0..blood_ktx2.level_len(k, l, k.kind) / 8 { for v in [0x3800 + i % 512, 0x3400 + i % 777, 0x3000 + i % 99, 0x3c00] { one.push((v & 255).to_u8()); one.push((v >> 8).to_u8()) } }
+        all.append_copy(one)
+        levels.push(move one)
+    }
+    let f = blood_ktx2.write(k, levels, []) ?? []
+    let out = Vec.filled(all.len(), 0u8)
+    assert blood_ktx2.convert_environment(f, blood_ktx2.CUBE_MAP, blood_ktx2.RGBA16F, mut out) == blood_ktx2.OK
+    assert out == all
+} }
