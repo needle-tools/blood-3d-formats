@@ -1,6 +1,6 @@
 # Changelog
 
-## 2026-12-31 – Edit, validate and compress whole glTF files
+## 0.1.0 – 2026-12-31 – Edit, validate and compress whole glTF files
 
 ### Added
 
