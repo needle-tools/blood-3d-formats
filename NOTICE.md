@@ -74,3 +74,21 @@
 > any patent rights granted to you under this License for this implementation
 > of DreamWorks Lossy Compression shall terminate as of the date such litigation
 > is filed.
+- **AV1 Bitstream & Decoding Process Specification**, Copyright 2018, The Alliance for Open Media. `avif/` is written from it, without the source of any other codec. `avif/tables.py` takes the numbers in `avif/tables.blood` out of its text, and `avif/steps.blood` and `avif/forward_steps.blood` are made from the steps that it lists for the transforms. The patents that AV1 needs come with a license of their own, [avif/PATENTS.md](avif/PATENTS.md), which has to go with every program that contains this package. The specification says:
+
+> Copyright 2018, The Alliance for Open Media
+>
+> Licensing information is available at <http://aomedia.org/license/>
+>
+> The MATERIALS ARE PROVIDED "AS IS." The Alliance for Open Media, its members,
+> and its contributors expressly disclaim any warranties (express, implied, or
+> otherwise), including implied warranties of merchantability, non-infringement,
+> fitness for a particular purpose, or title, related to the materials. The
+> entire risk as to implementing or otherwise using the materials is assumed by
+> the implementer and user. IN NO EVENT WILL THE ALLIANCE FOR OPEN MEDIA, ITS
+> MEMBERS, OR CONTRIBUTORS BE LIABLE TO ANY OTHER PARTY FOR LOST PROFITS OR ANY
+> FORM OF INDIRECT, SPECIAL, INCIDENTAL, OR CONSEQUENTIAL DAMAGES OF ANY
+> CHARACTER FROM ANY CAUSES OF ACTION OF ANY KIND WITH RESPECT TO THIS
+> DELIVERABLE OR ITS GOVERNING AGREEMENT, WHETHER BASED ON BREACH OF CONTRACT,
+> TORT (INCLUDING NEGLIGENCE), OR OTHERWISE, AND WHETHER OR NOT THE OTHER MEMBER
+> HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

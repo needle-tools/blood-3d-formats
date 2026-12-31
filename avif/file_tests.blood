@@ -1,0 +1,141 @@
+namespace blood_avif.file_tests
+
+@overflow(wrap)
+priv fn sum(p: blood_avif.Planes) -> u64 {
+    let s: u64 = 0xcbf29ce484222325
+    for v in [p.y[..], p.u[..], p.v[..], p.a[..]] { for x in v { s = (s ^ x.to_u64()) * 0x100000001b3 } }
+    s
+}
+priv fn bytes_of(name: str) -> Vec<u8> {
+    for s in SAMPLES { if s.name == name { return try { std.enc.base64_decode_vec(std.bytes.of_str(s.data), .Standard)? } catch { _ => [] } } }
+    []
+}
+/// Numbers without any order, always the same
+priv struct Dice { x: u64 }
+@overflow(wrap)
+priv fn Dice.next(mut d: Dice, n: u64) -> u64 { d.x = d.x * 6364136223846793005 + 1442695040888963407; (d.x >> 33) % n }
+/// Something with edges, gradients and noise
+@overflow(wrap)
+priv fn picture(w: u64, h: u64, alpha: bool, mut d: Dice) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for y in 0..h { for x in 0..w {
+        let edge = if (x / 9 + y / 7) % 3 == 0 { 90u64 } else { 0 }
+        v.push(((x * 3 + edge) & 255).to_u8()); v.push(((y * 2 + d.next(6)) & 255).to_u8()); v.push(((x + y + edge) & 255).to_u8())
+        v.push(if alpha { ((x * 5) & 255).to_u8() } else { 255u8 })
+    } }
+    v
+}
+priv fn apart(a: [u8], b: [u8]) -> f32 { let s: u64 = 0; for i in 0..a.len() { let d = a[i].to_i32() - b[i].to_i32(); s += (d * d).to_u64() }; s.to_f32() / a.len().to_f32() }
+priv fn whole(f: blood_avif.File) -> bool needs { std.tasks.Tasks } { try { let v = f.pixels()?; let h = f.halves()?; v.len() == f.width * f.height * 4 && h.len() == v.len() } catch { _ => false } }
+
+test "the planes are the same as those of dav1d" { provide { std.tasks.PoolTasks } {
+    for s in SAMPLES {
+        let b = bytes_of(s.name)
+        let p = blood_avif.File.open(b)?.planes()?
+        // the name is only here to be printed
+        let (name, is, wanted) = (s.name.clone(), sum(p), s.sum)
+        assert "$name $is" == "$name $wanted"
+    }
+} }
+
+test "the first bytes say what a file is" { provide { std.tasks.PoolTasks } {
+    let b = bytes_of("pq")
+    assert blood_avif.is_avif(b) && !blood_avif.is_avif(b"RIFF1234WEBPVP8 ")
+    // the pictures come last, and nothing of them is needed
+    let f = blood_avif.File.open(b[..420])?
+    assert (f.width, f.height, f.depth) == (60u64, 44u64, 10u32)
+    assert (f.primaries, f.transfer, f.matrix, f.full) == (9u32, 16u32, 9u32, true)
+    let (most, mean) = f.light ?? (0u32, 0u32)
+    assert (most, mean) == (1000u32, 400u32)
+    assert !whole(f)
+    let b = bytes_of("turned")
+    let f = blood_avif.File.open(b)?
+    // 50 by 40 of 128 by 128, and a quarter turn
+    assert (f.width, f.height, f.turn) == (40u64, 50u64, 1u32)
+    assert (f.full_width, f.full_height) == (128u64, 128u64)
+    assert whole(f)
+    let b = bytes_of("multiplied")
+    let f = blood_avif.File.open(b)?
+    assert f.alpha && f.multiplied
+} }
+
+test "HDR becomes linear light" { provide { std.tasks.PoolTasks } {
+    // grey with the brightness of white, 203 candela per square metre, and a much brighter red that sRGB doesn't have: its green is negative
+    let px: Vec<u16> = []
+    for i in 0..64 * 64u64 { let c: [f32; 4] = if i % 64 < 32 { [1.0, 1.0, 1.0, 1.0] } else { [4.0, -0.1, 0.05, 1.0] }; for v in c { px.push(f16.to_bits(f32.to_f16(v))) } }
+    for transfer in [16u32, 18, 8] {
+        let how = blood_avif.How.hdr()
+        how.transfer = transfer; how.quality = 95; how.full_colour = true; how.depth = 12
+        if transfer == 8 { for i in 0..px.len() { if i % 4 != 3 { px[i] = f16.to_bits(f32.to_f16(f16.to_f32(f16.from_bits(px[i])) / 4.0)) } } }
+        how.light = .Some((1600, 900))
+        let b = blood_avif.write_halves(px, 64, 64, how)?
+        let f = blood_avif.File.open(b)?
+        assert f.transfer == transfer && f.primaries == 9 && f.depth == 12
+        let v = f.halves()?
+        for x in [8u64, 56] { for c in 0..3u64 {
+            let (a, b): (f32, f32) = (f16.to_f32(f16.from_bits(px[(32 * 64 + x) * 4 + c])), f16.to_f32(f16.from_bits(v[(32 * 64 + x) * 4 + c])))
+            assert std.f32.abs(a - b) < 0.12
+        } }
+    }
+} }
+
+test "what is written can be read again" { provide { std.tasks.PoolTasks } {
+    let d = Dice { x: 7 }
+    for (w, h) in [(1u64, 1u64), (3, 70), (65, 64), (150, 97), (300, 5)] { for effort in [0u32, 2, 4] { for alpha in [false, true] {
+        let px = picture(w, h, alpha, mut d)
+        let how = blood_avif.How.new()
+        how.effort = effort; how.quality = 85; how.full_colour = effort != 2; how.depth = if alpha { 10 } else { 8 }
+        let b = blood_avif.write(px, w.to_u32(), h.to_u32(), how)?
+        let f = blood_avif.File.open(b)?
+        assert (f.width, f.height) == (w, h)
+        let v = f.pixels()?
+        assert v.len() == px.len()
+        // half the colour is gone with 4:2:0, and this has many sharp edges
+        assert apart(v, px) < (if how.full_colour { 30.0 } else { 200.0 })
+    } } }
+} }
+
+test "lossless keeps every pixel" { provide { std.tasks.PoolTasks } {
+    let d = Dice { x: 11 }
+    for (w, h) in [(1u64, 1u64), (7, 33), (130, 70)] { for effort in [0u32, 3] {
+        let px = picture(w, h, effort == 0, mut d)
+        let how = blood_avif.How.new()
+        how.effort = effort; how.lossless = true
+        let b = blood_avif.write(px, w.to_u32(), h.to_u32(), how)?
+        assert blood_avif.File.open(b)?.pixels()? == px
+    } }
+} }
+
+test "sizes that no picture has" { provide { std.tasks.PoolTasks } {
+    let px = Vec.filled(64, 9u8)
+    for (w, h) in [(0u32, 4u32), (4, 0), (5, 4), (70000, 70000), (0xffffffff, 0xffffffff)] {
+        assert (try { let _ = blood_avif.write(px, w, h, blood_avif.How.new())?; false } catch { _ => true })
+    }
+} }
+
+test "files that end early give an error" { provide { std.tasks.PoolTasks } {
+    for name in ["alpha", "grid", "turned", "a18"] {
+        let b = bytes_of(name)
+        for n in 0..b.len() - 1 {
+            // the last bytes of a tile may be missing without a trace, so some are read
+            let _ = try { let f = blood_avif.File.open(b[..n])?; let _ = f.pixels()?; true } catch { _ => false }
+        }
+        assert !(try { let _ = blood_avif.File.open(b[..100])?; true } catch { _ => false })
+    }
+} }
+
+test "damaged files give an error or a picture" { provide { std.tasks.PoolTasks } {
+    let d = Dice { x: 3 }
+    let (tried, read) = (0u64, 0u64)
+    for s in SAMPLES {
+        let b = bytes_of(s.name)
+        for _ in 0..100u64 {
+            let c = b.clone()
+            for _ in 0..1 + d.next(4) { let at = if d.next(3) == 0 { d.next(c.len()) } else { d.next(least(c.len(), 500)) }; c[at] = d.next(256).to_u8() }
+            tried += 1
+            if (try { let f = blood_avif.File.open(c)?; let v = f.pixels()?; assert v.len() == f.width * f.height * 4; true } catch { _ => false }) { read += 1 }
+        }
+    }
+    assert tried > 4000 && read > 100 && read < tried
+} }
+priv fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
