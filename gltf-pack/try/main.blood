@@ -1,7 +1,7 @@
-/// blood run gltf.try.main -- copy|prune|join|resample|all IN OUT [IN OUT]...
-namespace gltf.try
+/// blood run gltf_pack.try.main -- copy|prune|join|resample|all|draco|meshopt|unpack IN OUT [IN OUT]...
+namespace gltf_pack.try
 
-priv fn run(how: str, from: str, to: str) -> str needs { std.sys.Host } fails { gltf.Bad, gltf.Unknown, std.sys.IoError } {
+priv fn run(how: str, from: str, to: str) -> str needs { std.sys.Host, std.tasks.Tasks } fails { gltf.Bad, gltf.Unknown, gltf_pack.Bad, std.sys.IoError } {
     let file = std.sys.Fs.read(from)?
     // files next to a .gltf, by the addresses in it
     let sides: Vec<gltf.Side> = []
@@ -20,6 +20,7 @@ priv fn run(how: str, from: str, to: str) -> str needs { std.sys.Host } fails { 
     if all || how == "resample" { g.resample(0.00001) }
     if all || how == "join" { g.join([])? }
     if all || how == "prune" { g.prune(gltf.KINDS, [])? }
+    if how == "unpack" { gltf_pack.unpack(mut g)? } else if how == "draco" { gltf_pack.pack(mut g, gltf_pack.How {})? } else if how == "meshopt" { gltf_pack.pack(mut g, gltf_pack.How { meshes: .Some(gltf_pack.Codec.Meshopt) })? }
     let out = g.glb()
     std.sys.Fs.write(to, out)?
     let text = "${file.len()} -> ${out.len()}"
@@ -30,12 +31,12 @@ priv fn run(how: str, from: str, to: str) -> str needs { std.sys.Host } fails { 
 fn main() -> u8 needs { std.sys.Host } {
     let a = std.os.args()
     let at = 0u64
-    while at < a.len() && !["copy", "prune", "join", "resample", "all"].to_vec().contains(a[at]) { at += 1 }
-    if a.len() < at + 3 { std.sys.Stdio.eprintln("copy|prune|join|resample|all IN OUT [IN OUT]..."); return 2u8 }
+    while at < a.len() && !["copy", "prune", "join", "resample", "all", "draco", "meshopt", "unpack"].to_vec().contains(a[at]) { at += 1 }
+    if a.len() < at + 3 { std.sys.Stdio.eprintln("copy|prune|join|resample|all|draco|meshopt|unpack IN OUT [IN OUT]..."); return 2u8 }
     let bad = 0u8
     let i = at + 1
     while i + 1 < a.len() {
-        let text = try { run(a[at], a[i], a[i + 1])? } catch { gltf.Bad { why } => { bad = 1; why }, gltf.Unknown { names } => { bad = 1; "unknown extensions: ${std.json.encode(names)}" }, _ => { bad = 1; "a file can't be read or written" } }
+        let text = provide { std.tasks.PoolTasks } { try { run(a[at], a[i], a[i + 1])? } catch { gltf.Bad { why } => { bad = 1; why }, gltf_pack.Bad { why } => { bad = 1; why }, gltf.Unknown { names } => { bad = 1; "unknown extensions: ${std.json.encode(names)}" }, _ => { bad = 1; "a file can't be read or written" } } }
         std.sys.Stdio.eprintln("${a[i]}: $text")
         i += 2
     }

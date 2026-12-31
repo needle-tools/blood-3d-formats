@@ -213,6 +213,16 @@ pub fn Gltf.parts(g: Gltf) -> (str, Vec<u8>) {
     }
     (d.json(), std.bytes.Bytes.into_vec(move body))
 }
+/// Puts an extension into the lists of those that the file uses and, if `required`, needs
+pub fn Gltf.declare(mut g: Gltf, name: str, required: bool) {
+    if !g.extensions_used.contains(name) { g.extensions_used.push(name.clone()) }
+    if required && !g.extensions_required.contains(name) { g.extensions_required.push(name.clone()) }
+}
+/// Takes an extension out of these lists
+pub fn Gltf.forget(mut g: Gltf, name: str) {
+    g.extensions_used = [x.clone() for x in g.extensions_used if x != name]
+    g.extensions_required = [x.clone() for x in g.extensions_required if x != name]
+}
 /// The model as a GLB
 pub fn Gltf.glb(g: Gltf) -> Vec<u8> { let (json, bin) = g.parts(); joined(json, bin) }
 /// The model as a .gltf and the file with its data, whose address will be `uri`

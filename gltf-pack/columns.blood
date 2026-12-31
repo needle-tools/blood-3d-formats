@@ -1,0 +1,90 @@
+namespace gltf_pack
+
+// Accessors as lists of numbers
+
+priv const NONE: u32 = 0xffffffff
+/// The type of an accessor with this many numbers in an element
+priv fn shape_of(size: u64) -> gltf.ElementType { if size == 1 { .Scalar } else if size == 2 { .Vec2 } else if size == 3 { .Vec3 } else { .Vec4 } }
+
+/// An attribute, `size` numbers for each vertex, as floats or as whole numbers
+priv struct Column { size: u64, reals: Vec<f32>, wholes: Vec<i32>, role: blood_draco.Role, component: gltf.ComponentType, normalized: bool }
+priv fn role_of(name: str) -> blood_draco.Role {
+    if name == "POSITION" { .Position } else if name == "NORMAL" { .Normal } else if name.starts_with("COLOR_") { .Color } else if name.starts_with("TEXCOORD_") { .TexCoord } else { .Generic }
+}
+
+/// The values of an accessor
+@overflow(wrap)
+priv fn column_of(g: gltf.Gltf, id: gltf.AccessorId, role: blood_draco.Role) -> Option<(Column, u64)> {
+    let .Some(d) = g.raw(id) else { return .None }
+    let a: view gltf.Accessor = g.accessors[id.at]
+    let size = a.kind.parts()
+    if size > 4 || a.kind is .Mat2 { return .None }
+    let c = Column { size, reals: [], wholes: [], role, component: a.component_type, normalized: a.normalized }
+    if a.component_type is .F32 { let v = g.reals(id) ?? []; for x in v { if x - x != 0.0 { return .None } }; c.reals = move v; return .Some((move c, a.count)) }
+    let n = d.len() / a.component_type.size()
+    c.wholes = Vec.with_capacity<i32>(n)
+    for i in 0..n { c.wholes.push(match a.component_type {
+        .U8 => d[i].to_i32(), .I8 => (d[i].to_i32() ^ 128) - 128, .U16 => std.bytes.load_u16_le(d, i * 2).to_i32(), .I16 => (std.bytes.load_u16_le(d, i * 2).to_i32() ^ 32768) - 32768, _ => std.bytes.load_u32_le(d, i * 4).to_i32()
+    }) }
+    .Some((move c, a.count))
+}
+
+/// Keep one of the vertices that are the same in every bit, in the order triangles first meet them.
+@overflow(wrap)
+priv fn weld(mut columns: Vec<Column>, mut indices: Vec<u32>, count: u64) -> u64 {
+    let slots: u64 = 16
+    while slots < count * 2 { slots *= 2 }
+    let table: Vec<u32> = Vec.filled(slots, NONE)
+    let name: Vec<u32> = Vec.filled(count, NONE)
+    let kept: Vec<u32> = Vec.with_capacity<u32>(count)
+    for i in 0..indices.len() {
+        let v = indices[i].to_u64()
+        if name[v] == NONE {
+            let h: u64 = 0x9e3779b97f4a7c15
+            for c in columns { for k in v * c.size..v * c.size + c.size {
+                let bits = if c.reals.len() > 0 { c.reals[k].to_bits() } else { c.wholes[k].to_u32() }
+                h = (h ^ bits.to_u64()) * 0xd6e8feb86659fd93
+                h = h ^ (h >> 32)
+            } }
+            let slot = h & (slots - 1)
+            while table[slot] != NONE && !same_row(columns, kept[table[slot].to_u64()].to_u64(), v) { slot = (slot + 1) & (slots - 1) }
+            if table[slot] == NONE { table[slot] = kept.len().to_u32(); kept.push(v.to_u32()) }
+            name[v] = table[slot]
+        }
+        indices[i] = name[v]
+    }
+    for c in 0..columns.len() {
+        let size = columns[c].size
+        if columns[c].reals.len() > 0 {
+            let now: Vec<f32> = Vec.with_capacity<f32>(kept.len() * size)
+            for v in kept { for k in 0..size { now.push(columns[c].reals[v.to_u64() * size + k]) } }
+            columns[c].reals = move now
+        } else {
+            let now: Vec<i32> = Vec.with_capacity<i32>(kept.len() * size)
+            for v in kept { for k in 0..size { now.push(columns[c].wholes[v.to_u64() * size + k]) } }
+            columns[c].wholes = move now
+        }
+    }
+    kept.len()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn same_row(columns: Vec<Column>, a: u64, b: u64) -> bool {
+    for c in columns { for k in 0..c.size {
+        if c.reals.len() > 0 { if c.reals[a * c.size + k].to_bits() != c.reals[b * c.size + k].to_bits() { return false } }
+        else if c.wholes[a * c.size + k] != c.wholes[b * c.size + k] { return false }
+    } }
+    true
+}
+
+/// The least and greatest of each number, for the vertices in `order`
+priv fn limits_of(c: Column, order: Vec<u32>) -> (Vec<f64>, Vec<f64>) {
+    let (low, high): (Vec<f64>, Vec<f64>) = (Vec.filled(c.size, f64.INFINITY), Vec.filled(c.size, 0.0 - f64.INFINITY))
+    for o in order { for k in 0..c.size {
+        let x = if c.reals.len() > 0 { c.reals[o.to_u64() * c.size + k].to_f64() } else { c.wholes[o.to_u64() * c.size + k].to_f64() }
+        if x < low[k] { low[k] = x }
+        if x > high[k] { high[k] = x }
+    } }
+    (low, high)
+}

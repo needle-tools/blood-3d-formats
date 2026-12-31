@@ -1,0 +1,9 @@
+/// `gltf_pack`: packs the meshes, animations and pictures of glTF files, and unpacks them again.
+Package {
+    name: "gltf_pack"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "gltf" }, Dep { name: "blood_draco" }, Dep { name: "blood_meshopt" }]
+}

@@ -9,9 +9,6 @@ priv fn column(t: ElementType, size: u64) -> (u64, u64) { let n: u64 = match t {
 /// How many bytes an element has
 pub fn Accessor.element(a: Accessor) -> u64 { let (n, bytes) = column(a.kind, a.component_type.size()); if n == 0 { 0 } else { a.kind.parts() / n * bytes } }
 
-/// Without a buffer view, an accessor is all zeros. More than this isn't made from nothing
-priv const MOST: u64 = 67108864
-
 /// The bytes of a buffer view. None if it lies outside of the data, or if it's packed
 pub fn Gltf.view(g: Gltf, id: BufferViewId) -> Option<[u8]> from { g } {
     if id.at >= g.buffer_views.len() { return .None }
@@ -35,7 +32,9 @@ pub fn Gltf.raw(g: Gltf, id: AccessorId) -> Option<Vec<u8>> {
         if stride < each || a.byte_offset > d.len() || d.len() - a.byte_offset < each || (d.len() - a.byte_offset - each) / stride < a.count - 1 { return .None }
         if stride == each { out = d[a.byte_offset..a.byte_offset + a.count * each].to_vec() }
         else { out = Vec.with_capacity(a.count * each); for i in 0..a.count { let p = a.byte_offset + i * stride; for k in 0..each { out.push(d[p + k]) } } }
-    } else { if a.count > MOST / each { return .None }; out = Vec.filled(a.count * each, 0u8) }
+    } else {
+        // a small file can't ask for any number of zeros
+        if a.count > (g.bin.len() + 65536) * 64 / each { return .None }; out = Vec.filled(a.count * each, 0u8) }
     if a.sparse is .Some(s) {
         let size = s.indices.component_type.size()
         let (.Some(at), .Some(new)) = (g.view(s.indices.buffer_view), g.view(s.values.buffer_view)) else { return .None }

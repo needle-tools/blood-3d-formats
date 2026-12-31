@@ -1,0 +1,92 @@
+namespace gltf_pack.pack_tests
+
+priv const PNG: [u8; 16] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0, 0, 0, 0, 0]
+priv const AVIF: [u8; 24] = [0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x69, 0x66, 0x31, 0, 0, 0, 0, 0x61, 0x76, 0x69, 0x66, 0x6d, 0x69, 0x61, 0x66]
+priv const WEBP: [u8; 16] = [0x52, 0x49, 0x46, 0x46, 8, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0, 0, 0, 0]
+priv const KTX2: [u8; 16] = [0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]
+
+/// A sheet of 12 * 12 squares as a .gltf with its buffer in another file. Two parts share everything, the third has a target. One rotation goes through 40 keys, and there is
+/// a view that nothing uses.
+priv fn sheet() -> (str, Vec<u8>) {
+    let b = std.bytes.Bytes.with_capacity(16384)
+    let n: u64 = 169
+    for y in 0..13u64 { for x in 0..13u64 { for v in [x.to_f32(), std.f32.sin(x.to_f32()), y.to_f32()] { b.push_u32_le(v.to_bits()) } } }
+    for _ in 0..n { for v in [0.0f32, 1.0, 0.0] { b.push_u32_le(v.to_bits()) } }
+    let indices = b.len()
+    for y in 0..12u32 { for x in 0..12u32 { let a = y * 13 + x; for v in [a, a + 13, a + 1, a + 1, a + 13, a + 14] { b.push_u16_le(v.to_u16()) } } }
+    let keys = b.len()
+    for i in 0..40u32 { b.push_u32_le(i.to_f32().to_bits()) }
+    for i in 0..40u32 { let t = i.to_f32() * 0.05; for v in [0.0f32, std.f32.sin(t), 0.0, std.f32.cos(t)] { b.push_u32_le(v.to_bits()) } }
+    let picture = b.len()
+    b.push_bytes(PNG)
+    let more = b.len()
+    for _ in 0..1000u64 { b.push_byte(1u8) }
+    let size = b.len()
+    let half = n * 12
+    let turns = keys + 160
+    let part = "\"attributes\":{\"POSITION\":0,\"NORMAL\":1},\"indices\":2,\"material\":0"
+    let text = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}],\"nodes\":[{\"mesh\":0},{\"mesh\":1}],\"meshes\":[{\"primitives\":[{$part},{$part}]},{\"primitives\":[{$part,\"targets\":[{\"POSITION\":1}]}]}],\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}}],\"textures\":[{\"source\":0,\"name\":\"t\"}],\"images\":[{\"bufferView\":5,\"mimeType\":\"image/png\",\"name\":\"i\"}],\"animations\":[{\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"rotation\"}}],\"samplers\":[{\"input\":3,\"output\":4}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\",\"min\":[0,-1,0],\"max\":[12,1,12]},{\"bufferView\":1,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5123,\"count\":864,\"type\":\"SCALAR\"},{\"bufferView\":3,\"componentType\":5126,\"count\":40,\"type\":\"SCALAR\",\"min\":[0],\"max\":[39]},{\"bufferView\":4,\"componentType\":5126,\"count\":40,\"type\":\"VEC4\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":$half},{\"buffer\":0,\"byteOffset\":$half,\"byteLength\":$half},{\"buffer\":0,\"byteOffset\":$indices,\"byteLength\":1728},{\"buffer\":0,\"byteOffset\":$keys,\"byteLength\":160},{\"buffer\":0,\"byteOffset\":$turns,\"byteLength\":640},{\"buffer\":0,\"byteOffset\":$picture,\"byteLength\":16},{\"buffer\":0,\"byteOffset\":$more,\"byteLength\":1000}],\"buffers\":[{\"uri\":\"a b.bin\",\"byteLength\":$size}]}"
+    (text, std.bytes.Bytes.into_vec(move b))
+}
+priv fn opened() -> gltf.Gltf fails { gltf.Bad } { let (text, bin) = sheet(); gltf.open(std.bytes.of_str(text), [gltf.Side { uri: "a b.bin", data: move bin }])? }
+
+test "what is packed can be unpacked" { provide { std.tasks.PoolTasks } {
+    for codec in [gltf_pack.Codec.Draco, gltf_pack.Codec.Meshopt] {
+        let g = opened()?
+        try { g.prune(gltf.KINDS, [])? } catch { gltf.Unknown { .. } => { assert false } }
+        let plain = g.glb().len()
+        gltf_pack.pack(mut g, gltf_pack.How { meshes: .Some(codec) })?
+        assert g.notes.len() == 0
+        let file = g.glb()
+        assert file.len() < plain
+        let again = gltf.open(file, [])?
+        // Parts with targets are always packed with meshopt
+        assert again.extensions_required.contains("EXT_meshopt_compression") && again.extensions_required.contains("KHR_draco_mesh_compression") == (codec == .Draco)
+        // The first two parts share all their data
+        assert again.meshes[0].primitives[0].attributes[0].1 == again.meshes[0].primitives[1].attributes[0].1
+        gltf_pack.unpack(mut again)?
+        assert !again.extensions_used.contains("EXT_meshopt_compression") && !again.extensions_used.contains("KHR_draco_mesh_compression")
+        let whole = gltf.open(again.glb(), [])?
+        for m in whole.meshes { for p in m.primitives {
+            assert p.khr_draco_mesh_compression is .None
+            for (_, a) in p.attributes { assert whole.accessors[a.at].count == 169 && whole.reals(a) is .Some(_) }
+            if p.indices is .Some(a) { assert whole.wholes(a) is .Some(_) } else { assert false }
+        } }
+        assert whole.meshes[0].primitives[0].indices == whole.meshes[0].primitives[1].indices
+        for a in whole.animations { for s in a.samplers { assert whole.reals(s.output) is .Some(_) } }
+    }
+} }
+
+priv fn put(d: [u8]) -> gltf_pack.How { gltf_pack.How { meshes: .None, pictures: [gltf_pack.Picture { image: 0, data: d.to_vec() }] } }
+
+test "new pictures get the extension that they need" { provide { std.tasks.PoolTasks } {
+    let g = opened()?
+    gltf_pack.pack(mut g, put(KTX2))?
+    assert g.textures[0].source is .None && g.textures[0].khr_texture_basisu is .Some(_) && g.extensions_required.contains("KHR_texture_basisu")
+    gltf_pack.pack(mut g, put(WEBP))?
+    assert g.textures[0].khr_texture_basisu is .None && g.textures[0].ext_texture_webp is .Some(_)
+    assert g.extensions_required.contains("EXT_texture_webp") && !g.extensions_used.contains("KHR_texture_basisu")
+    gltf_pack.pack(mut g, put(AVIF))?
+    assert g.textures[0].ext_texture_avif is .Some(_) && g.images[0].mime_type == "image/avif"
+    gltf_pack.pack(mut g, put(PNG))?
+    assert g.textures[0].source is .Some(_) && g.textures[0].ext_texture_avif is .None && g.images[0].name == "i"
+    for n in g.extensions_used { assert !n.contains("texture") }
+} }
+
+test "damaged files give an error or a model" { provide { std.tasks.PoolTasks } {
+    for codec in [gltf_pack.Codec.Draco, gltf_pack.Codec.Meshopt] {
+        let g = opened()?
+        gltf_pack.pack(mut g, gltf_pack.How { meshes: .Some(codec) })?
+        let file = g.glb()
+        let x: u64 = 1
+        for k in 0..1500u64 {
+            x = (x * 48271) % 2147483647
+            let bad = file.clone()
+            let i = x % bad.len()
+            bad[i] = bad[i] ^ (1 + (x >> 8 & 127)).to_u8()
+            if k % 5 == 0 { bad.truncate(i) }
+            try { let y = gltf.open(bad, [])?; gltf_pack.unpack(mut y)?; let _ = y.glb() } catch { _ => {} }
+            try { let y = gltf.open(bad, [])?; y.resample(0.0001); y.join([])?; y.prune(gltf.KINDS, [])?; gltf_pack.pack(mut y, gltf_pack.How { meshes: .Some(codec) })?; let _ = y.glb() } catch { _ => {} }
+        }
+    }
+} }
