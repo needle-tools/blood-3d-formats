@@ -47,9 +47,9 @@ fn blocks(file: [u8]) -> Option<Vec<u8>> {
 This makes a smaller GLB, with its geometry in Draco:
 
 ```blood
-fn smaller(file: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { gltf.Bad, gltf_pack.Bad } {
+fn smaller(file: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { gltf.Bad, gltf_compress.Bad } {
     let g = gltf.open(file, [])?
-    gltf_pack.pack(mut g, gltf_pack.How {})?
+    gltf_compress.compress(mut g, gltf_compress.How {})?
     g.glb()
 }
 ```
@@ -62,8 +62,8 @@ Files and compression:
 | --- | --- | --- |
 | `gltf` | [`gltf/`](gltf) | Whole glTF files as typed data, to read, change and write. Knows 51 extensions, and keeps all others |
 | `gltf_validate` | [`gltf-validate/`](gltf-validate) | Finds mistakes in glTF files, with the codes of the Khronos validator |
-| `gltf_pack` | [`gltf-pack/`](gltf-pack) | Packs geometry and animations with Draco or meshopt, and unpacks them. Swaps pictures |
-| `gltf_plan` | [`gltf-plan/`](gltf-plan) | The fastest way from a file to a renderer: only what a GPU needs, as one list of numbers. Programs can add extensions of their own |
+| `gltf_compress` | [`gltf-compress/`](gltf-compress) | Compresses geometry and animations with Draco or meshopt, and decompresses them. Swaps pictures |
+| `gltf_load` | [`gltf-load/`](gltf-load) | The fastest way from a file to a renderer: only what a GPU needs, as one list of numbers. Programs can add extensions of their own |
 | `blood_jpeg` | [`jpeg/`](jpeg) | Baseline and progressive JPEG, as coefficients for a GPU |
 | `blood_png` | [`png/`](png) | The rows of PNG files |
 | `blood_webp` | [`webp/`](webp) | Lossy and lossless WebP, with alpha |
@@ -89,7 +89,7 @@ glTF extensions, in folders with their names:
 | `needle_box_impostor` | [`NEEDLE_box_impostor/`](NEEDLE_box_impostor) | Boxes with pictures |
 | `needle_pixel_impostor` | [`NEEDLE_pixel_impostor/`](NEEDLE_pixel_impostor) | Voxels |
 
-`gltf_plan` itself reads the extensions that only add numbers or textures. The four `NEEDLE_` packages change the file: their `open()` replaces the extension with meshes and materials. What they share is in [`NEEDLE_look/`](NEEDLE_look).
+`gltf_load` itself reads the extensions that only add numbers or textures. The four `NEEDLE_` packages change the file: their `open()` replaces the extension with meshes and materials. What they share is in [`NEEDLE_look/`](NEEDLE_look).
 
 Add a package with its own `--name` and `--path`, and Blood also adds what it needs. None of them can access files or the network.
 
@@ -135,18 +135,18 @@ Extensions and `extras` that the package doesn't know stay in the file as they a
 
 All other references get their new numbers, also those in extensions and animation pointers. An extension that the package doesn't know could count on the old ones, so these functions then fail with its name. If you know that it's safe, put the name into `known`.
 
-`gltf_pack` makes files smaller:
+`gltf_compress` makes files smaller:
 
 | | |
 | --- | --- |
-| `gltf_pack.pack(mut g, how)` | Packs triangles, and swaps pictures. `how.meshes` is `Draco`, `Meshopt` or nothing |
-| `gltf_pack.unpack(mut g)` | Turns Draco and meshopt back into plain data, for programs that can't read them |
+| `gltf_compress.compress(mut g, how)` | Compresses triangles, and swaps pictures. `how.meshes` is `Draco`, `Meshopt` or nothing |
+| `gltf_compress.decompress(mut g)` | Turns Draco and meshopt back into plain data, for programs that can't read them |
 
 Draco makes the smallest files. Meshopt unpacks several times faster and also packs morph targets, animations and skins, so with `Draco` these use meshopt. `How` also has the precision of each kind of attribute.
 
 Pictures come from your program, already compressed: `how.pictures` takes PNG, JPEG, WebP, AVIF and KTX2 files, and textures get the extension that they need. `blood_ktx2.ktx2_write()` puts blocks that you have into a KTX2 file, with Zstandard if you like.
 
-What `pack()` had to leave alone is in `g.notes`.
+What `compress()` had to leave alone is in `g.notes`.
 
 ## Checking files
 
@@ -162,7 +162,7 @@ It doesn't decode what Draco or meshopt has packed, and of `KHR_interactivity` i
 
 ## Drawing files
 
-`gltf_plan.plan(json)` turns the JSON of a file into one list of numbers: nodes, draws, materials, textures, animations, and which bytes of the file the GPU needs. [docs/plan.md](docs/plan.md) describes it.
+`gltf_load.plan(json)` turns the JSON of a file into one list of numbers: nodes, draws, materials, textures, animations, and which bytes of the file the GPU needs. [docs/plan.md](docs/plan.md) describes it.
 
 ## WebAssembly and C
 
@@ -172,7 +172,7 @@ Most folders have a `cabi` package that exports their functions. `./build.sh` bu
 | --- | --: | --: |
 | `avif.wasm`, reads | 452 KB | 177 KB |
 | `avif_write.wasm`, writes | 417 KB | 163 KB |
-| `gltf-plan.wasm` | 308 KB | 118 KB |
+| `gltf-load.wasm` | 308 KB | 118 KB |
 | `ktx2.wasm` | 279 KB | 95 KB |
 | `draco.wasm` | 164 KB | 62 KB |
 | `webp.wasm` | 148 KB | 53 KB |
@@ -202,7 +202,7 @@ On an M2 Max, in the browser:
 - `blood_avif` finds ICC profiles but doesn't apply them.
 - Draco files can hold triangles, but no strips.
 - `ktx2_write()` doesn't encode pixels: it takes finished BC7, ASTC, ETC2, UASTC, ETC1S or BC6H data. `blood_etc2` makes the ETC2 blocks.
-- `pack()` only packs triangles, and rounds their numbers to the precision in `How`.
+- `compress()` only compresses triangles, and rounds their numbers to the precision in `How`.
 - OpenEXR files with several parts or deep pixels aren't read, nor those without channels named R, G and B. `exr.wasm` only decodes single chunks, without PXR24, B44 and DWA.
 - The layout of the plan can change between versions. Word 0 is its version.
 - MaterialX materials become numbers and code for the shader of [blood-renderer](docs/plan.md#who-uses-it). Other shaders need the same names.

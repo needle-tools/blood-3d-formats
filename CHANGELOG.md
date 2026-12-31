@@ -7,19 +7,19 @@
 - `gltf` opens any glTF file as typed data and writes it again. It has a type for everything in glTF 2.0 and 51 extensions, and keeps extensions and `extras` that it doesn't know.
 - `prune()`, `join()`, `remove()` and `resample()` make files smaller or take things out. All references get their new numbers, also those in extensions and animation pointers.
 - `gltf_validate` finds mistakes in glTF files, with the codes, severities and JSON pointers of the Khronos validator. It also checks extensions that the original doesn't know.
-- `gltf_pack` packs the geometry with Draco or meshopt. Morph targets, animations and skins become smaller too.
-- `unpack()` turns packed geometry back into plain data, for programs that can't read Draco or meshopt.
+- `gltf_compress` compresses the geometry with Draco or meshopt. Morph targets, animations and skins become smaller too.
+- `decompress()` turns compressed geometry back into plain data, for programs that can't read Draco or meshopt.
 - Encoders for Draco, meshopt and Zstandard, in the packages `blood_draco`, `blood_meshopt` and `blood_zstd`.
 - `ktx2_write()` puts compressed textures into KTX2 files, with mipmaps, cube maps and Zstandard.
 - `blood_avif` reads and writes AVIF: 8 to 12 bits, HDR with PQ and HLG, alpha and lossless. A GPU can take the planes as they are, so the picture never has to be in memory as RGBA.
-- glTF files can have AVIF textures (`EXT_texture_avif`), and `gltf_pack` takes AVIF pictures.
+- glTF files can have AVIF textures (`EXT_texture_avif`), and `gltf_compress` takes AVIF pictures.
 - `exr_write()` and `hdr_write()` make OpenEXR and Radiance files from floats or half floats, OpenEXR in every compression that can be read.
 - `blood_etc2` makes ETC2 and EAC textures from pixels, in all modes and with three levels of effort, and reads them back.
 - `blood_exr` and `blood_hdr` read whole files as floats or half floats, on all processor cores. OpenEXR files can have tiles and every compression, now also PXR24, B44 and DWA. The lines of Radiance files can be in any order.
 
 ### Changed
 
-- The package that prepares files for a renderer is called `gltf_plan`, in the folder `gltf-plan/`.
+- The package that prepares files for a renderer is called `gltf_load`, in the folder `gltf-load/`.
 - The hull effects and impostors take a `Gltf`. Files that are damaged stay as they are, with a note.
 
 ## 2026-12-29 – HDR textures and cube maps in KTX2

@@ -1,7 +1,0 @@
-/// `gltf_plan`: turns the JSON of a glTF 2.0 file into a flat plan that a GPU can draw from.
-Package {
-    name: "gltf_plan"
-    version: "0.1.0"
-    src: "."
-    caps: []
-}

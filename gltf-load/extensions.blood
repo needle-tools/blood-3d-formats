@@ -1,4 +1,4 @@
-namespace gltf_plan
+namespace gltf_load
 
 // Extensions of glTF. known() has all that this package reads, and nothing else in it knows their names. A new one goes into that list, or a program
 // gives it to plan() without changing anything here. JavaScript has a list of its own for what has to happen outside of the plan, see extensions.js.

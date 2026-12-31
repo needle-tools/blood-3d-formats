@@ -1,6 +1,6 @@
-/// `gltf_pack`: packs the meshes, animations and pictures of glTF files, and unpacks them again.
+/// `gltf_compress`: compresses the meshes, animations and pictures of glTF files, and decompresses them again.
 Package {
-    name: "gltf_pack"
+    name: "gltf_compress"
     version: "0.1.0"
     src: "."
     caps: []

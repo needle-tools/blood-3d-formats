@@ -1,4 +1,4 @@
-namespace gltf_plan.cabi_tests
+namespace gltf_load.cabi_tests
 
 priv const TRIANGLE: str = "{
     \"asset\": {\"version\": \"2.0\"}, \"scene\": 0, \"scenes\": [{\"nodes\": [0]}],
@@ -11,14 +11,14 @@ priv const TRIANGLE: str = "{
 }"
 
 test "other languages get the same words" {
-    let p = gltf_plan.plan(std.bytes.of_str(TRIANGLE))?
+    let p = gltf_load.plan(std.bytes.of_str(TRIANGLE))?
     let out = Vec.filled<u32>(p.len(), 7)
-    assert gltf_plan.cabi.plan(std.bytes.of_str(TRIANGLE), mut out, 0, 0) == p.len().to_u32() && out == p
+    assert gltf_load.cabi.plan(std.bytes.of_str(TRIANGLE), mut out, 0, 0) == p.len().to_u32() && out == p
     // no room: how much it takes
     let small = [7u32; 4]
-    assert gltf_plan.cabi.plan(std.bytes.of_str(TRIANGLE), mut small, 0, 0) == p.len().to_u32() && small[0] == 7
-    assert gltf_plan.cabi.plan(b"no", mut small, 0, 0) == 0xffffffff
+    assert gltf_load.cabi.plan(std.bytes.of_str(TRIANGLE), mut small, 0, 0) == p.len().to_u32() && small[0] == 7
+    assert gltf_load.cabi.plan(b"no", mut small, 0, 0) == 0xffffffff
     let names = [0u8; 4096]
-    let n = gltf_plan.cabi.extensions(mut names).to_u64()
+    let n = gltf_load.cabi.extensions(mut names).to_u64()
     assert n < 4096 && std.text.from_utf8_lossy(names[0..n]).contains("KHR_node_visibility\n")
 }

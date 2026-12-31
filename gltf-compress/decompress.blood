@@ -1,8 +1,8 @@
-namespace gltf_pack
+namespace gltf_compress
 
 /// Unpacks everything that is compressed with Draco or meshopt, so that all accessors point to plain data. Damaged data is an error.
 @overflow(wrap)
-pub fn unpack(mut g: gltf.Gltf) needs { std.tasks.Tasks } fails { Bad } {
+pub fn decompress(mut g: gltf.Gltf) needs { std.tasks.Tasks } fails { Bad } {
     let file: view gltf.Gltf = g
     let ids = [i for i in 0..g.buffer_views.len()]
     let streams = std.tasks.par_map_dynamic(ids, 1) { i => stream_of(file, i) }

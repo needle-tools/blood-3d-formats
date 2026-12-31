@@ -1,0 +1,9 @@
+/// `gltf_load.cabi`: `gltf_load` for C and JavaScript. `gltf-load.wasm` is made from it.
+Package {
+    name: "gltf_load.cabi"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "gltf_load" }]
+    ffi: Ffi { symbols: ["gltf_*"] }
+}

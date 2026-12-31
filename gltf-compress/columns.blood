@@ -1,4 +1,4 @@
-namespace gltf_pack
+namespace gltf_compress
 
 // Accessors as lists of numbers
 

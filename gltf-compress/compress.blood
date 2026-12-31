@@ -1,5 +1,5 @@
 /// Packs the meshes, animations and pictures of a glTF file with Draco, meshopt and image formats, and unpacks them again
-namespace gltf_pack
+namespace gltf_compress
 
 pub struct Bad { why: str }
 
@@ -208,7 +208,7 @@ priv fn add_accessor(mut g: gltf.Gltf, move a: gltf.Accessor) -> gltf.AccessorId
 
 /// Packs meshes and, with meshopt, animations, and puts new pictures in. What can't be packed stays as it is, with a note.
 @overflow(wrap)
-pub fn pack(mut g: gltf.Gltf, how: How) needs { std.tasks.Tasks } fails { Bad } {
+pub fn compress(mut g: gltf.Gltf, how: How) needs { std.tasks.Tasks } fails { Bad } {
     if how.meshes is .Some(codec) {
         let notes: Vec<str> = []
         let jobs = jobs_of(g, mut notes)

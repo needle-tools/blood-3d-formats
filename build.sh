@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")" && here=$PWD; cd "$OLDPWD"
 mkdir -p "${1:-$here/wasm}" && out="$(cd "${1:-$here/wasm}" && pwd)"; [ $# = 0 ] || shift
-[ $# -gt 0 ] || set -- gltf-plan jpeg png webp hdr exr avif avif_write deflate ktx2 etc2 draco meshopt KHR_gaussian_splatting EXT_lights_image_based
+[ $# -gt 0 ] || set -- gltf-load jpeg png webp hdr exr avif avif_write deflate ktx2 etc2 draco meshopt KHR_gaussian_splatting EXT_lights_image_based
 blood="${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}"
 # a cache of their own: with one that has been in use for a while, the same source can give other bytes
 db="$(mktemp -d)"; trap 'rm -rf "$db"' EXIT
@@ -14,7 +14,7 @@ one() { # name, folder to build in (which changes the size a little), package, o
 jobs=()
 for n in "$@"; do
   case $n in
-    gltf-plan) one $n $n gltf_plan.cabi 3 ;;
+    gltf-load) one $n $n gltf_load.cabi 3 ;;
     jpeg|png|webp|hdr|exr|avif|deflate|ktx2|etc2) one $n $n blood_$n.cabi 2 ;;
     avif_write) one $n avif blood_avif.cabi_write 2 ;;
     draco|meshopt) one $n $n blood_$n.cabi 3 ;;

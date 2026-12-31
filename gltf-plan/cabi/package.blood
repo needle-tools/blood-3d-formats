@@ -1,9 +1,0 @@
-/// `gltf_plan.cabi`: `gltf_plan` for C and JavaScript. `gltf-plan.wasm` is made from it.
-Package {
-    name: "gltf_plan.cabi"
-    version: "0.1.0"
-    src: "."
-    caps: []
-    deps: [Dep { name: "gltf_plan" }]
-    ffi: Ffi { symbols: ["gltf_*"] }
-}

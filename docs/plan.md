@@ -1,16 +1,16 @@
 # The plan
 
-`gltf_plan.plan(json)` turns the JSON of a glTF 2.0 file into one list of 32-bit words. It doesn't read any binary data. Your program copies the bytes that the plan lists into one GPU buffer, and draws and shaders refer to words of that buffer.
+`gltf_load.plan(json)` turns the JSON of a glTF 2.0 file into one list of 32-bit words. It doesn't read any binary data. Your program copies the bytes that the plan lists into one GPU buffer, and draws and shaders refer to words of that buffer.
 
 The layout can change between versions. Word 0 is the version, `VERSION`.
 
 ## Example
 
 ```blood
-fn count(json: [u8]) -> u32 fails { gltf_plan.Bad } {
-    let p = gltf_plan.plan(json)?
+fn count(json: [u8]) -> u32 fails { gltf_load.Bad } {
+    let p = gltf_load.plan(json)?
     let triangles = 0u32
-    for i in 0..p[5].to_u64() { triangles += p[p[4].to_u64() + i * gltf_plan.DRAW + 26] / 3 }
+    for i in 0..p[5].to_u64() { triangles += p[p[4].to_u64() + i * gltf_load.DRAW + 26] / 3 }
     triangles
 }
 ```
@@ -53,7 +53,7 @@ The head has 56 words (`HEAD`). Most of them come in pairs: the first word of a 
 | 30 | Notes: what the file asks for and doesn't get. One bit each, such as `BROKEN` |
 | 31 | Bytes of geometry |
 | 32 | The same with widened and unrolled indices behind them |
-| 41 | 0, or the first word of the table for animations, see [animation.blood](../gltf-plan/animation.blood) |
+| 41 | 0, or the first word of the table for animations, see [animation.blood](../gltf-load/animation.blood) |
 | 42 | First word of the boxes of the draws, 8 words each |
 | 45 | 0, or the first word of a list that says which nodes are visible |
 | 48 | 0, or the first word of the light that comes with the file (`IMAGE_LIGHT`) |
@@ -80,22 +80,22 @@ The head has 56 words (`HEAD`). Most of them come in pairs: the first word of a 
 
 A format is the stride in words, values << 8, component type - 5120 << 12, and 1 << 16 if whole numbers stand for 0 to 1 or -1 to 1.
 
-[plan.blood](../gltf-plan/plan.blood) describes the entries of the other lists next to the functions that write them.
+[plan.blood](../gltf-load/plan.blood) describes the entries of the other lists next to the functions that write them.
 
 ## Extensions of your own
 
-[extensions.blood](../gltf-plan/extensions.blood) has one list of all extensions, `known()`. The rest of the package doesn't know their names. Programs pass their own as the last argument of `plan()`:
+[extensions.blood](../gltf-load/extensions.blood) has one list of all extensions, `known()`. The rest of the package doesn't know their names. Programs pass their own as the last argument of `plan()`:
 
 ```blood
-let mine = gltf_plan.Extension { name: "MY_colors", numbers: [gltf_plan.Number { key: "color", word: 0, many: 4, usual: 1.0 }] }
-let p = gltf_plan.plan(json, .None, .None, [mine])?
+let mine = gltf_load.Extension { name: "MY_colors", numbers: [gltf_load.Number { key: "color", word: 0, many: 4, usual: 1.0 }] }
+let p = gltf_load.plan(json, .None, .None, [mine])?
 ```
 
 An extension with the name of a known one takes its place.
 
 ## Other languages
 
-`gltf-plan.wasm` exports `gltf_plan` and `gltf_extensions`, and `blood build gltf_plan.cabi --emit cdylib` makes a native library with the same functions. [cabi.blood](../gltf-plan/cabi/cabi.blood) says what they take and return.
+`gltf-load.wasm` exports `gltf_load` and `gltf_extensions`, and `blood build gltf_load.cabi --emit cdylib` makes a native library with the same functions. [cabi.blood](../gltf-load/cabi/cabi.blood) says what they take and return.
 
 ## Who uses it
 

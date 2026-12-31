@@ -1,4 +1,4 @@
-namespace gltf_pack.pack_tests
+namespace gltf_compress.compress_tests
 
 priv const PNG: [u8; 16] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0, 0, 0, 0, 0]
 priv const AVIF: [u8; 24] = [0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x69, 0x66, 0x31, 0, 0, 0, 0, 0x61, 0x76, 0x69, 0x66, 0x6d, 0x69, 0x61, 0x66]
@@ -30,12 +30,12 @@ priv fn sheet() -> (str, Vec<u8>) {
 }
 priv fn opened() -> gltf.Gltf fails { gltf.Bad } { let (text, bin) = sheet(); gltf.open(std.bytes.of_str(text), [gltf.Side { uri: "a b.bin", data: move bin }])? }
 
-test "what is packed can be unpacked" { provide { std.tasks.PoolTasks } {
-    for codec in [gltf_pack.Codec.Draco, gltf_pack.Codec.Meshopt] {
+test "what is compressed can be decompressed" { provide { std.tasks.PoolTasks } {
+    for codec in [gltf_compress.Codec.Draco, gltf_compress.Codec.Meshopt] {
         let g = opened()?
         try { g.prune(gltf.KINDS, [])? } catch { gltf.Unknown { .. } => { assert false } }
         let plain = g.glb().len()
-        gltf_pack.pack(mut g, gltf_pack.How { meshes: .Some(codec) })?
+        gltf_compress.compress(mut g, gltf_compress.How { meshes: .Some(codec) })?
         assert g.notes.len() == 0
         let file = g.glb()
         assert file.len() < plain
@@ -44,7 +44,7 @@ test "what is packed can be unpacked" { provide { std.tasks.PoolTasks } {
         assert again.extensions_required.contains("EXT_meshopt_compression") && again.extensions_required.contains("KHR_draco_mesh_compression") == (codec == .Draco)
         // The first two parts share all their data
         assert again.meshes[0].primitives[0].attributes[0].1 == again.meshes[0].primitives[1].attributes[0].1
-        gltf_pack.unpack(mut again)?
+        gltf_compress.decompress(mut again)?
         assert !again.extensions_used.contains("EXT_meshopt_compression") && !again.extensions_used.contains("KHR_draco_mesh_compression")
         let whole = gltf.open(again.glb(), [])?
         for m in whole.meshes { for p in m.primitives {
@@ -57,26 +57,26 @@ test "what is packed can be unpacked" { provide { std.tasks.PoolTasks } {
     }
 } }
 
-priv fn put(d: [u8]) -> gltf_pack.How { gltf_pack.How { meshes: .None, pictures: [gltf_pack.Picture { image: 0, data: d.to_vec() }] } }
+priv fn put(d: [u8]) -> gltf_compress.How { gltf_compress.How { meshes: .None, pictures: [gltf_compress.Picture { image: 0, data: d.to_vec() }] } }
 
 test "new pictures get the extension that they need" { provide { std.tasks.PoolTasks } {
     let g = opened()?
-    gltf_pack.pack(mut g, put(KTX2))?
+    gltf_compress.compress(mut g, put(KTX2))?
     assert g.textures[0].source is .None && g.textures[0].khr_texture_basisu is .Some(_) && g.extensions_required.contains("KHR_texture_basisu")
-    gltf_pack.pack(mut g, put(WEBP))?
+    gltf_compress.compress(mut g, put(WEBP))?
     assert g.textures[0].khr_texture_basisu is .None && g.textures[0].ext_texture_webp is .Some(_)
     assert g.extensions_required.contains("EXT_texture_webp") && !g.extensions_used.contains("KHR_texture_basisu")
-    gltf_pack.pack(mut g, put(AVIF))?
+    gltf_compress.compress(mut g, put(AVIF))?
     assert g.textures[0].ext_texture_avif is .Some(_) && g.images[0].mime_type == "image/avif"
-    gltf_pack.pack(mut g, put(PNG))?
+    gltf_compress.compress(mut g, put(PNG))?
     assert g.textures[0].source is .Some(_) && g.textures[0].ext_texture_avif is .None && g.images[0].name == "i"
     for n in g.extensions_used { assert !n.contains("texture") }
 } }
 
 test "damaged files give an error or a model" { provide { std.tasks.PoolTasks } {
-    for codec in [gltf_pack.Codec.Draco, gltf_pack.Codec.Meshopt] {
+    for codec in [gltf_compress.Codec.Draco, gltf_compress.Codec.Meshopt] {
         let g = opened()?
-        gltf_pack.pack(mut g, gltf_pack.How { meshes: .Some(codec) })?
+        gltf_compress.compress(mut g, gltf_compress.How { meshes: .Some(codec) })?
         let file = g.glb()
         let x: u64 = 1
         for k in 0..1500u64 {
@@ -85,8 +85,8 @@ test "damaged files give an error or a model" { provide { std.tasks.PoolTasks } 
             let i = x % bad.len()
             bad[i] = bad[i] ^ (1 + (x >> 8 & 127)).to_u8()
             if k % 5 == 0 { bad.truncate(i) }
-            try { let y = gltf.open(bad, [])?; gltf_pack.unpack(mut y)?; let _ = y.glb() } catch { _ => {} }
-            try { let y = gltf.open(bad, [])?; y.resample(0.0001); y.join([])?; y.prune(gltf.KINDS, [])?; gltf_pack.pack(mut y, gltf_pack.How { meshes: .Some(codec) })?; let _ = y.glb() } catch { _ => {} }
+            try { let y = gltf.open(bad, [])?; gltf_compress.decompress(mut y)?; let _ = y.glb() } catch { _ => {} }
+            try { let y = gltf.open(bad, [])?; y.resample(0.0001); y.join([])?; y.prune(gltf.KINDS, [])?; gltf_compress.compress(mut y, gltf_compress.How { meshes: .Some(codec) })?; let _ = y.glb() } catch { _ => {} }
         }
     }
 } }

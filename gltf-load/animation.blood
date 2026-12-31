@@ -1,4 +1,4 @@
-namespace gltf_plan
+namespace gltf_load
 
 // The part of the plan that files with animations have at its end. The GPU doesn't get it. An animation changes values, which start out as the file has them.
 // Rules turn the values into words of the plan. Everything that moves comes parents first, so that one pass over the nodes is enough. web/animate.js of blood-renderer does all of this.
