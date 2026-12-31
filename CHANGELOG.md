@@ -4,7 +4,7 @@
 
 ### Added
 
-- `gltf` opens any glTF file as typed data and writes it again. It has a type for everything in glTF 2.0 and 49 extensions, and keeps extensions and `extras` that it doesn't know.
+- `gltf` opens any glTF file as typed data and writes it again. It has a type for everything in glTF 2.0 and 51 extensions, and keeps extensions and `extras` that it doesn't know.
 - `prune()`, `join()`, `remove()` and `resample()` make files smaller or take things out. All references get their new numbers, also those in extensions and animation pointers.
 - `gltf_pack` packs the geometry with Draco or meshopt. Morph targets, animations and skins become smaller too.
 - `unpack()` turns packed geometry back into plain data, for programs that can't read Draco or meshopt.
@@ -19,6 +19,7 @@
 ### Changed
 
 - The package that prepares files for a renderer is called `gltf_plan`, in the folder `gltf-plan/`.
+- The hull effects and impostors take a `Gltf`. Files that are damaged stay as they are, with a note.
 
 ## 2026-12-29 – HDR textures and cube maps in KTX2
 

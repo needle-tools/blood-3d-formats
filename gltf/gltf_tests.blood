@@ -73,3 +73,42 @@ test "the picture of the file itself stays" {
     try { g.prune([gltf.Kind.Image], [])? } catch { gltf.Unknown { .. } => { assert false } }
     assert g.images.len() == 1 && g.images[0].uri == "c" && g.asset.thumbnail == .Some(gltf.ImageId { at: 0 })
 }
+
+test "a part of a mesh is made from its corners" {
+    let g = gltf.Gltf { asset: gltf.Asset { version: "2.0" } }
+    let words: Vec<u32> = []
+    for i in 0..3u32 { for x in [i.to_f32(), 1.0, 2.0] { words.push(x.to_bits()) }; words.push(i | 7u32 << 16u32); words.push(0u32) }
+    g.materials.push(gltf.Material {})
+    let p = g.add_part(words, [("POSITION", .Vec3), ("JOINTS_0", .Vec4)], [0.0, 1.0, 2.0], [2.0, 1.0, 2.0], [0u32, 1, 2], gltf.MaterialId { at: 0 })
+    let .Some(at) = p.attribute("POSITION") else { assert false; return }
+    assert (g.reals(at) ?? []) == [0.0f32, 1.0, 2.0, 1.0, 1.0, 2.0, 2.0, 1.0, 2.0]
+    assert g.accessors[at.at].max == [2.0, 1.0, 2.0] && g.accessors[at.at].count == 3
+    let .Some(joints) = p.attribute("JOINTS_0") else { assert false; return }
+    assert (g.wholes(joints) ?? []) == [0u32, 7, 0, 0, 1, 7, 0, 0, 2, 7, 0, 0]
+    assert p.attribute("NORMAL") is .None
+}
+test "places of nodes, also in a circle" {
+    let g = gltf.Gltf { asset: gltf.Asset { version: "2.0" } }
+    g.nodes.push(gltf.Node { translation: [1.0, 2.0, 3.0], scale: [2.0, 2.0, 2.0], children: [gltf.NodeId { at: 1 }, gltf.NodeId { at: 9 }] })
+    g.nodes.push(gltf.Node { translation: [1.0, 0.0, 0.0], children: [gltf.NodeId { at: 0 }] })
+    g.scenes.push(gltf.Scene { nodes: [gltf.NodeId { at: 0 }] })
+    let all = g.placed(gltf.SceneId { at: 0 })
+    assert all.len() == 2 && all[1].0.at == 1 && all[1].1[12] == 3.0 && all[1].1[13] == 2.0
+    assert g.placed(gltf.SceneId { at: 5 }).len() == 0
+}
+test "textures of Needle's extensions follow" {
+    let g = gltf.open(b"{\"asset\":{\"version\":\"2.0\"},\"extensionsUsed\":[\"NEEDLE_pixel_impostor\"],\"textures\":[{},{\"name\":\"a\"},{\"name\":\"b\"}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0,\"nodes\":[{\"mesh\":0}],\"accessors\":[{\"componentType\":5126,\"type\":\"VEC3\",\"count\":1},{\"componentType\":5126,\"type\":\"VEC3\",\"count\":2}],\"meshes\":[{\"primitives\":[{\"attributes\":{},\"extensions\":{\"NEEDLE_pixel_impostor\":{\"version\":\"4.0\",\"atlas\":{\"index\":1},\"indexAtlas\":{\"index\":2},\"surfacePoints\":1}}}]}]}", [])?
+    try { g.prune([.Texture, .Accessor], [])? } catch { gltf.Unknown { .. } => { assert false } }
+    assert g.textures.len() == 2 && g.accessors.len() == 1
+    let .Some(e) = g.meshes[0].primitives[0].needle_pixel_impostor else { assert false; return }
+    let .Some(a) = e.atlas else { assert false; return }
+    let .Some(i) = e.index_atlas else { assert false; return }
+    assert g.textures[a.index.at].name == "a" && g.textures[i.index.at].name == "b" && e.surface_points == .Some(gltf.AccessorId { at: 0 })
+}
+
+test "the pictures of pixel impostors stay, and keep their numbers right" {
+    let g = gltf.read(b"{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"extensionsUsed\":[\"NEEDLE_pixel_impostor\"],\"images\":[{\"uri\":\"a\"},{\"uri\":\"b\"},{\"uri\":\"b\"},{\"uri\":\"c\"}],\"textures\":[{\"source\":0},{\"source\":1},{\"source\":2},{\"source\":3}],\"materials\":[{}],\"meshes\":[{\"primitives\":[{\"attributes\":{},\"material\":0,\"extensions\":{\"NEEDLE_pixel_impostor\":{\"atlas\":{\"index\":2},\"normalAtlas\":{\"index\":3},\"ormAtlas\":{\"index\":1}}}}]}]}")?
+    try { g.join([])?; g.prune(gltf.KINDS, [])? } catch { gltf.Unknown { .. } => { assert false } }
+    assert g.images.len() == 2 && g.textures.len() == 2
+    assert g.json().contains("\"atlas\":{\"index\":0}") && g.json().contains("\"normalAtlas\":{\"index\":1}") && g.json().contains("\"ormAtlas\":{\"index\":0}")
+}

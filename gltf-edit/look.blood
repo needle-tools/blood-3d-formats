@@ -1,7 +1,0 @@
-namespace gltf_edit
-
-/// What a shader for a material calculates. helpers: functions for both, reads: those that read textures, so only for pixels. noise: functions of materialx/noise.blood
-pub struct Text { vertex: str = "", pixel: str = "", ray: str = "", helpers: str = "", reads: str = "", noise: Vec<str> = [], sets: Vec<(u32, u32)> = [], uses: u32 = 0, moves: bool = true }
-
-/// As the renderers take it
-pub fn Text.graph(t: Text) -> materialx.Graph { materialx.Graph { ray: if t.ray != "" { t.ray.clone() } else { t.pixel.clone() }, pixel: t.pixel.clone(), vertex: t.vertex.clone(), helpers: "${materialx.noise(t.noise)}${t.helpers}", reads: t.reads.clone(), sets: t.sets.clone(), data: [], uses: t.uses, moves: t.moves } }

@@ -1,5 +1,5 @@
 /// What boxes and voxels have in common: a cube whose far sides start the pixels, which then follow their ray inside of it. After three-mesh-effects 0.4.0 by Needle (MIT, see NOTICE.md)
-namespace gltf_edit
+namespace needle_look
 
 // The words of a cube, from q on: 0-2 its middle, 3-5 half its size, 6-14 its axes, all in the space of the mesh
 /// How many words of the material come before the first cube
@@ -25,42 +25,15 @@ o.uv=vec4f(l,o.uv.w);
 "
 
 /// One cube for each group of `stride` words, as a part of a mesh. numbers: those of its material
-pub fn cubes(mut l: Lists, mut b: Vec<u8>, buffer: u64, numbers: [f32], stride: u64, material: u64) -> std.json.Value {
+pub fn File.cubes(mut f: File, numbers: [f32], stride: u64, material: gltf.MaterialId) -> gltf.Primitive {
     let many = (numbers.len() - HEAD) / stride
-    let (from, low, high) = (b.len(), [f32.INFINITY; 3], [0.0f32 - f32.INFINITY; 3])
-    let one: f32 = 1.0
+    let (low, high, words, order): ([f32; 3], [f32; 3], Vec<u32>, Vec<u32>) = ([f32.INFINITY; 3], [0.0f32 - f32.INFINITY; 3], [], [])
     for i in 0..many {
         let q = HEAD + i * stride
         for k in 0..3u64 { let r = numbers[q + 3] * numbers[q + 6 + k].abs() + numbers[q + 4] * numbers[q + 9 + k].abs() + numbers[q + 5] * numbers[q + 12 + k].abs(); low[k] = low[k].min(numbers[q + k] - r); high[k] = high[k].max(numbers[q + k] + r) }
-        for c in 0..8u64 { for v in [0.0f32, 0.0, 0.0, if c % 2 == 0 { 0.0 - one } else { one }, if c / 2 % 2 == 0 { 0.0 - one } else { one }, if c / 4 == 0 { 0.0 - one } else { one }, i.to_f32()] { word(mut b, v.to_bits()) } }
+        for c in 0..8u64 { bits(mut words, [0.0f32, 0.0, 0.0, if c % 2 == 0 { -1.0 } else { 1.0 }, if c / 2 % 2 == 0 { -1.0 } else { 1.0 }, if c / 4 == 0 { -1.0 } else { 1.0 }, i.to_f32()]) }
+        // turned inside out: the far sides are there wherever the camera is
+        for k in [0u64, 2, 6, 0, 6, 4, 5, 7, 3, 5, 3, 1, 4, 5, 1, 4, 1, 0, 2, 3, 7, 2, 7, 6, 0, 1, 3, 0, 3, 2, 6, 7, 5, 6, 5, 4] { order.push((i * 8 + k).to_u32()) }
     }
-    let end = b.len()
-    // turned inside out: the far sides are there wherever the camera is
-    for i in 0..many { for k in [0u64, 2, 6, 0, 6, 4, 5, 7, 3, 5, 3, 1, 4, 5, 1, 4, 1, 0, 2, 3, 7, 2, 7, 6, 0, 1, 3, 0, 3, 2, 6, 7, 5, 6, 5, 4] { word(mut b, (i * 8 + k).to_u32()) } }
-    let v = l.views.len()
-    l.views.push(parsed("{\"buffer\":$buffer,\"byteOffset\":$from,\"byteLength\":${end - from},\"byteStride\":28}"))
-    l.views.push(parsed("{\"buffer\":$buffer,\"byteOffset\":$end,\"byteLength\":${b.len() - end}}"))
-    let a = l.accessors.len()
-    l.accessors.push(parsed("{\"bufferView\":$v,\"componentType\":5126,\"count\":${many * 8},\"type\":\"VEC3\",\"min\":[${low[0]},${low[1]},${low[2]}],\"max\":[${high[0]},${high[1]},${high[2]}]}"))
-    for at in [12u64, 20] { l.accessors.push(parsed("{\"bufferView\":$v,\"byteOffset\":$at,\"componentType\":5126,\"count\":${many * 8},\"type\":\"VEC2\"}")) }
-    l.accessors.push(parsed("{\"bufferView\":${v + 1},\"componentType\":5125,\"count\":${many * 36},\"type\":\"SCALAR\"}"))
-    parsed("{\"attributes\":{\"POSITION\":$a,\"TEXCOORD_0\":${a + 1},\"TEXCOORD_1\":${a + 2}},\"indices\":${a + 3},\"material\":$material}")
-}
-
-/// A texture of the file, but read without smaller versions of it and without repeating. None: the file doesn't have it
-pub fn File.clear(f: File, mut textures: Vec<std.json.Value>, mut samplers: Vec<std.json.Value>, e: std.json.Value, name: str) -> Option<u64> {
-    let .Some(x) = e.get_view(name) else { return .None }
-    let .Some(i) = whole(x, "index") else { return .None }
-    if i >= textures.len() { return .None }
-    if samplers.len() == length(f.doc, "samplers") { samplers.push(parsed("{\"magFilter\":9729,\"minFilter\":9729,\"wrapS\":33071,\"wrapT\":33071}")) }
-    textures.push(changed(textures[i], [("sampler", parsed("${samplers.len() - 1}"))]))
-    .Some(textures.len() - 1)
-}
-/// This many numbers of a list. None: they aren't all there
-pub fn floats(e: std.json.Value, key: str, n: u64) -> Option<Vec<f32>> {
-    if length(e, key) != n { return .None }
-    let r: Vec<f32> = []
-    for i in 0..n { match item(e, key, i) { .Some(x) => match x.as_f64() { .Some(v) => r.push(v.to_f32()), .None => { return .None } }, .None => { return .None } } }
-    for v in r { if !(v.abs() < f32.INFINITY) { return .None } }
-    .Some(r)
+    f.g.add_part(words, [("POSITION", .Vec3), ("TEXCOORD_0", .Vec2), ("TEXCOORD_1", .Vec2)], low, high, order, material)
 }

@@ -60,7 +60,7 @@ Files and compression:
 
 | Package | Folder | |
 | --- | --- | --- |
-| `gltf` | [`gltf/`](gltf) | Whole glTF files as typed data, to read, change and write. Knows 49 extensions, and keeps all others |
+| `gltf` | [`gltf/`](gltf) | Whole glTF files as typed data, to read, change and write. Knows 51 extensions, and keeps all others |
 | `gltf_pack` | [`gltf-pack/`](gltf-pack) | Packs geometry and animations with Draco or meshopt, and unpacks them. Swaps pictures |
 | `gltf_plan` | [`gltf-plan/`](gltf-plan) | The fastest way from a file to a renderer: only what a GPU needs, as one list of numbers. Programs can add extensions of their own |
 | `blood_jpeg` | [`jpeg/`](jpeg) | Baseline and progressive JPEG, as coefficients for a GPU |
@@ -88,7 +88,7 @@ glTF extensions, in folders with their names:
 | `needle_box_impostor` | [`NEEDLE_box_impostor/`](NEEDLE_box_impostor) | Boxes with pictures |
 | `needle_pixel_impostor` | [`NEEDLE_pixel_impostor/`](NEEDLE_pixel_impostor) | Voxels |
 
-`gltf_plan` itself reads the extensions that only add numbers or textures. The four `NEEDLE_` packages change the file: their `open()` replaces the extension with meshes and materials. They share [`gltf-edit/`](gltf-edit), which you can use for extensions of your own.
+`gltf_plan` itself reads the extensions that only add numbers or textures. The four `NEEDLE_` packages change the file: their `open()` replaces the extension with meshes and materials. What they share is in [`NEEDLE_look/`](NEEDLE_look).
 
 Add a package with its own `--name` and `--path`, and Blood also adds what it needs. None of them can access files or the network.
 

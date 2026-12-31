@@ -4,5 +4,5 @@ Package {
     version: "0.1.0"
     src: "."
     caps: []
-    deps: [Dep { name: "gltf_edit" }, Dep { name: "materialx" }]
+    deps: [Dep { name: "gltf" }, Dep { name: "needle_look" }, Dep { name: "materialx" }]
 }
