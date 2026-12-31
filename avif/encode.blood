@@ -172,7 +172,7 @@ fn Maker.piece(mut m: Maker, g: Shared, b: Block, p: u64, tx: u64, row: u64, col
             let e = [0i32; 16]
             coefficients_exact(m.left, mut e)
             for i in 0..4u64 { for j in 0..4u64 { m.f[i * COLUMN + j] = e[i * 4 + j].to_f32() * 4.0 }; for j in 4..8u64 { m.f[i * COLUMN + j] = 0.0 } }
-        } else { coefficients_of(m.left, mut m.f, tx, k) }
+        } else { coefficients_of(m.left, mut m.f, tx, k, mut m.half, mut m.work) }
         let (v, c) = m.fit(g, p, tx, k, around, sign, if p == 0 && !b.exact { m.type_bits(tx, mode, k) } else { 0.0 })
         if v < good {
             good = v
@@ -617,7 +617,7 @@ fn write_tile(g: Shared, from: [Plane; 3], care: Care, row: u64, col: u64) -> Wr
     t.set_steps(g, g.f.q)
     let step = t.steps[0][1].to_f32() / 8.0
     let exact = g.f.all_lossless
-    let m = Maker { t, src, pen: Pen { ops: [] }, price: prices(), care, lambda: if exact { 1.0 } else { 0.18 * step * step }, rough: if exact { 1.0 } else { 0.5 * step }, exact, base: [0.0f32; 1680], more: [0.0f32; 2184], left: [0i16; 4096], f: [0.0f32; 1304], q: [0i32; 1304], now: [0i32; 1024], best: [0i32; 1024], parts: [], levels: [], any: false, zero_bits: 0.0, nodes: [], leaves: [], kept: Vec.filled(5 * 12288, 0i16) }
+    let m = Maker { t, src, pen: Pen { ops: [] }, price: prices(), care, lambda: if exact { 1.0 } else { 0.18 * step * step }, rough: if exact { 1.0 } else { 0.5 * step }, exact, base: [0.0f32; 1680], more: [0.0f32; 2184], half: [[allf(0.0); 32]; 8], work: [allf(0.0); 64], left: [0i16; 4096], f: [0.0f32; 1304], q: [0i32; 1304], now: [0i32; 1024], best: [0i32; 1024], parts: [], levels: [], any: false, zero_bits: 0.0, nodes: [], leaves: [], kept: Vec.filled(5 * 12288, 0i16) }
     m.run(g)
     let px: [Vec<i16>; 3] = [[], [], []]
     let tx: [Vec<u8>; 2] = [[], []]

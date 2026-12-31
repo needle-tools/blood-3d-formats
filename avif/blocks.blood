@@ -124,7 +124,7 @@ fn Tile.new(g: Shared, data: [u8], row: u64, col: u64) -> Tile from { data } {
         q_now: f.q, fresh: false, lf_now: [0i32; 4], steps: [[0u32; 2]; 3], steps_q: -1
         unit_v: [[3i32, -7, 15, 3, -7, 15]; 3], unit_g: [[-32i32, 31]; 3]
         colors: [[0i16; 8]; 3], map: [0u8; 4096], map_uv: [0u8; 4096], types: [0u8; 1024], tree: [0u8; 1024]
-        lev: [0u8; 2048], low: [0u8; 2048], coefs: [0i32; 1304], tmp: [0i32; 4160], edge: Edge { top: [0i16; 416], left: [0i16; 416] }, luma: [0i16; 1024], bad: false
+        lev: [0u8; 2048], low: [0u8; 2048], coefs: [0i32; 1304], tmp: [0i32; 4160], edge: Edge { top: [0i16; 416], left: [0i16; 416], side: [0i16; 4104] }, luma: [0i16; 1024], bad: false
     }
 }
 /// Reads the whole tile. False if its data can't be right

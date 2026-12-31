@@ -38,11 +38,11 @@ fn forward(mut t: [simd<f32, 8>; 64], kind: u32, log: u32) {
         t[2] = a * k4 - b * k1 - c * k3 + d * k2
         t[3] = a * k2 - b * k4 + c * k3 - d * k1
     } else if log == 3 {
-        let o = t
+        let o = [t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]]
         for i in 0..8u64 { t[ORDER_8F[i].to_u64()] = if i & 1 == 1 { allf(0.0) - o[i] } else { o[i] } }
         forward_adst8(mut t)
     } else {
-        let o = t
+        let o = [t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15]]
         for i in 0..16u64 { t[ORDER_16F[i].to_u64()] = if i & 1 == 1 { allf(0.0) - o[i] } else { o[i] } }
         forward_adst16(mut t)
     }
@@ -58,15 +58,13 @@ fn turn8f(r: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
 /// Makes the coefficients of what is left after prediction. `left` has lines of 64, the coefficients lie by columns like those of `inverse`.
 /// They are 8 times those of a transform that keeps sums of squares, so a quantizer divides them by its step.
 @overflow(wrap)
-fn coefficients_of(left: [i16; 4096], mut out: [f32; 1304], tx: u64, kind: u64) {
+fn coefficients_of(left: [i16; 4096], mut out: [f32; 1304], tx: u64, kind: u64, mut tmp: [[simd<f32, 8>; 32]; 8], mut t: [simd<f32, 8>; 64]) {
     let (lw, lh): (u32, u32) = (TX_W_LOG2[tx].to_u32(), TX_H_LOG2[tx].to_u32())
     let (w, h): (u64, u64) = (1u64 << lw, 1u64 << lh)
     let (across, down): (u32, u32) = (ACROSS[kind].to_u32(), DOWN[kind].to_u32())
     let (cw, ch) = (least(w, 32), least(h, 32))
     let by = [1.0f32, 1.0, 0.70710677, 0.5, 0.35355338, 0.25, 0.17677669]
     let scale = allf(8.0 * by[lw.to_u64()] * by[lh.to_u64()])
-    let tmp = [[allf(0.0); 32]; 8]
-    let t: [simd<f32, 8>; 64] = [allf(0.0); 64]
     let c: u64 = 0
     while c < w {
         for y in 0..h { t[if down == 2 { h - 1 - y } else { y }] = std.simd.i32x8.to_f32(wide(at8(left[..], y * 64 + c))) }

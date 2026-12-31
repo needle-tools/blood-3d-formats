@@ -5,8 +5,8 @@ namespace blood_avif
 
 /// Where the pixels above and to the left of a block start in `Edge`. Before that is the corner
 const EDGE: u64 = 32
-/// The pixels around a block, with a lot of room behind them
-struct Edge { top: [i16; 416], left: [i16; 416] }
+/// The pixels around a block, with a lot of room behind them. `side` is for a prediction from the left, by columns
+struct Edge { top: [i16; 416], left: [i16; 416], side: [i16; 4104] }
 
 @inline(always) fn all8(x: i32) -> simd<i16, 8> { std.simd.i16x8.splat(x.to_i16()) }
 @inline(always) fn all32(x: i32) -> simd<i32, 8> { std.simd.i32x8.splat(x) }
@@ -118,9 +118,11 @@ fn edge_strength(size: u64, smooth: bool, angle: i32) -> u64 {
 fn smooth_edge(mut x: [i16; 416], n: u64, strength: u64) {
     if strength == 0 { return }
     let k = [[0i32, 4, 8], [0i32, 5, 6], [2i32, 4, 4]][strength - 1]
-    let old = x
     let first = EDGE - 1
     let last = first + n - 1
+    let old = [0i16; 176]
+    let k0: u64 = EDGE - 8
+    while k0 <= last { std.simd.i16x8.store_slice(at8(x[..], k0), mut old[..], k0); k0 += 8 }
     // the ends are repeated
     old[first - 1] = old[first]
     old[last + 1] = old[last]
@@ -164,7 +166,17 @@ fn between(x: [i16; 416], base: u64, s: i32, w: u64, gap: u64, deep: bool, mut p
 /// Turns a block around its diagonal: rows of `from`, which are 64 apart, become columns
 @overflow(wrap)
 fn turned(from: [i16; 4104], mut px: [i16], at: u64, stride: u64, w: u64, h: u64) {
-    for y in 0..h { let o = at + y * stride; for x in 0..w { px[o + x] = from[(x * 64 + y) & 4095] } }
+    if w < 8 || h < 8 { for y in 0..h { let o = at + y * stride; for x in 0..w { px[o + x] = from[(x * 64 + y) & 4095] } }; return }
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            let v = turn([at8(from[..], x * 64 + y), at8(from[..], x * 64 + 64 + y), at8(from[..], x * 64 + 128 + y), at8(from[..], x * 64 + 192 + y), at8(from[..], x * 64 + 256 + y), at8(from[..], x * 64 + 320 + y), at8(from[..], x * 64 + 384 + y), at8(from[..], x * 64 + 448 + y)])
+            for i in 0..8u64 { std.simd.i16x8.store_slice(v[i], mut px, at + (y + i) * stride + x) }
+            x += 8
+        }
+        y += 8
+    }
 }
 /// Pixels that are continued at an angle. `smooth` says that a neighbour is smooth. `room` is how many pixels there are to the right and below in the picture
 @overflow(wrap)
@@ -204,25 +216,23 @@ fn predict_angle(mut px: [i16], at: u64, stride: u64, w: u64, h: u64, mut e: Edg
         let last = (size - 1) << up_left.to_u32()
         let end = e.left[EDGE + last]
         for i in 1..h + 17 { e.left[EDGE + last + i] = end }
-        let t = [0i16; 4104]
         for x in 0..w {
             let idx = (x.to_i32() + 1) * dy
             let base = least((idx >> (6 - up_left)).to_u64(), last)
-            between(e.left, EDGE + base, ((idx << up_left) >> 1) & 31, h, 1u64 << up_left.to_u32(), deep, mut t[..], x * 64)
+            between(e.left, EDGE + base, ((idx << up_left) >> 1) & 31, h, 1u64 << up_left.to_u32(), deep, mut e.side[..], x * 64)
         }
-        turned(t, mut px, at, stride, w, h)
+        turned(e.side, mut px, at, stride, w, h)
     } else {
         let dx = SLOPES[(180 - angle).to_u64()].to_i32()
         let dy = SLOPES[(angle - 90).to_u64()].to_i32()
         // what comes from the left, by columns
-        let t = [0i16; 4104]
         for x in 0..w {
             let idx = 0 - (x.to_i32() + 1) * dy
             // rows from here on come from the left edge: the others lie below the start of the array
             let base = idx >> (6 - up_left)
             let skip = most(0, (if base < -16 { ((-16 - base) >> up_left).to_u64() } else { 0 }))
             if skip >= h { continue }
-            between(e.left, (EDGE.to_i32() + base).to_u64() + (skip << up_left.to_u32()), ((idx << up_left) >> 1) & 31, h - skip, 1u64 << up_left.to_u32(), deep, mut t[..], x * 64 + skip)
+            between(e.left, (EDGE.to_i32() + base).to_u64() + (skip << up_left.to_u32()), ((idx << up_left) >> 1) & 31, h - skip, 1u64 << up_left.to_u32(), deep, mut e.side[..], x * 64 + skip)
         }
         for y in 0..h {
             let idx = 0 - (y.to_i32() + 1) * dx
@@ -231,7 +241,7 @@ fn predict_angle(mut px: [i16], at: u64, stride: u64, w: u64, h: u64, mut e: Edg
             // the first pixel that comes from above
             let first = if base >= 0 - (1i32 << up_above) { 0u64 } else { least(w, ((0 - (1i32 << up_above) - base + (1i32 << up_above) - 1) >> up_above).to_u64()) }
             if first < w { between(e.top, (EDGE.to_i32() + base).to_u64() + (first << up_above.to_u32()), ((idx << up_above) >> 1) & 31, w - first, 1u64 << up_above.to_u32(), deep, mut px, o + first) }
-            for x in 0..first { px[o + x] = t[(x * 64 + y) & 4095] }
+            for x in 0..first { px[o + x] = e.side[(x * 64 + y) & 4095] }
         }
     }
 }

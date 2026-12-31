@@ -12,7 +12,8 @@ test "blood_avif: forward transforms undo the inverse ones" {
             left[y * 64 + x] = if w == 64 || h == 64 { (x * 3 + y).to_i16() - 60 } else { ((seed >> 16) % 201).to_i16() - 100 }
         } }
         let f = [0.0f32; 1304]
-        blood_avif.coefficients_of(left, mut f, tx, kind)
+        let (half, work): ([[simd<f32, 8>; 32]; 8], [simd<f32, 8>; 64]) = ([[std.simd.f32x8.splat(0.0); 32]; 8], [std.simd.f32x8.splat(0.0); 64])
+        blood_avif.coefficients_of(left, mut f, tx, kind, mut half, mut work)
         let less = if w * h > 1024 { 4.0f32 } else if w * h > 256 { 2.0 } else { 1.0 }
         let c = [0i32; 1304]
         for i in 0..1304u64 { let v = f[i] / less; c[i] = (if v < 0.0 { v - 0.5 } else { v + 0.5 }).to_i32() }

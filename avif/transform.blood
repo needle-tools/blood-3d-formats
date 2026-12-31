@@ -66,11 +66,11 @@ fn transform(mut t: [simd<i32, 8>; 64], kind: u32, log: u32, top: i32) {
     } else if log == 2 { adst4(mut t) }
     else if log == 3 {
         adst8(mut t, top)
-        let o = t
+        let o = [t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]]
         for i in 0..8u64 { let v = o[ORDER_8[i].to_u64()]; t[i] = if i & 1 == 1 { all32(0) - v } else { v } }
     } else {
         adst16(mut t, top)
-        let o = t
+        let o = [t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15]]
         for i in 0..16u64 { let v = o[ORDER_16[i].to_u64()]; t[i] = if i & 1 == 1 { all32(0) - v } else { v } }
     }
 }

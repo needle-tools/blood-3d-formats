@@ -31,6 +31,8 @@ struct Maker {
     exact: bool
     // what coefficients cost: sizes up to 3, and what comes on top
     base: [f32; 1680], more: [f32; 2184]
+    /// room for transforms
+    half: [[simd<f32, 8>; 32]; 8], work: [simd<f32, 8>; 64]
     left: [i16; 4096], f: [f32; 1304], q: [i32; 1304], now: [i32; 1024], best: [i32; 1024]
     /// the transforms of a block that is written, and their coefficients
     parts: Vec<Bunch>, levels: Vec<i32>
