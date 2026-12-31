@@ -1,0 +1,8 @@
+/// `gltf_validate`: finds what's wrong in a glTF file, with the codes of the Khronos validator.
+Package {
+    name: "gltf_validate"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "gltf" }]
+}

@@ -1,0 +1,229 @@
+namespace gltf_validate
+
+// Nodes, scenes, skins, cameras and lights
+
+/// Finds the parent of every node, and who is above whom
+priv fn trees(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
+    let all = get(d, "nodes")
+    let n = m.nodes.len()
+    for i in 0..n {
+        let kids = get(item(all, i), "children")
+        for k in 0..count(kids) {
+            let x = whole_of(item(kids, k))
+            if x == NONE { continue }
+            if m.nodes[x].parent != NONE { c.note_at("NODE_PARENT_OVERRIDE", "/nodes/$i/children/$k", "Node $x already has the parent ${m.nodes[x].parent}") }
+            m.nodes[x].parent = i
+        }
+    }
+    // The children of each node, one behind the other
+    let from: Vec<u64> = Vec.filled(n + 1, 0)
+    for i in 0..n { if m.nodes[i].parent != NONE { from[m.nodes[i].parent + 1] += 1 } }
+    for i in 0..n { from[i + 1] += from[i] }
+    let (next, kids): (Vec<u64>, Vec<u64>) = (from.clone(), Vec.filled(n, 0))
+    for i in 0..n { let p = m.nodes[i].parent; if p != NONE { kids[next[p]] = i; next[p] += 1 } }
+    let time = 0u64
+    // From the roots first. What's left then hangs on a loop
+    for pass in 0..2u64 { for i in 0..n {
+        if m.nodes[i].root != NONE || pass == 0 && m.nodes[i].parent != NONE { continue }
+        let top = i
+        if pass == 1 {
+            // Up until a node comes again: that one is in the loop
+            let steps = 0u64
+            while steps < n { top = m.nodes[top].parent; steps += 1; if m.nodes[top].end == NONE { break }; m.nodes[top].end = NONE }
+            let x = top
+            loop { m.nodes[x].looped = true; x = m.nodes[x].parent; if x == top { break } }
+        }
+        let stack: Vec<(u64, bool)> = [(top, false)]
+        while stack.len() > 0 {
+            let (x, done) = stack.pop() ?? (0, true)
+            if done { m.nodes[x].end = time; continue }
+            if m.nodes[x].root != NONE { continue }
+            m.nodes[x].root = top
+            m.nodes[x].begin = time
+            time += 1
+            stack.push((x, true))
+            for k in from[x]..from[x + 1] { if m.nodes[kids[k]].root == NONE { stack.push((kids[k], false)) } }
+        }
+    } }
+    for i in 0..n { if m.nodes[i].looped { c.note_at("NODE_LOOP", "/nodes/$i", "The node is its own ancestor") } }
+}
+priv fn above(m: Model, a: u64, b: u64) -> bool { m.nodes[a].begin <= m.nodes[b].begin && m.nodes[b].begin < m.nodes[a].end }
+
+/// Whether a list of numbers is what it would be without it
+priv fn usual(v: Option<view std.json.Value>, normal: [f64]) -> bool { for i in 0..count(v) { if i < normal.len() { if (real_at(v, i)) != normal[i] { return false } } }; true }
+const UNIT: [f64; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+/// Whether a matrix is what translation, rotation and scale can make
+priv fn splits(v: Option<view std.json.Value>) -> bool {
+    let a = [0.0f64; 16]
+    for i in 0..16u64 { a[i] = (real_at(v, i)).to_f32().to_f64() }
+    if a[3] != 0.0 || a[7] != 0.0 || a[11] != 0.0 || a[15] != 1.0 { return false }
+    let turned = a[0] * (a[5] * a[10] - a[6] * a[9]) - a[4] * (a[1] * a[10] - a[2] * a[9]) + a[8] * (a[1] * a[6] - a[2] * a[5])
+    if turned == 0.0 || !(turned.abs() < f64.INFINITY) { return false }
+    let (s, r) = ([0.0f64; 3], [0.0f64; 9])
+    for k in 0..3u64 {
+        s[k] = (a[k * 4] * a[k * 4] + a[k * 4 + 1] * a[k * 4 + 1] + a[k * 4 + 2] * a[k * 4 + 2]).sqrt()
+        if k == 0 && turned < 0.0 { s[k] = 0.0 - s[k] }
+        for j in 0..3u64 { r[k * 3 + j] = a[k * 4 + j] / s[k] }
+    }
+    // To a quaternion and back. If that changes the matrix, it wasn't a rotation
+    let (x, y, z, w) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    if r[0] + r[4] + r[8] > 0.0 { let q = (r[0] + r[4] + r[8] + 1.0).max(0.0).sqrt() * 2.0; w = q / 4.0; x = (r[5] - r[7]) / q; y = (r[6] - r[2]) / q; z = (r[1] - r[3]) / q }
+    else if r[0] > r[4] && r[0] > r[8] { let q = (1.0 + r[0] - r[4] - r[8]).max(0.0).sqrt() * 2.0; w = (r[5] - r[7]) / q; x = q / 4.0; y = (r[1] + r[3]) / q; z = (r[2] + r[6]) / q }
+    else if r[4] > r[8] { let q = (1.0 + r[4] - r[0] - r[8]).max(0.0).sqrt() * 2.0; w = (r[6] - r[2]) / q; x = (r[1] + r[3]) / q; y = q / 4.0; z = (r[5] + r[7]) / q }
+    else { let q = (1.0 + r[8] - r[0] - r[4]).max(0.0).sqrt() * 2.0; w = (r[1] - r[3]) / q; x = (r[2] + r[6]) / q; y = (r[5] + r[7]) / q; z = q / 4.0 }
+    let n = (x * x + y * y + z * z + w * w).sqrt()
+    x = x / n; y = y / n; z = z / n; w = w / n
+    let back = [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w), 2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w), 2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)]
+    // Large scales have larger errors
+    for k in 0..3u64 { let most = 0.00005 * s[k].abs().max(1.0); for j in 0..3u64 { if !((back[k * 3 + j] * s[k] - a[k * 4 + j]).abs() < most) { return false } } }
+    true
+}
+
+priv fn nodes(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
+    let (all, bones) = (get(d, "nodes"), get(d, "skins"))
+    let joint: Vec<bool> = Vec.filled(m.nodes.len(), false)
+    for i in 0..count(bones) { let list = get(item(bones, i), "joints"); for k in 0..count(list) { let x = whole_of(item(list, k)); if x != NONE { joint[x] = true } } }
+    let top = c.enter("nodes")
+    for i in 0..m.nodes.len() {
+        let (v, x) = (item(all, i), m.nodes[i])
+        if !is_object(v) { continue }
+        let was = c.enter_at(i)
+        let moved = has(v, "translation") || has(v, "rotation") || has(v, "scale")
+        if x.matrix {
+            let at = c.enter("matrix")
+            if moved { c.note("NODE_MATRIX_TRS", "A node has either a matrix or translation, rotation and scale") }
+            if usual(get(v, "matrix"), UNIT) { c.note("NODE_MATRIX_DEFAULT", "This matrix changes nothing and can be left out") } else if !splits(get(v, "matrix")) { c.note("NODE_MATRIX_NON_TRS", "Translation, rotation and scale can't make this matrix") }
+            c.leave(at)
+        }
+        let turn = get(v, "rotation")
+        if count(turn) == 4 {
+            let (sum, inside) = (0.0f64, true)
+            for k in 0..4u64 { let f = real_at(turn, k); sum = sum + f * f; if f.abs() > 1.0 { inside = false } }
+            if inside && (sum.sqrt() - 1.0).abs() > 0.00769 { let at = c.enter("rotation"); c.note("ROTATION_NON_UNIT", "The quaternion has a length of ${sum.sqrt()}"); c.leave(at) }
+        }
+        if !has(v, "children") && !has(v, "mesh") && !has(v, "camera") && !has(v, "extras") && !full(get(v, "extensions")) && !joint[i] { c.note("NODE_EMPTY", "The node has nothing") }
+        if x.mesh != NONE {
+            m.meshes[x.mesh].nodes += 1
+            if !has(v, "weights") && m.meshes[x.mesh].targets != NONE { m.meshes[x.mesh].plain += 1 }
+            let (targets, skinned) = (m.meshes[x.mesh].targets, m.meshes[x.mesh].skinned)
+            if has(v, "weights") && targets != NONE && count(get(v, "weights")) != targets { let at = c.enter("weights"); c.note("NODE_WEIGHTS_INVALID", "There are ${count(get(v, "weights"))} weights for $targets morph targets"); c.leave(at) }
+            if x.skin != NONE { if !skinned { c.note("NODE_SKIN_WITH_NON_SKINNED_MESH", "The node has a skin, but its mesh has no joints") } else if !m.meshes[x.mesh].skins.contains(x.skin) { m.meshes[x.mesh].skins.push(x.skin) } }
+            else if skinned { c.note("NODE_SKINNED_MESH_WITHOUT_SKIN", "The mesh has joints, but the node has no skin") }
+        }
+        if x.skin != NONE {
+            if x.parent != NONE { c.note("NODE_SKINNED_MESH_NON_ROOT", "What moves its parents doesn't move a skinned mesh") }
+            if !usual(get(v, "translation"), [0.0, 0.0, 0.0]) || !usual(get(v, "rotation"), [0.0, 0.0, 0.0, 1.0]) || !usual(get(v, "scale"), [1.0, 1.0, 1.0]) || !usual(get(v, "matrix"), UNIT) { c.note("NODE_SKINNED_MESH_LOCAL_TRANSFORMS", "What moves the node doesn't move a skinned mesh") }
+        }
+        instances(mut c, extension(v, "EXT_mesh_gpu_instancing"), m)
+        c.leave(was)
+    }
+    c.leave(top)
+    for i in 0..m.meshes.len() { if m.meshes[i].weights && m.meshes[i].nodes > 0 && m.meshes[i].plain == 0 { c.note_at("UNUSED_MESH_WEIGHTS", "/meshes/$i/weights", "Every node with this mesh has weights of its own") } }
+}
+/// The attributes of EXT_mesh_gpu_instancing
+priv fn instances(mut c: Check, v: Option<view std.json.Value>, m: Model) {
+    if get(v, "attributes") is .Some(.Object { keys, values }) {
+        let first = NONE
+        for i in 0..keys.len() {
+            let a = whole_of(.Some(values[i]))
+            if a == NONE { continue }
+            let x = m.accessors[a]
+            let was = c.enter("extensions"); let _ = c.enter("EXT_mesh_gpu_instancing"); let _ = c.enter("attributes"); let _ = c.enter(keys[i])
+            let f = x.component is .F32 && x.columns == 1
+            let ok = if keys[i] == "TRANSLATION" || keys[i] == "SCALE" { f && x.parts == 3 } else if keys[i] == "ROTATION" { x.parts == 4 && x.columns == 1 && (f || x.component is .I8 | .I16 && x.normalized) } else { true }
+            if !ok { c.note("MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT", "The attribute can't have ${format(x)}") }
+            if x.count != NONE { if first == NONE { first = x.count } else if first != x.count { c.note("MESH_PRIMITIVE_UNEQUAL_ACCESSOR_COUNT", "This has ${x.count} elements, but others $first") } }
+            c.leave(was)
+        }
+    }
+}
+
+priv fn scenes(mut c: Check, d: Option<view std.json.Value>, m: Model) {
+    let (all, bones) = (get(d, "scenes"), get(d, "skins"))
+    // Nodes with a skinned mesh by the root that they hang on, with a joint of the skin
+    let skinned: Vec<Vec<(u64, u64)>> = Vec.filled(m.nodes.len(), [])
+    for i in 0..m.nodes.len() {
+        let x = m.nodes[i]
+        if x.skin == NONE || x.mesh == NONE { continue }
+        let joints = get(item(bones, x.skin), "joints")
+        for k in 0..count(joints) { let j = whole_of(item(joints, k)); if j != NONE && !m.nodes[m.nodes[j].root].looped { skinned[x.root].push((i, m.nodes[j].root)); break } }
+    }
+    let here: Vec<u64> = Vec.filled(m.nodes.len(), NONE)
+    for i in 0..count(all) {
+        let list = get(item(all, i), "nodes")
+        for k in 0..count(list) {
+            let x = whole_of(item(list, k))
+            if x == NONE { continue }
+            if m.nodes[x].parent != NONE { c.note_at("SCENE_NON_ROOT_NODE", "/scenes/$i/nodes/$k", "Node $x has a parent") }
+            here[x] = i
+        }
+        for k in 0..count(list) {
+            let x = whole_of(item(list, k))
+            if x == NONE { continue }
+            if !c.may(skinned[x].len()) { continue }
+            for s in skinned[x] { if here[s.1] != i { c.note_at("NODE_SKIN_NO_SCENE", "/nodes/${s.0}", "Scene $i has this node, but not the joints of its skin") } }
+        }
+    }
+}
+
+priv fn skins(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
+    let all = get(d, "skins")
+    let top = c.enter("skins")
+    for i in 0..count(all) {
+        let v = item(all, i)
+        let was = c.enter_at(i)
+        let (joints, a, skeleton) = (get(v, "joints"), whole(v, "inverseBindMatrices"), whole(v, "skeleton"))
+        let (first, same, under) = (NONE, true, true)
+        for k in 0..count(joints) {
+            let j = whole_of(item(joints, k))
+            if j == NONE { continue }
+            if first == NONE { first = j }
+            if m.nodes[j].root != m.nodes[first].root { same = false }
+            if skeleton != NONE { if !above(m, skeleton, j) { under = false } }
+        }
+        if !same { let at = c.enter("joints"); c.note("SKIN_NO_COMMON_ROOT", "The joints are in several trees"); c.leave(at) }
+        if skeleton != NONE && !under { let at = c.enter("skeleton"); c.note("SKIN_SKELETON_INVALID", "Not all joints are below this node"); c.leave(at) }
+        if a != NONE {
+            let at = c.enter("inverseBindMatrices")
+            use_accessor(mut c, mut m, a, .Matrices, .Matrices)
+            let x = m.accessors[a]
+            if strided(m, a) { c.note("SKIN_IBM_ACCESSOR_WITH_BYTESTRIDE", "The buffer view of these matrices can't have a stride") }
+            if x.parts != 16 || !(x.component is .F32) || x.normalized { c.note("SKIN_IBM_INVALID_FORMAT", "These have to be 4x4 matrices in f32, not ${format(x)}") }
+            else if x.good { m.todo.push(Todo { accessor: a, job: .Matrices, pointer: c.here() }) }
+            if x.count == NONE || x.count < count(joints) { c.note("INVALID_IBM_ACCESSOR_COUNT", "There are fewer matrices than joints") }
+            c.leave(at)
+        }
+        c.leave(was)
+    }
+    c.leave(top)
+}
+
+priv fn cameras(mut c: Check, d: Option<view std.json.Value>) {
+    let all = get(d, "cameras")
+    for i in 0..count(all) {
+        let v = item(all, i)
+        let (kind, at) = (text(v, "type"), "/cameras/$i")
+        let (deep, flat) = (get(v, "perspective"), get(v, "orthographic"))
+        if is_object(deep) && is_object(flat) { c.note_at("ONE_OF_MISMATCH", at, "A camera is either perspective or orthographic") }
+        else if (kind == "perspective" || kind == "orthographic") && !is_object(get(v, kind)) && !has(v, kind) { c.note_at("UNDEFINED_PROPERTY", at, "$kind is missing") }
+        for x in [("perspective", deep), ("orthographic", flat)] {
+            if real(x.1, "zfar") is .Some(far) { if real(x.1, "znear") is .Some(near) { if far <= near { c.note_at("CAMERA_ZFAR_LEQUAL_ZNEAR", "$at/${x.0}", "zfar has to be larger than znear") } } }
+        }
+        if real(deep, "yfov") is .Some(f) { if f >= 3.141592653589793 { c.note_at("CAMERA_YFOV_GEQUAL_PI", "$at/perspective", "yfov should be less than pi") } }
+        for key in ["xmag", "ymag"] { if real(flat, key) is .Some(f) { if f == 0.0 { c.note_at("CAMERA_XMAG_YMAG_ZERO", "$at/orthographic/$key", "This can't be zero") } else if f < 0.0 { c.note_at("CAMERA_XMAG_YMAG_NEGATIVE", "$at/orthographic/$key", "This shouldn't be negative") } } }
+    }
+}
+
+priv fn lights(mut c: Check, d: Option<view std.json.Value>) {
+    let all = get(extension(d, "KHR_lights_punctual"), "lights")
+    for i in 0..count(all) {
+        let v = item(all, i)
+        let (kind, at) = (text(v, "type"), "/extensions/KHR_lights_punctual/lights/$i")
+        if kind == "spot" && !has(v, "spot") { c.note_at("UNDEFINED_PROPERTY", at, "spot is missing") }
+        if kind != "spot" && has(v, "spot") { c.note_at("EXTRA_PROPERTY", "$at/spot", "Only spot lights use this") }
+        if kind == "directional" && has(v, "range") { c.note_at("EXTRA_PROPERTY", "$at/range", "Directional lights don't use this") }
+        let s = get(v, "spot")
+        if is_object(s) { let (inner, outer) = (real(s, "innerConeAngle") ?? 0.0, real(s, "outerConeAngle") ?? 0.7853981633974483); if outer <= inner { c.note_at("KHR_LIGHTS_PUNCTUAL_LIGHT_SPOT_ANGLES", "$at/spot/outerConeAngle", "The outer angle $outer has to be larger than the inner one, $inner") } }
+    }
+}

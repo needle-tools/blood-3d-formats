@@ -1,0 +1,80 @@
+namespace gltf_validate.validate_tests
+
+/// All issues of a file as "CODE /pointer", one behind the other
+priv fn found(file: [u8], sides: [gltf.Side]) -> str {
+    let o = ""
+    for x in gltf_validate.validate(file, sides, gltf_validate.How {}).issues { let at = if x.offset is .Some(n) { "@$n" } else { x.pointer.clone() }; o = if o.is_empty() { "${x.code} $at" } else { "$o, ${x.code} $at" } }
+    o
+}
+/// The same for what comes after the asset in the JSON
+priv fn json(rest: str) -> str { found(std.bytes.of_str("{\"asset\":{\"version\":\"2.0\"}$rest}"), []) }
+/// A GLB with a triangle: positions, then three indices. `last` is the third index, `more` goes to the end of the JSON
+priv fn triangle(last: u8, more: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] { b.push_u32_le(f.to_bits()) }
+    b.push_bytes([0u8, 1, last, 0])
+    let text = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":40}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36,\"target\":34962},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":4,\"target\":34963}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},{\"bufferView\":1,\"componentType\":5121,\"count\":3,\"type\":\"SCALAR\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}],\"nodes\":[{\"mesh\":0}],\"scenes\":[{\"nodes\":[0]}]$more}"
+    gltf.joined(text, b.view_of())
+}
+
+test "a good file has no issues" {
+    assert json("") == ""
+    assert found(triangle(2, ""), []) == ""
+}
+test "files that can't be read" {
+    for s in ["", "x", "[", "{\"asset\":", "{} {}"] { assert found(std.bytes.of_str(s), []) == "INVALID_JSON " }
+    assert found(std.bytes.of_str("[1]"), []) == "TYPE_MISMATCH /"
+    assert found(std.bytes.of_str("{}"), []) == "UNDEFINED_PROPERTY /"
+}
+test "the schema stage" {
+    assert json(",\"nodes\":[{\"children\":[],\"extras\":{}},{\"rotation\":[0,0,0],\"extras\":1},{\"mesh\":-1,\"a/b~\":1,\"camera\":4,\"extras\":{}},5]") == "EMPTY_ENTITY /nodes/0/children, ARRAY_LENGTH_NOT_IN_LIST /nodes/1/rotation, NON_OBJECT_EXTRAS /nodes/1/extras, INVALID_INDEX /nodes/2/mesh, UNEXPECTED_PROPERTY /nodes/2/a~1b~0, UNRESOLVED_REFERENCE /nodes/2/camera, TYPE_MISMATCH /nodes/3, UNUSED_OBJECT /nodes/0, UNUSED_OBJECT /nodes/1, UNUSED_OBJECT /nodes/2"
+    assert json(",\"images\":[{\"bufferView\":0}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":1.5}],\"buffers\":[{\"byteLength\":0}]") == "UNSATISFIED_DEPENDENCY /images/0/bufferView, TYPE_MISMATCH /bufferViews/0/byteLength, VALUE_NOT_IN_RANGE /buffers/0/byteLength, UNUSED_OBJECT /images/0"
+    assert json(",\"scenes\":[{\"nodes\":[0,0]}],\"nodes\":[{\"name\":1,\"name\":\"the last one counts\",\"extras\":{}}]") == "DUPLICATE_ELEMENTS /scenes/0/nodes/1"
+}
+test "extensions" {
+    let ior = ",\"materials\":[{\"extensions\":{\"KHR_materials_ior\":{\"ior\":0.5}}}]"
+    assert json(ior) == "UNDECLARED_EXTENSION /materials/0/extensions/KHR_materials_ior, UNUSED_OBJECT /materials/0"
+    assert json(",\"extensionsUsed\":[\"KHR_materials_ior\"]$ior") == "VALUE_NOT_IN_RANGE /materials/0/extensions/KHR_materials_ior/ior, UNUSED_OBJECT /materials/0"
+    assert json(",\"extensionsUsed\":[\"KHR_materials_ior\",\"x\"],\"extensionsRequired\":[\"KHR_a\"],\"extensions\":{\"KHR_materials_ior\":{}}") == "UNEXPECTED_EXTENSION_OBJECT /extensions/KHR_materials_ior, INVALID_EXTENSION_NAME_FORMAT /extensionsUsed/1, UNSUPPORTED_EXTENSION /extensionsUsed/1, UNUSED_EXTENSION_REQUIRED /extensionsRequired/0"
+}
+test "nodes that go around in circles" {
+    assert json(",\"nodes\":[{\"children\":[1]},{\"children\":[2]},{\"children\":[1]}]") == "NODE_PARENT_OVERRIDE /nodes/2/children/0, NODE_LOOP /nodes/1, NODE_LOOP /nodes/2, UNUSED_OBJECT /nodes/0"
+    assert json(",\"nodes\":[{\"children\":[0]}]") == "NODE_LOOP /nodes/0"
+}
+priv fn matrix(m: str) -> str { json(",\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"extras\":{},\"matrix\":[$m]}]") }
+test "matrices" {
+    assert matrix("1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1") == "NODE_MATRIX_DEFAULT /nodes/0/matrix"
+    assert matrix("0,2,0,0,-3,0,0,0,0,0,4,0,5,6,7,1") == ""
+    assert matrix("1,0,0,0,0.5,1,0,0,0,0,1,0,9,9,9,1") == "NODE_MATRIX_NON_TRS /nodes/0/matrix"
+}
+test "data" {
+    assert found(triangle(3, ""), []) == "ACCESSOR_INDEX_OOB /meshes/0/primitives/0/indices"
+    assert found(triangle(1, ""), []) == "ACCESSOR_INDEX_TRIANGLE_DEGENERATE /meshes/0/primitives/0/indices"
+    assert found(triangle(255, ""), []) == "ACCESSOR_INDEX_OOB /meshes/0/primitives/0/indices, ACCESSOR_INDEX_PRIMITIVE_RESTART /meshes/0/primitives/0/indices"
+}
+test "files next to a .gltf" {
+    let rest = ",\"buffers\":[{\"byteLength\":4,\"uri\":\"a.bin\"}]"
+    assert json(rest) == "UNUSED_OBJECT /buffers/0, IO_ERROR /buffers/0/uri"
+    let file = std.bytes.of_str("{\"asset\":{\"version\":\"2.0\"}$rest}")
+    assert found(file, [gltf.Side { uri: "a.bin", data: [1, 2, 3, 4] }]) == "UNUSED_OBJECT /buffers/0"
+    assert found(file, [gltf.Side { uri: "a.bin", data: [1, 2] }]) == "UNUSED_OBJECT /buffers/0, BUFFER_BYTE_LENGTH_MISMATCH /buffers/0"
+    assert gltf_validate.validate(file, [], gltf_validate.How { missing: false, ignore: ["UNUSED_OBJECT"] }).total() == 0
+}
+test "a GLB that ends anywhere" {
+    let all = triangle(2, "")
+    for n in 1..all.len() { assert gltf_validate.validate(all.view_of()[..n], [], gltf_validate.How {}).total() > 0 }
+    all.push(0)
+    assert found(all, []) == "GLB_EXTRA_DATA @${all.len() - 1}"
+}
+test "the list has a limit, the numbers don't" {
+    let r = gltf_validate.validate(std.bytes.of_str("{\"a\":1,\"b\":1,\"c\":1}"), [], gltf_validate.How { most: 2 })
+    assert r.issues.len() == 2 && r.errors == 1 && r.warnings == 3 && r.cut()
+    assert r.issues[0].severity.name() == "error" && r.issues[1].severity.name() == "warning"
+}
+priv fn aimed(p: str) -> str { json(",\"extensionsUsed\":[\"KHR_animation_pointer\"],\"materials\":[{}],\"nodes\":[{\"extras\":{}}],\"accessors\":[{\"componentType\":5126,\"count\":1,\"type\":\"SCALAR\",\"min\":[0],\"max\":[0]},{\"componentType\":5126,\"count\":1,\"type\":\"VEC3\"}],\"animations\":[{\"samplers\":[{\"input\":0,\"output\":1}],\"channels\":[{\"sampler\":0,\"target\":{\"path\":\"pointer\",\"extensions\":{\"KHR_animation_pointer\":{\"pointer\":\"$p\"}}}}]}]") }
+test "pointers of animations" {
+    let unused = "UNUSED_OBJECT /materials/0, UNUSED_OBJECT /nodes/0"
+    assert aimed("/materials/0/emissiveFactor") == unused
+    assert aimed("/materials/0/alphaCutoff") == "ANIMATION_SAMPLER_OUTPUT_ACCESSOR_INVALID_FORMAT /animations/0/channels/0/sampler, $unused"
+    assert aimed("/materials/1/emissiveFactor") == "UNRESOLVED_REFERENCE /animations/0/channels/0/target/extensions/KHR_animation_pointer/pointer, $unused"
+}

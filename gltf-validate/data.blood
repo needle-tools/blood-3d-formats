@@ -1,0 +1,344 @@
+namespace gltf_validate
+
+// The bytes of buffers, and the numbers in them
+
+/// Where the bytes of a buffer are
+@derive(Copy, Eq) priv enum Source { Gone, Chunk, Side { at: u64 }, Inline }
+/// An address in a buffer or an image. good: it can be followed. inline: it has the data itself. mime: what a data address says
+priv struct Address { good: bool = false, inline: bool = false, data: Vec<u8> = [], mime: str = "" }
+priv struct Addresses { buffers: Vec<Address>, images: Vec<Address> }
+
+/// Whether an address has the data itself. Schemes can have capital letters
+priv fn inlined(u: str) -> bool { let b = std.bytes.of_str(u); b.len() > 4 && small(str.from_utf8_lossy(b[..5])) == "data:" }
+/// Splits an address. What isn't one gives an issue at the current place
+priv fn address(mut c: Check, u: str) -> Address {
+    let b = std.bytes.of_str(u)
+    if inlined(u) {
+        let comma = 0u64
+        while comma < b.len() && b[comma] != 44u8 { comma += 1 }
+        if comma == b.len() { c.note("INVALID_URI", "This data address has no comma"); return Address {} }
+        let head = str.from_utf8_lossy(b[5..comma]).split(";")
+        let coded = head.len() > 1 && head[head.len() - 1] == "base64"
+        let data: Vec<u8> = try { if coded { std.enc.base64_decode_vec_with(b[comma + 1..], .Standard, .Lenient)? } else { std.enc.percent_decode_bytes(b[comma + 1..])? } } catch { _ => { c.note("INVALID_URI", "The data in this address can't be read"); return Address {} } }
+        return Address { good: true, inline: true, data: move data, mime: if head[0].is_empty() { "text/plain" } else { small(head[0]) } }
+    }
+    // A scheme comes before the first of : / ? #
+    let i = 0u64
+    while i < b.len() && b[i] != 58u8 && b[i] != 47u8 && b[i] != 63u8 && b[i] != 35u8 { i += 1 }
+    let scheme = i < b.len() && b[i] == 58u8
+    if scheme {
+        let ok = i > 0 && letter(b[0])
+        for x in b[..i] { if !(letter(x) || x >= 48u8 && x <= 57u8 || x == 43u8 || x == 45u8 || x == 46u8) { ok = false } }
+        if !ok { c.note("INVALID_URI", "The scheme can't be read"); return Address {} }
+        i += 1
+    } else { i = 0 }
+    if i + 1 < b.len() && b[i] == 47u8 && b[i + 1] == 47u8 && !host(b[i + 2..]) { c.note("INVALID_URI", "The host can't be read"); return Address {} }
+    let relative = !scheme && !(b.len() > 0 && (b[0] == 47u8 || b[0] == 92u8))
+    for x in b { if x == 63u8 || x == 35u8 { relative = false } }
+    if !relative { c.note("NON_RELATIVE_URI", "Addresses should be relative to the file") }
+    Address { good: true }
+}
+priv fn small(s: str) -> str { let o: Vec<u8> = []; for x in std.bytes.of_str(s) { o.push(if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }) }; str.from_utf8_lossy(o.view_of()) }
+priv fn letter(x: u8) -> bool { x >= 65u8 && x <= 90u8 || x >= 97u8 && x <= 122u8 }
+/// Whether what comes after // has a host and a port that can be read
+priv fn host(b: [u8]) -> bool {
+    let (from, end) = (0u64, 0u64)
+    while end < b.len() && b[end] != 47u8 && b[end] != 63u8 && b[end] != 35u8 { if b[end] == 64u8 { from = end + 1 }; end += 1 }
+    let i = from
+    if i < end && b[i] == 91u8 { while i < end && b[i] != 93u8 { i += 1 }; if i == end { return false } }
+    while i < end && b[i] != 58u8 { i += 1 }
+    if i < end { for x in b[i + 1..end] { if x < 48u8 || x > 57u8 { return false } } }
+    true
+}
+priv fn addresses(mut c: Check, d: Option<view std.json.Value>) -> Addresses {
+    let r = Addresses { buffers: [], images: [] }
+    for k in 0..2u64 {
+        let list = get(d, if k == 0 { "buffers" } else { "images" })
+        for i in 0..count(list) {
+            let v = item(list, i)
+            let a = Address {}
+            if is_text(get(v, "uri")) {
+                let was = c.enter(if k == 0 { "buffers" } else { "images" }); let _ = c.enter_at(i); let _ = c.enter("uri")
+                a = address(mut c, text(v, "uri"))
+                if c.glb { c.note("URI_GLB", "This GLB needs other files"); if inlined(text(v, "uri")) { c.note("DATA_URI_GLB", "Data in the JSON of a GLB belongs into its binary chunk") } }
+                if a.inline {
+                    if k == 0 && a.mime != "application/octet-stream" && a.mime != "application/gltf-buffer" { c.note("BUFFER_DATA_URI_MIME_TYPE_INVALID", "Buffers are application/octet-stream or application/gltf-buffer, not ${a.mime}") }
+                    if k == 1 { let is = kind_of(a.data); if is != a.mime { c.note("INVALID_URI", if is.is_empty() { "The data is not a picture that is known here" } else { "The address says ${a.mime}, but this is $is" }); a.inline = false; a.good = false } }
+                }
+                c.leave(was)
+            }
+            if k == 0 { r.buffers.push(move a) } else { r.images.push(move a) }
+        }
+    }
+    r
+}
+
+/// Everything that has bytes. bin: where the binary chunk is
+struct Files { file: view [u8], bin: Option<(u64, u64)>, sides: view [gltf.Side], addresses: view Addresses, sources: Vec<Source> }
+fn Files.bytes(f: Files, i: u64) -> Option<[u8]> from { f } {
+    if i >= f.sources.len() { return .None }
+    match f.sources[i] {
+        .Gone => return .None
+        .Chunk => { let .Some(b) = f.bin else { return .None }; return .Some(f.file[b.0..b.0 + b.1]) }
+        .Side { at } => return .Some(f.sides[at].data.view_of())
+        .Inline => return .Some(f.addresses.buffers[i].data.view_of())
+    }
+}
+fn Files.view(f: Files, m: Model, i: u64) -> Option<[u8]> from { f } {
+    if i >= m.views.len() { return .None }
+    let v = m.views[i]
+    let .Some(b) = f.bytes(v.buffer) else { return .None }
+    if v.length == NONE || v.from > b.len() { return .None }
+    // One that is too long can still have accessors that fit
+    .Some(b[v.from..v.from + std.num.min(v.length, b.len() - v.from)])
+}
+priv fn side_of(sides: [gltf.Side], uri: str) -> u64 { for i in 0..sides.len() { if sides[i].uri == uri { return i } }; NONE }
+priv fn resources(mut c: Check, d: Option<view std.json.Value>, m: Model, move f: Files, mut kinds: Vec<str>) {
+    let buffers = get(d, "buffers")
+    for i in 0..count(buffers) {
+        let v = item(buffers, i)
+        let at = "/buffers/$i"
+        let from: Source = .Gone
+        if is_text(get(v, "uri")) {
+            if f.addresses.buffers[i].inline { from = .Inline }
+            else if f.addresses.buffers[i].good { let s = side_of(f.sides, text(v, "uri")); if s != NONE { from = .Side { at: s } } else if c.how.missing { c.note_at("IO_ERROR", "$at/uri", "The file isn't there") } }
+        } else if c.glb && i == 0 && is_object(v) && !has(v, "uri") && !is_object(get(v, "extensions")) {
+            if f.bin is .Some(_) { from = .Chunk } else { c.note_at("BUFFER_MISSING_GLB_DATA", at, "The GLB has no binary chunk") }
+        } else if c.glb && i == 0 && f.bin is .Some(_) && !has(v, "uri") { from = .Chunk }
+        f.sources.push(from)
+        let size = whole(v, "byteLength")
+        if f.bytes(i) is .Some(b) {
+            c.work += b.len() * 100
+            if size != NONE && b.len() > 0 {
+                if b.len() < size { c.note_at("BUFFER_BYTE_LENGTH_MISMATCH", at, "There are ${b.len()} bytes, but byteLength is $size") }
+                else if from == .Chunk && b.len() - size > 3 { c.note_at("BUFFER_GLB_CHUNK_TOO_BIG", at, "The binary chunk has ${b.len() - size} bytes more than the buffer") }
+            }
+        }
+    }
+    let list = get(d, "images")
+    for i in 0..count(list) {
+        let v = item(list, i)
+        let at = "/images/$i"
+        if is_text(get(v, "uri")) {
+            if f.addresses.images[i].inline { kinds[i] = image(mut c, f.addresses.images[i].data, at, "uri", kinds[i]) }
+            else if f.addresses.images[i].good { let s = side_of(f.sides, text(v, "uri")); if s != NONE { kinds[i] = image(mut c, f.sides[s].data, at, "uri", kinds[i]) } else if c.how.missing { c.note_at("IO_ERROR", "$at/uri", "The file isn't there") } }
+        } else if f.view(m, whole(v, "bufferView")) is .Some(b) { if b.len() == m.views[whole(v, "bufferView")].length { kinds[i] = image(mut c, b, at, "bufferView", kinds[i]) } }
+    }
+    numbers(mut c, d, m, f)
+}
+
+// ---- numbers
+
+/// The changed elements of a sparse accessor, in order: which one, and where its values are
+struct Changes { at: Vec<(u64, u64)> = [], next: u64 = 0 }
+const BLOCK: u64 = 1024
+
+/// Reads n elements, one number after the other. Normalized numbers stay as they are
+@overflow(wrap)
+priv fn numbers_at(b: [u8], from: u64, stride: u64, n: u64, a: Acc, mut out: Vec<f64>, to: u64) {
+    let (size, rows) = (a.component.size(), a.rows)
+    let column = if a.columns > 1 { (rows * size + 3) / 4 * 4 } else { rows * size }
+    let o = to
+    for i in 0..n { for k in 0..a.columns { for r in 0..rows {
+        let p = from + i * stride + k * column + r * size
+        out[o] = match a.component {
+            .F32 => f32.from_bits(std.bytes.load_u32_le(b, p)).to_f64()
+            .U8 => b[p].to_f64()
+            .I8 => ((b[p].to_i32() ^ 128) - 128).to_f64()
+            .U16 => std.bytes.load_u16_le(b, p).to_f64()
+            .I16 => ((std.bytes.load_u16_le(b, p).to_i32() ^ 32768) - 32768).to_f64()
+            _ => std.bytes.load_u32_le(b, p).to_f64()
+        }
+        o += 1
+    } } }
+}
+/// What normalized numbers are divided by
+priv fn unit(a: Acc) -> f64 { if !a.normalized { return 1.0 }; match a.component { .I8 => 127.0, .U8 => 255.0, .I16 => 32767.0, .U16 => 65535.0, _ => 1.0 } }
+
+/// An accessor whose bytes can be read. base, new: its buffer view, and that of the changed elements, or NONE
+struct Reader { acc: Acc, base: u64, new: u64, stride: u64, each: u64, changes: Changes }
+fn Reader.fill(mut r: Reader, f: Files, m: Model, first: u64, n: u64, mut out: Vec<f64>) {
+    let parts = r.acc.parts
+    if f.view(m, r.base) is .Some(b) { numbers_at(b, r.acc.from + first * r.stride, r.stride, n, r.acc, mut out, 0) } else { for i in 0..n * parts { out[i] = 0.0 } }
+    if f.view(m, r.new) is .Some(b) {
+        while r.changes.next < r.changes.at.len() && r.changes.at[r.changes.next].0 < first + n {
+            let (at, p) = r.changes.at[r.changes.next]
+            numbers_at(b, p, r.each, 1, r.acc, mut out, (at - first) * parts)
+            r.changes.next += 1
+        }
+    }
+}
+/// Finds the bytes of an accessor. None if they aren't there, or if there's nothing in it
+priv fn reader(m: Model, f: Files, i: u64, changes: Changes) -> Option<Reader> {
+    let a = m.accessors[i]
+    if !a.good || a.view == NONE && a.sparse is .None { return .None }
+    let (last, each) = a.size()
+    let stride = if a.view != NONE && m.views[a.view].stride != NONE { m.views[a.view].stride } else { each }
+    if a.view != NONE { let .Some(b) = f.view(m, a.view) else { return .None }; if (a.count - 1) * stride + last + a.from > b.len() { return .None } }
+    let new = if a.sparse is .Some(s) { s.values.view } else { NONE }
+    if a.sparse is .Some(s) { let .Some(b) = f.view(m, new) else { return .None }; if s.values.from + s.count * each > b.len() + each - last { return .None } }
+    .Some(Reader { acc: a, base: a.view, new, stride, each, changes: Changes { at: changes.at.clone() } })
+}
+/// Reads which elements a sparse accessor changes
+priv fn changes(mut c: Check, m: Model, f: Files, i: u64) -> Changes {
+    let r = Changes {}
+    let a = m.accessors[i]
+    if !a.good { return r }
+    let .Some(s) = a.sparse else { return r }
+    let .Some(b) = f.view(m, s.indices.view) else { return r }
+    let (size, each, last, ok) = (s.component.size(), a.size().1, NONE, true)
+    if s.indices.from + size * s.count > b.len() || !c.may(s.count) { return r }
+    for k in 0..s.count {
+        let p = s.indices.from + k * size
+        let x = match s.component { .U8 => b[p].to_u64(), .U16 => std.bytes.load_u16_le(b, p).to_u64(), _ => std.bytes.load_u32_le(b, p).to_u64() }
+        if last != NONE && x <= last { c.note_at("ACCESSOR_SPARSE_INDICES_NON_INCREASING", "/accessors/$i/sparse", "Index $x at $k comes after $last"); ok = false }
+        if x >= a.count { c.note_at("ACCESSOR_SPARSE_INDEX_OOB", "/accessors/$i/sparse", "Index $x at $k is out of range, there are ${a.count} elements") } else { r.at.push((x, s.values.from + k * each)) }
+        last = x
+    }
+    if !ok { r.at.sort_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => match a.0.cmp(b.0) { .Equal => a.1.cmp(b.1), o => o } } }
+    r
+}
+
+priv fn numbers(mut c: Check, d: Option<view std.json.Value>, m: Model, f: Files) {
+    let list = get(d, "accessors")
+    let new: Vec<Changes> = []
+    for i in 0..m.accessors.len() { new.push(changes(mut c, m, f, i)) }
+    let jobs: Vec<Vec<u64>> = Vec.filled(m.accessors.len(), [])
+    for i in 0..m.todo.len() { jobs[m.todo[i].accessor].push(i) }
+    let block: Vec<f64> = Vec.filled(BLOCK * 16, 0.0)
+    for i in 0..m.accessors.len() {
+        if move reader(m, f, i, new[i]) is .Some(r) {
+            if !c.may(r.acc.count) { continue }
+            bounds(mut c, f, m, mut r, item(list, i), i, mut block)
+            for j in jobs[i] {
+                if !c.may(r.acc.count) { break }
+                r.changes.next = 0
+                job(mut c, f, m, mut r, m.todo[j], mut block)
+            }
+        }
+    }
+    for b in m.bones { bones(mut c, d, m, f, new, b) }
+}
+
+/// Infinity, NaN, and whether min and max are what they should be
+priv fn bounds(mut c: Check, f: Files, m: Model, mut r: Reader, v: Option<view std.json.Value>, i: u64, mut block: Vec<f64>) {
+    let (a, parts) = (r.acc, r.acc.parts)
+    let (least, most) = ([0.0f64; 16], [0.0f64; 16])
+    let (low, high, under, over) = ([0.0f64; 16], [0.0f64; 16], [0u64; 16], [0u64; 16])
+    let float = a.component is .F32
+    for k in 0..parts {
+        if a.low { let x = real_at(get(v, "min"), k); low[k] = if float { x.to_f32().to_f64() } else { x } } else { low[k] = f64.NEG_INFINITY }
+        if a.high { let x = real_at(get(v, "max"), k); high[k] = if float { x.to_f32().to_f64() } else { x } } else { high[k] = f64.INFINITY }
+    }
+    let at = 0u64
+    while at < a.count {
+        let n = std.num.min(BLOCK, a.count - at)
+        r.fill(f, m, at, n, mut block)
+        if at == 0 { for k in 0..parts { least[k] = block[k]; most[k] = block[k] } }
+        let p = 0u64
+        for e in 0..n { for k in 0..parts {
+            let x = block[p]
+            p += 1
+            if x < least[k] { least[k] = x }
+            if x > most[k] { most[k] = x }
+            if x < low[k] { under[k] += 1 }
+            if x > high[k] { over[k] += 1 }
+            if float && !(x.abs() < f64.INFINITY) { c.note_at("ACCESSOR_INVALID_FLOAT", "/accessors/$i", "Number ${(at + e) * parts + k} is $x") }
+        } }
+        at += n
+    }
+    for k in 0..parts {
+        if a.low && !(least[k] == low[k]) { c.note_at("ACCESSOR_MIN_MISMATCH", "/accessors/$i/min/$k", "The smallest number is ${least[k]}, not ${low[k]}") }
+        if a.high && !(most[k] == high[k]) { c.note_at("ACCESSOR_MAX_MISMATCH", "/accessors/$i/max/$k", "The largest number is ${most[k]}, not ${high[k]}") }
+        if a.low && under[k] > 0 { c.note_at("ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND", "/accessors/$i/min/$k", "${under[k]} numbers are smaller") }
+        if a.high && over[k] > 0 { c.note_at("ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND", "/accessors/$i/max/$k", "${over[k]} numbers are larger") }
+    }
+}
+
+priv fn job(mut c: Check, f: Files, m: Model, mut r: Reader, t: Todo, mut block: Vec<f64>) {
+    let (a, parts, by, at) = (r.acc, r.acc.parts, unit(r.acc), 0u64)
+    let signed = a.component is .I8 | .I16
+    let (before, corners, same) = (0.0f64, [NONE; 3], 0u64)
+    // The largest number of a type starts a new strip, so it can't be a vertex
+    let end = match a.component { .U8 => 255.0, .U16 => 65535.0, _ => 4294967295.0 }
+    while at < a.count {
+        let n = std.num.min(BLOCK, a.count - at)
+        r.fill(f, m, at, n, mut block)
+        if by != 1.0 { for i in 0..n * parts { block[i] = if signed { (block[i] / by).max(-1.0) } else { block[i] / by } } }
+        for e in 0..n {
+            let (i, p) = (at + e, e * parts)
+            match t.job {
+                .Unit | .Tangent => {
+                    let long = (block[p] * block[p] + block[p + 1] * block[p + 1] + block[p + 2] * block[p + 2]).sqrt()
+                    if (long - 1.0).abs() > 0.00674 { c.note_at("ACCESSOR_VECTOR3_NON_UNIT", t.pointer, "Vector $i has a length of $long") }
+                    if t.job == .Tangent { if block[p + 3].abs() != 1.0 { c.note_at("ACCESSOR_INVALID_SIGN", t.pointer, "w of tangent $i is ${block[p + 3]}, not 1 or -1") } }
+                }
+                .Color => for k in 0..parts { if block[p + k] < 0.0 || block[p + k] > 1.0 { c.note_at("ACCESSOR_NON_CLAMPED", t.pointer, "Number ${i * parts + k} is ${block[p + k]}, not between 0 and 1") } }
+                .Times => {
+                    if block[p] < 0.0 { c.note_at("ACCESSOR_ANIMATION_INPUT_NEGATIVE", t.pointer, "Time $i is ${block[p]}"); continue }
+                    if i > 0 && block[p] <= before { c.note_at("ACCESSOR_ANIMATION_INPUT_NON_INCREASING", t.pointer, "Time $i, ${block[p]}, is not later than $before") }
+                    before = block[p]
+                }
+                .Turns { cubic } => if !cubic || i % 3 == 1 {
+                    let long = (block[p] * block[p] + block[p + 1] * block[p + 1] + block[p + 2] * block[p + 2] + block[p + 3] * block[p + 3]).sqrt()
+                    if (long - 1.0).abs() > 0.00769 { c.note_at("ACCESSOR_ANIMATION_SAMPLER_OUTPUT_NON_NORMALIZED_QUATERNION", t.pointer, "Quaternion $i has a length of $long") }
+                }
+                .Matrices => for k in [3u64, 7, 11, 15] { if block[p + k] != (if k == 15 { 1.0 } else { 0.0 }) { c.note_at("ACCESSOR_INVALID_IBM", t.pointer, "Number $k of matrix $i is ${block[p + k]}") } }
+                .Indices { vertices, triangles, restart } => {
+                    let x = block[p]
+                    if x == end && restart { continue }
+                    if x >= vertices.to_f64() { c.note_at("ACCESSOR_INDEX_OOB", t.pointer, "Index $i is $x, but there are $vertices vertices") }
+                    if x == end { c.note_at("ACCESSOR_INDEX_PRIMITIVE_RESTART", t.pointer, "Index $i is $x, which would start a new strip") }
+                    if triangles { corners[i % 3] = x.to_u64(); if i % 3 == 2 && (corners[0] == corners[1] || corners[1] == corners[2] || corners[0] == corners[2]) { same += 1 } }
+                }
+            }
+        }
+        at += n
+    }
+    if same > 0 { c.note_at("ACCESSOR_INDEX_TRIANGLE_DEGENERATE", t.pointer, "$same of ${a.count / 3} triangles use a vertex twice") }
+}
+
+/// Joints and weights of a primitive, with the skins that its mesh is used with
+priv fn bones(mut c: Check, d: Option<view std.json.Value>, m: Model, f: Files, new: Vec<Changes>, b: Bones) {
+    let skins: Vec<u64> = [count(get(item(get(d, "skins"), s), "joints")) for s in m.meshes[b.mesh].skins if count(get(item(get(d, "skins"), s), "joints")) > 0]
+    if skins.len() == 0 { return }
+    let (joints, weights): (Vec<Reader>, Vec<Reader>) = ([], [])
+    let many = NONE
+    for i in 0..b.joints.len() {
+        if b.joints[i] == NONE || b.weights[i] == NONE { return }
+        let (.Some(x), .Some(y)) = (reader(m, f, b.joints[i], new[b.joints[i]]), reader(m, f, b.weights[i], new[b.weights[i]])) else { return }
+        if !(x.acc.component is .U8 | .U16) || !(y.acc.component is .U8 | .U16 | .F32) { return }
+        if many == NONE { many = x.acc.count }
+        if x.acc.count != many || y.acc.count != many { return }
+        joints.push(move x)
+        weights.push(move y)
+    }
+    let sets = joints.len()
+    if sets == 0 || !c.may(many * sets * (2 + skins.len())) { return }
+    let (js, ws): (Vec<Vec<f64>>, Vec<Vec<f64>>) = (Vec.filled(sets, Vec.filled(BLOCK * 4, 0.0)), Vec.filled(sets, Vec.filled(BLOCK * 4, 0.0)))
+    let by: Vec<f64> = [match r.acc.component { .U8 => 255.0, .U16 => 65535.0, _ => 1.0 } for r in weights]
+    let least = NONE
+    for s in skins { least = std.num.min(least, s) }
+    let base = b.pointer.clone()
+    let seen: Vec<f64> = []
+    let at = 0u64
+    while at < many {
+        let n = std.num.min(BLOCK, many - at)
+        for s in 0..sets { joints[s].fill(f, m, at, n, mut js[s]); weights[s].fill(f, m, at, n, mut ws[s]) }
+        for e in 0..n {
+            let (sum, used) = (0.0f64, 0u64)
+            seen.clear()
+            for s in 0..sets { for k in 0..4u64 {
+                let (j, w, i) = (js[s][e * 4 + k], ws[s][e * 4 + k] / by[s], at + e)
+                if j >= least.to_f64() { for z in skins { if j >= z.to_f64() { c.note_at("ACCESSOR_JOINTS_INDEX_OOB", "$base/attributes/JOINTS_$s", "Joint $k of vertex $i is $j, but the skin has $z") } }; continue }
+                if w < 0.0 { c.note_at("ACCESSOR_WEIGHTS_NEGATIVE", "$base/attributes/WEIGHTS_$s", "Weight $k of vertex $i is $w") }
+                if w == 0.0 { if j != 0.0 { c.note_at("ACCESSOR_JOINTS_USED_ZERO_WEIGHT", "$base/attributes/JOINTS_$s", "Joint $k of vertex $i is $j with a weight of zero") }; continue }
+                if seen.contains(j) { c.note_at("ACCESSOR_JOINTS_INDEX_DUPLICATE", "$base/attributes/JOINTS_$s", "Vertex $i has joint $j twice"); continue }
+                seen.push(j)
+                if w > 0.0 { sum = sum + w; used += 1 }
+            } }
+            if (sum - 1.0).abs() > 0.0000002 * used.to_f64() { c.note_at("ACCESSOR_WEIGHTS_NON_NORMALIZED", "$base/attributes/WEIGHTS_0", "The weights of vertex ${at + e} add up to $sum") }
+        }
+        at += n
+    }
+}

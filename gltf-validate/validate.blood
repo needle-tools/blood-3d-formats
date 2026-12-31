@@ -1,0 +1,111 @@
+/// What's wrong in a glTF file: `validate` finds the issues, with the codes, severities and JSON pointers of the Khronos validator.
+///
+/// schema.blood compares the JSON with the tables that tools/table.mjs makes from the schemas, and leaves out whatever is wrong, so that the later stages see only good values.
+/// links.blood looks at what belongs together, data.blood at the numbers in the buffers, images.blood at the pictures, glb.blood at the container.
+namespace gltf_validate
+
+@derive(Copy, Eq) pub enum Severity { Error, Warning, Information, Hint }
+/// pointer: where in the JSON. Issues of the GLB container have `offset` instead, where in the file
+pub struct Issue { code: str, severity: Severity, pointer: str, offset: Option<u64> = .None, message: str }
+/// most: how many issues are kept, 0 for all. The others are only counted. ignore: codes that don't count.
+/// missing: whether it's an issue when a file that the model refers to isn't in `sides`
+pub struct How { most: u64 = 1000, ignore: Vec<str> = [], missing: bool = true }
+/// The numbers count all issues, also those that aren't in the list. partial: the data would take so long to check that some of it wasn't
+pub struct Report { issues: Vec<Issue> = [], errors: u64 = 0, warnings: u64 = 0, informations: u64 = 0, hints: u64 = 0, partial: bool = false }
+pub fn Report.total(r: Report) -> u64 { r.errors + r.warnings + r.informations + r.hints }
+/// Whether there were more issues than `How.most`
+pub fn Report.cut(r: Report) -> bool { r.total() > r.issues.len() }
+pub fn Severity.name(s: Severity) -> str { match s { .Error => "error", .Warning => "warning", .Information => "information", .Hint => "hint" } }
+
+// All others are errors
+const WARNINGS: [str; 30] = ["UNEXPECTED_PROPERTY", "VALUE_NOT_IN_LIST", "ANIMATION_CHANNEL_TARGET_NODE_SKIN", "CAMERA_XMAG_YMAG_NEGATIVE", "CAMERA_YFOV_GEQUAL_PI", "INVALID_EXTENSION_NAME_FORMAT", "KHR_MATERIALS_ANISOTROPY_ANISOTROPY_TEXTURE_TEXCOORD",
+    "KHR_MATERIALS_CLEARCOAT_CLEARCOAT_NORMAL_TEXTURE_TEXCOORD", "KHR_MATERIALS_DISPERSION_NO_VOLUME", "KHR_MATERIALS_EMISSIVE_STRENGTH_ZERO_FACTOR", "KHR_MATERIALS_VOLUME_DOUBLE_SIDED", "KHR_MATERIALS_VOLUME_NO_TRANSMISSION",
+    "MATERIAL_ALPHA_CUTOFF_INVALID_MODE", "MESH_PRIMITIVE_NO_POSITION", "MESH_PRIMITIVE_TANGENT_WITHOUT_NORMAL", "MULTIPLE_EXTENSIONS", "NODE_SKINNED_MESH_LOCAL_TRANSFORMS", "NODE_SKINNED_MESH_NON_ROOT", "NON_RELATIVE_URI", "UNKNOWN_ASSET_MINOR_VERSION",
+    "MESH_PRIMITIVE_GENERATED_TANGENT_SPACE", "MESH_PRIMITIVE_INCOMPATIBLE_MODE", "NODE_SKINNED_MESH_WITHOUT_SKIN", "ACCESSOR_JOINTS_USED_ZERO_WEIGHT", "BUFFER_GLB_CHUNK_TOO_BIG", "DATA_URI_GLB", "IMAGE_FEATURES_UNSUPPORTED", "IMAGE_UNRECOGNIZED_FORMAT",
+    "GLB_EXTRA_DATA", "GLB_UNKNOWN_CHUNK_TYPE"]
+const INFORMATIONS: [str; 15] = ["EXTRA_PROPERTY", "KHR_MATERIALS_IRIDESCENCE_THICKNESS_RANGE_WITHOUT_TEXTURE", "KHR_MATERIALS_IRIDESCENCE_THICKNESS_TEXTURE_UNUSED", "NODE_EMPTY", "NODE_MATRIX_DEFAULT", "NON_OBJECT_EXTRAS", "INCOMPLETE_EXTENSION_SUPPORT",
+    "UNSUPPORTED_EXTENSION", "UNUSED_MESH_TANGENT", "UNUSED_MESH_WEIGHTS", "UNUSED_OBJECT", "ACCESSOR_INDEX_TRIANGLE_DEGENERATE", "IMAGE_NPOT_DIMENSIONS", "URI_GLB", "GLB_EMPTY_BIN_CHUNK"]
+priv fn among(list: [str], s: str) -> bool { for x in list { if x == s { return true } }; false }
+pub fn severity_of(code: str) -> Severity { if code == "BUFFER_VIEW_TARGET_MISSING" { .Hint } else if among(WARNINGS, code) { .Warning } else if among(INFORMATIONS, code) { .Information } else { .Error } }
+
+const NONE: u64 = 0xffffffffffffffff
+
+/// Everything that the stages share. path: the JSON pointer to where the check is. there, used: for each kind of `gltf.Kind`, which things are objects, and which something refers to. has_list: whether the extension with the list is there.
+/// names: extensionsUsed in order. lost: a kind without its list, while an object is read. work: steps left for checks that damaged files could make endless. Issues take some too
+struct Check { how: How, report: Report = Report {}, path: Vec<u8> = [], there: Vec<Vec<bool>> = [], used: Vec<Vec<bool>> = [], has_list: Vec<bool> = [], names: Vec<str> = [], lost: u64 = NONE, glb: bool = false, work: u64 = 200000000 }
+
+fn Check.put(mut c: Check, code: str, pointer: str, offset: Option<u64>, message: str) {
+    if among(c.how.ignore, code) { return }
+    c.work -= std.num.min(c.work, 40)
+    let severity = severity_of(code)
+    match severity { .Error => c.report.errors += 1, .Warning => c.report.warnings += 1, .Information => c.report.informations += 1, .Hint => c.report.hints += 1 }
+    if c.how.most == 0 || c.report.issues.len() < c.how.most { c.report.issues.push(Issue { code: code.clone(), severity, pointer: pointer.clone(), offset, message: message.clone() }) }
+}
+/// An issue where the check is now
+fn Check.note(mut c: Check, code: str, message: str) { let p = c.here(); c.put(code, if p.is_empty() { "/" } else { p }, .None, message) }
+/// An issue below or at another place
+fn Check.note_at(mut c: Check, code: str, pointer: str, message: str) { c.put(code, pointer, .None, message) }
+fn Check.here(c: Check) -> str { str.from_utf8_lossy(c.path.view_of()) }
+/// Goes one step down. `leave` goes back with the answer
+fn Check.enter(mut c: Check, key: str) -> u64 {
+    let was = c.path.len()
+    c.path.push(47u8)
+    for b in std.bytes.of_str(key) { if b == 126u8 { c.path.push(126u8); c.path.push(48u8) } else if b == 47u8 { c.path.push(126u8); c.path.push(49u8) } else { c.path.push(b) } }
+    was
+}
+fn Check.enter_at(mut c: Check, i: u64) -> u64 { c.enter("$i") }
+fn Check.leave(mut c: Check, was: u64) { c.path.truncate(was) }
+/// Takes `n` steps from what's left, or says no
+fn Check.may(mut c: Check, n: u64) -> bool { if c.work < n { c.report.partial = true; false } else { c.work -= n; true } }
+fn Check.see(mut c: Check, kind: gltf.Kind, i: u64) { let k = kind.at(); if i < c.used[k].len() { c.used[k][i] = true } }
+
+/// Checks a .glb or a .gltf. `sides` has the files that it refers to
+pub fn validate(file: [u8], sides: [gltf.Side], how: How) -> Report {
+    let c = Check { how: how.clone() }
+    let g = container(mut c, file)
+    if g.text.1 > 0 { document(mut c, file, g, sides) }
+    std.mem.take(mut c.report)
+}
+impl std.Default for Report { fn default() -> Report { Report {} } }
+
+priv fn document(mut c: Check, file: [u8], g: Container, sides: [gltf.Side]) {
+    let json = file[g.text.0..g.text.0 + g.text.1]
+    if json.len() > 2 && json[0] == 0xefu8 && json[1] == 0xbbu8 && json[2] == 0xbfu8 { c.note_at("INVALID_JSON", "", "There's a byte order mark before the JSON"); return }
+    let doc = try { std.json.Value.parse_bytes(json)? } catch { std.json.Bad { .. } => { c.note_at("INVALID_JSON", "", "The JSON can't be read"); return } }
+    if !doc.is_object() { c.note_at("TYPE_MISMATCH", "/", "The JSON is not an object"); return }
+    survey(mut c, .Some(doc))
+    let .Some(root) = object(mut c, move doc, GLTF) else { return }
+    let good: Option<view std.json.Value> = .Some(root)
+    let m = Model.of(good)
+    links(mut c, good, mut m)
+    let addresses = addresses(mut c, good)
+    let kinds: Vec<str> = []
+    for i in 0..count(get(good, "images")) { kinds.push(text(item(get(good, "images"), i), "mimeType")) }
+    if !g.broken { resources(mut c, good, m, Files { file, bin: g.bin, sides, addresses, sources: [] }, mut kinds) }
+    pictures(mut c, good, kinds)
+}
+
+// ---- values of the JSON that the first stage has left
+
+// Whatever isn't there has nothing in it, so that one can ask for things inside of things
+
+priv fn get(v: Option<view std.json.Value>, key: str) -> Option<view std.json.Value> from { v } { let .Some(x) = v else { return .None }; x.get_view(key) }
+priv fn item(v: Option<view std.json.Value>, i: u64) -> Option<view std.json.Value> from { v } { let .Some(x) = v else { return .None }; x.at_view(i) }
+priv fn has(v: Option<view std.json.Value>, key: str) -> bool { get(v, key) is .Some(_) }
+priv fn extension(v: Option<view std.json.Value>, name: str) -> Option<view std.json.Value> from { v } { let .Some(x) = v else { return .None }; let .Some(e) = x.get_view("extensions") else { return .None }; e.get_view(name) }
+priv fn is_object(v: Option<view std.json.Value>) -> bool { v is .Some(.Object { .. }) }
+priv fn is_list(v: Option<view std.json.Value>) -> bool { v is .Some(.List { .. }) }
+priv fn is_text(v: Option<view std.json.Value>) -> bool { v is .Some(.Str { .. }) }
+/// Whether an object has any keys
+priv fn full(v: Option<view std.json.Value>) -> bool { if v is .Some(x) { x.is_object() && x.len() > 0 } else { false } }
+/// How many things are in a list. Objects have none
+priv fn count(v: Option<view std.json.Value>) -> u64 { if v is .Some(.List { items }) { items.len() } else { 0 } }
+/// Whole numbers can be written as 9.0. Very large ones become 2^53
+priv fn whole_of(v: Option<view std.json.Value>) -> u64 { let .Some(x) = v else { return NONE }; match x.as_f64() { .Some(f) => if f >= 0.0 && f == f.floor() { f.min(9007199254740992.0).to_u64() } else { NONE }, .None => NONE } }
+priv fn whole(v: Option<view std.json.Value>, key: str) -> u64 { whole_of(get(v, key)) }
+priv fn real(v: Option<view std.json.Value>, key: str) -> Option<f64> { let .Some(x) = get(v, key) else { return .None }; x.as_f64() }
+priv fn real_at(v: Option<view std.json.Value>, i: u64) -> f64 { let .Some(x) = item(v, i) else { return 0.0 }; x.as_f64() ?? 0.0 }
+priv fn text(v: Option<view std.json.Value>, key: str) -> str { let .Some(x) = get(v, key) else { return "" }; x.as_str() ?? "" }
+priv fn text_at(v: Option<view std.json.Value>, i: u64) -> str { let .Some(x) = item(v, i) else { return "" }; x.as_str() ?? "" }
+priv fn seen_at(v: Option<view std.json.Value>, i: u64) -> str { let .Some(x) = item(v, i) else { return "nothing" }; shown(x) }
+priv fn truth(v: Option<view std.json.Value>, key: str) -> bool { let .Some(x) = get(v, key) else { return false }; x.as_bool() ?? false }

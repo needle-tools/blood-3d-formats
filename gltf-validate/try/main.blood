@@ -1,0 +1,68 @@
+/// blood run gltf_validate.try.main -- [--all] [--list FILE] IN...
+/// Prints one line of JSON per file. --all keeps every issue, --list reads the names from a file with one per line
+namespace gltf_validate.try
+
+/// The files that a model names, read from its own folder. What isn't there is left out
+priv fn sides(file: [u8], from: str) -> Vec<gltf.Side> needs { std.sys.Host } {
+    let r: Vec<gltf.Side> = []
+    let json: Vec<u8> = try { let (j, _) = gltf.chunks(file)?; j.to_vec() } catch { _ => return r }
+    let doc = try { std.json.Value.parse_bytes(json)? } catch { _ => return r }
+    let folder = try { from[..from.rfind("/")? + 1].clone() } catch { _ => "" }
+    for key in ["buffers", "images"] {
+        let .Some(list) = doc.get_view(key) else { continue }
+        for i in 0..list.len() {
+            let .Some(v) = list.at_view(i) else { continue }
+            let .Some(x) = v.get_view("uri") else { continue }
+            let uri = x.as_str() ?? ""
+            if uri.is_empty() || uri.starts_with("data:") || uri.starts_with("/") || uri.contains("://") { continue }
+            let path = try { str.from_utf8_lossy(std.enc.percent_decode_bytes(std.bytes.of_str(uri))?) } catch { _ => uri.clone() }
+            try { r.push(gltf.Side { uri, data: std.sys.Fs.read("$folder${plain(path)}")? }) } catch { _ => {} }
+        }
+    }
+    r
+}
+/// A path without folders that it goes into and out of again, as they don't have to be there
+priv fn plain(path: str) -> str {
+    let r: Vec<str> = []
+    for p in path.split("/") { if p == "." { continue }; if p == ".." && r.len() > 0 && r[r.len() - 1] != ".." { r.truncate(r.len() - 1) } else { r.push(p.clone()) } }
+    let o = ""
+    for p in r { o = if o.is_empty() { p.clone() } else { "$o/$p" } }
+    o
+}
+priv fn check(name: str, how: gltf_validate.How) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let file = std.sys.Fs.read(name)?
+    let near = sides(file, name)
+    let start = std.sys.Clock.now()
+    let r = gltf_validate.validate(file, near, how)
+    let took = (std.sys.Clock.now() - start) / 1000
+    let o = "{\"file\":${std.json.encode(name)},\"us\":$took,\"errors\":${r.errors},\"warnings\":${r.warnings},\"informations\":${r.informations},\"hints\":${r.hints},\"cut\":${r.cut()},\"partial\":${r.partial},\"issues\":["
+    let first = true
+    for x in r.issues {
+        if !first { o.push(",") }
+        first = false
+        o.push("{\"code\":\"${x.code}\",\"severity\":\"${x.severity.name()}\",")
+        if x.offset is .Some(n) { o.push("\"offset\":$n") } else { o.push("\"pointer\":${std.json.encode(x.pointer)}") }
+        o.push(",\"message\":${std.json.encode(x.message)}}")
+    }
+    o.push("]}")
+    o
+}
+
+fn main() -> u8 needs { std.sys.Host } {
+    let how = gltf_validate.How {}
+    let names: Vec<str> = []
+    let list = false
+    for a in std.os.args() {
+        if a == "--all" { how.most = 0 }
+        else if a == "--list" { list = true }
+        else if list { list = false; let t = try { str.from_utf8_lossy(std.sys.Fs.read(a)?) } catch { _ => "" }; for l in t.split("\n") { if !l.is_empty() { names.push(l.clone()) } } }
+        else { names.push(a.clone()) }
+    }
+    if names.is_empty() { std.sys.Stdio.eprintln("[--all] [--list FILE] IN..."); return 2u8 }
+    let bad = 0u8
+    for n in names {
+        let line = try { check(n, how)? } catch { _ => { bad = 1; "{\"file\":${std.json.encode(n)},\"failed\":\"the file can't be read\"}" } }
+        try { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))? } catch { _ => return 1u8 }
+    }
+    bad
+}
