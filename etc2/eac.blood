@@ -1,0 +1,77 @@
+namespace blood_etc2
+
+// Single channels: alpha, R11 and RG11. A block has a base, a table with eight steps, and a multiplier for them.
+
+/// 16 values in the numbers of the format. `unit`: what a base of 1 means, 1 or 8
+@derive(Copy)
+priv struct Values { v: [simd<i16, 8>; 2], unit: i32 }
+
+/// The value of a base with a step
+@inline(always)
+@overflow(wrap)
+priv fn Values.level(v: Values, base: i32, by: i32, step: i32) -> i32 {
+    if v.unit == 1 { at_most(base + step * by, 255) } else { at_most(base * 8 + 4 + (if by == 0 { step } else { step * by * 8 }), 2047) }
+}
+
+/// The square error with a base, multiplier and table
+@inline(always)
+@overflow(wrap)
+priv fn Values.off(v: Values, base: i32, by: i32, table: u64) -> i32 {
+    let (a, b) = (all(4095), all(4095))
+    for k in 0..8u64 {
+        let q = all(v.level(base, by, EAC[table][k]))
+        a = std.simd.i16x8.min(a, abs(minus(v.v[0], q)))
+        b = std.simd.i16x8.min(b, abs(minus(v.v[1], q)))
+    }
+    square(a) + square(b)
+}
+
+/// 16 values of 8 bits, column by column -> a block. `fine`: for R11, not for alpha
+@overflow(wrap)
+priv fn eac_block(p: [i32; 16], fine: bool, effort: u32) -> u64 {
+    let (low, high) = (p[0], p[0])
+    for x in p { if x < low { low = x }; if x > high { high = x } }
+    // table 13 has a step of 0
+    if low == high && !fine { return low.to_u64() << 56 | 0x1du64 << 48 | 0x924924924924 }
+    let q = [0i16; 16]
+    for i in 0..16u64 { q[i] = (if fine { (p[i] * 4094 + 255) / 510 } else { p[i] }).to_i16() }
+    let v = Values { v: [std.simd.i16x8.load_slice(q, 0), std.simd.i16x8.load_slice(q, 8)], unit: if fine { 8 } else { 1 } }
+    let (best, base, by, table) = (NEVER, 0i32, 1i32, 0u64)
+    let seen = [(NEVER, 0i32, 1i32); 16]
+    for t in 0..16u64 {
+        let span = EAC[t][7] - EAC[t][3]
+        let m = (high - low) / span
+        for k in 0..2i32 {
+            // the lowest step is one more than the highest
+            let n = at_most(m + k - 1, 14) + 1
+            let b = at_most((low + high + n) / 2, 255)
+            let e = v.off(b, n, t)
+            if e < seen[t].0 { seen[t] = (e, b, n) }
+        }
+        if seen[t].0 < best { best = seen[t].0; base = seen[t].1; by = seen[t].2; table = t }
+    }
+    // other bases and multipliers for all tables that come close
+    if effort > 0 && best > 0 {
+        let limit = if effort == 1 { best + best / 4 } else { NEVER }
+        for t in 0..16u64 {
+            if seen[t].0 > limit { continue }
+            let (b, m) = (seen[t].1, seen[t].2)
+            let (reach, wide) = if effort == 1 { (std.num.min(m, 3), 1i32) } else { (m * 3 + 2, 3i32) }
+            for n in (if fine { 0i32 } else { 1i32 })..16 {
+                if n < m - wide || n > m + wide { continue }
+                for d in 0 - reach..reach + 1 {
+                    if b + d < 0 || b + d > 255 { continue }
+                    let e = v.off(b + d, n, t)
+                    if e < best { best = e; base = b + d; by = n; table = t }
+                }
+            }
+        }
+    }
+    let r = base.to_u64() << 56 | by.to_u64() << 52 | table << 48
+    for i in 0..16u64 {
+        let (e, pick) = (NEVER, 0u64)
+        for k in 0..8u64 { let d = v.level(base, by, EAC[table][k]) - q[i].to_i32(); if d * d < e { e = d * d; pick = k } }
+        r |= pick << (45 - i * 3)
+    }
+    r
+}

@@ -1,0 +1,93 @@
+namespace blood_etc2
+
+/// Blocks -> R G B A, 8 bits each, the top row first. Alpha is 255 if there is none, and channels that are missing are 0. 11 bits are rounded.
+/// None if there are fewer blocks than the size needs
+pub fn etc2_decode(blocks: [u8], width: u64, height: u64, format: Format) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    if width > 65536 || height > 65536 || blocks.len() < etc2_size(width, height, format) { return .None }
+    let out = std.Vec.zeroed_u8(width * height * 4)
+    if out.len() == 0 { return .Some(out) }
+    let line = (width + 3) / 4 * format.bytes()
+    std.tasks.par_for_chunks_mut(mut out, width * 16) { y, mut to => rows_back(blocks[y * line..(y + 1) * line], width, format, mut to) }
+    .Some(out)
+}
+
+/// One row of blocks -> up to four rows of pixels
+@overflow(wrap)
+priv fn rows_back(blocks: [u8], w: u64, format: Format, mut to: [u8]) {
+    let size = format.bytes()
+    let rows = to.len() / (w * 4)
+    for bx in 0..(w + 3) / 4 {
+        let first = std.bytes.load_u64_be(blocks, bx * size)
+        // column by column, as in the blocks
+        let p = [[0u8, 0, 0, 255]; 16]
+        match format {
+            .Rgb => colors_back(first, mut p)
+            .Rgba => { colors_back(std.bytes.load_u64_be(blocks, bx * 16 + 8), mut p); eac_back(first, false, 3, mut p) }
+            .R11 => eac_back(first, true, 0, mut p)
+            .Rg11 => { eac_back(first, true, 0, mut p); eac_back(std.bytes.load_u64_be(blocks, bx * 16 + 8), true, 1, mut p) }
+        }
+        for x in 0..std.num.min(w - bx * 4, 4) { for y in 0..rows { for c in 0..4u64 { to[(y * w + bx * 4 + x) * 4 + c] = p[x * 4 + y][c] } } }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bits(b: u64, from: u64, n: u64) -> i32 { ((b >> from) & ((1u64 << n) - 1)).to_i32() }
+
+@inline(always)
+priv fn moved(c: [i32; 3], by: i32) -> [i32; 3] { [at_most(c[0] + by, 255), at_most(c[1] + by, 255), at_most(c[2] + by, 255)] }
+
+@overflow(wrap)
+priv fn colors_back(b: u64, mut p: [[u8; 4]; 16]) {
+    let paints = [[[0i32; 3]; 4]; 2]
+    let flip = false
+    // a first color with five bits, and how the second one differs
+    let (c, d) = ([bits(b, 59, 5), bits(b, 51, 5), bits(b, 43, 5)], [bits(b, 56, 3), bits(b, 48, 3), bits(b, 40, 3)])
+    for i in 0..3u64 { d[i] = c[i] + (if d[i] > 3 { d[i] - 8 } else { d[i] }) }
+    let split = bits(b, 33, 1) == 0
+    if split || (d[0] >= 0 && d[0] < 32 && d[1] >= 0 && d[1] < 32 && d[2] >= 0 && d[2] < 32) {
+        flip = bits(b, 32, 1) == 1
+        let (one, two) = if split { ([bits(b, 60, 4) * 17, bits(b, 52, 4) * 17, bits(b, 44, 4) * 17], [bits(b, 56, 4) * 17, bits(b, 48, 4) * 17, bits(b, 40, 4) * 17]) }
+            else { ([wide(c[0], 5), wide(c[1], 5), wide(c[2], 5)], [wide(d[0], 5), wide(d[1], 5), wide(d[2], 5)]) }
+        let (s, t) = (STEPS[bits(b, 37, 3).to_u64()], STEPS[bits(b, 34, 3).to_u64()])
+        paints = [[moved(one, s[0]), moved(one, s[1]), moved(one, 0 - s[0]), moved(one, 0 - s[1])], [moved(two, t[0]), moved(two, t[1]), moved(two, 0 - t[0]), moved(two, 0 - t[1])]]
+    } else if d[0] < 0 || d[0] > 31 {
+        let one = [(bits(b, 59, 2) << 2 | bits(b, 56, 2)) * 17, bits(b, 52, 4) * 17, bits(b, 48, 4) * 17]
+        let two = [bits(b, 44, 4) * 17, bits(b, 40, 4) * 17, bits(b, 36, 4) * 17]
+        let far = FAR[(bits(b, 34, 2) << 1 | bits(b, 32, 1)).to_u64()]
+        paints[0] = [one, moved(two, far), two, moved(two, 0 - far)]
+        paints[1] = paints[0]
+    } else if d[1] < 0 || d[1] > 31 {
+        let one = [bits(b, 59, 4) * 17, (bits(b, 56, 3) << 1 | bits(b, 52, 1)) * 17, (bits(b, 51, 1) << 3 | bits(b, 47, 3)) * 17]
+        let two = [bits(b, 43, 4) * 17, bits(b, 39, 4) * 17, bits(b, 35, 4) * 17]
+        let more = if value(one) >= value(two) { 1i32 } else { 0i32 }
+        let far = FAR[(bits(b, 34, 1) << 2 | bits(b, 32, 1) << 1 | more).to_u64()]
+        paints[0] = [moved(one, far), moved(one, 0 - far), moved(two, far), moved(two, 0 - far)]
+        paints[1] = paints[0]
+    } else {
+        // three colors: in the corner, and what would be four pixels to the right and four down
+        let o = [wide(bits(b, 57, 6), 6), wide(bits(b, 56, 1) << 6 | bits(b, 49, 6), 7), wide(bits(b, 48, 1) << 5 | bits(b, 43, 2) << 3 | bits(b, 39, 3), 6)]
+        let h = [wide(bits(b, 34, 5) << 1 | bits(b, 32, 1), 6), wide(bits(b, 25, 7), 7), wide(bits(b, 19, 6), 6)]
+        let v = [wide(bits(b, 13, 6), 6), wide(bits(b, 6, 7), 7), wide(bits(b, 0, 6), 6)]
+        for i in 0..16u64 { for k in 0..3u64 { p[i][k] = at_most(((i >> 2).to_i32() * (h[k] - o[k]) + (i & 3).to_i32() * (v[k] - o[k]) + 4 * o[k] + 2) >> 2, 255).to_u8() } }
+        return
+    }
+    for i in 0..16u64 {
+        let part = if flip { (i >> 1) & 1 } else { i >> 3 }
+        let q = paints[part][(((b >> (16 + i)) & 1) << 1 | (b >> i) & 1)]
+        for k in 0..3u64 { p[i][k] = q[k].to_u8() }
+    }
+}
+
+@inline(always)
+priv fn value(c: [i32; 3]) -> i32 { c[0] << 16 | c[1] << 8 | c[2] }
+
+@overflow(wrap)
+priv fn eac_back(b: u64, fine: bool, channel: u64, mut p: [[u8; 4]; 16]) {
+    let (base, by) = (bits(b, 56, 8), bits(b, 52, 4))
+    let steps = EAC[bits(b, 48, 4).to_u64()]
+    for i in 0..16u64 {
+        let s = steps[(b >> (45 - i * 3)) & 7]
+        p[i][channel] = (if fine { (at_most(base * 8 + 4 + (if by == 0 { s } else { s * by * 8 }), 2047) * 510 + 2047) / 4094 } else { at_most(base + s * by, 255) }).to_u8()
+    }
+}
