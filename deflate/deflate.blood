@@ -259,6 +259,8 @@ priv fn splits_here(header: u64) -> bool { (header & 7) == 4 }
 @overflow(wrap)
 priv fn decode(src: [u8], n: u64, mut a: BitPosition, stop: u64, mut out: [u8], from: u64, limit: u64, wide: bool, mut ended: bool, mut lit: [u32], mut dist: [u32], pausing: bool, mark: u64, mut inside: u32) -> u64 {
     let op = from
+    // whether the tables are the fixed ones. An empty block takes 10 bits, so they are made only once
+    let fixed = false
     loop {
         if pausing && op >= mark { return op }
         if a.ip > n + 8 { return NONE }
@@ -287,7 +289,7 @@ priv fn decode(src: [u8], n: u64, mut a: BitPosition, stop: u64, mut out: [u8], 
             op += m
             a = BitPosition { ip: ip + m, acc: 0, have: 0 }
         } else {
-            if kind == 1 {
+            if kind == 1 && !fixed {
                 let lens = [8u8; 288]
                 for i in 144..256u64 { lens[i] = 9u8 }
                 for i in 256..280u64 { lens[i] = 7u8 }
@@ -295,6 +297,7 @@ priv fn decode(src: [u8], n: u64, mut a: BitPosition, stop: u64, mut out: [u8], 
                 let lens = [5u8; 32]
                 if !build(lens, mut dist, DIST_BITS, true) { return NONE }
             } else if kind == 2 && !dynamic(src, n, mut a, mut lit, mut dist) { return NONE }
+            fixed = kind == 1
             let ip = a.ip
             let acc = a.acc
             let have = a.have

@@ -112,3 +112,67 @@ test "numbers that aren't finite and triangles without a surface are refused" {
     let .Some(s) = blood_draco.quantized_attribute(.Position, 3, 14, [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0]) else { assert false; return }
     assert blood_draco.encode([move s], [0u32, 1, 1], 2) is .None
 }
+
+// Normals along a fan whose positions use all 32 bits, so that sums of 64 bits wrap to -1
+priv const FAR_FAN: [u8; 273] = [68, 82, 65, 67, 79, 2, 2, 1, 1, 0, 0, 0, 15, 13, 0, 13, 0, 0, 5, 111, 219, 182, 109, 91, 255, 1, 5, 1, 255, 0, 0, 2, 0, 9, 3, 0, 0, 1, 9, 3, 0, 1, 1, 3, 254, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 253, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 254, 255, 255, 255, 6, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 127, 0, 0, 0, 255, 1, 5, 8]
+
+priv fn varint(mut o: Vec<u8>, x: u64) { let rest = x; while rest > 127 { o.push((rest & 127).to_u8() | 128); rest = rest >> 7 }; o.push(rest.to_u8()) }
+
+/// One vertex is merged `n` times and has two more faces each time
+priv fn growing_fan(n: u64) -> Vec<u8> {
+    let bits: Vec<u8> = []
+    for _ in 0..n + 2 { bits.push_bytes([1u8, 1, 1]) }
+    for _ in 0..n { bits.push_bytes([0u8, 0, 1, 0, 0]) }
+    let packed: Vec<u8> = Vec.filled<u8>((bits.len() + 7) / 8, 0)
+    for i in 0..bits.len() { packed[i / 8] |= bits[i] << (i % 8).to_u8() }
+    let d: Vec<u8> = b"DRACO\x02\x02\x01\x01\x00\x00\x00".to_vec()
+    for x in [(n + 2) * 3, n * 4 + 2, 0, n * 4 + 2, n, 0, packed.len()] { varint(mut d, x) }
+    d.push_bytes(packed)
+    d.push_bytes([255u8, 1, 5, 0])
+    d
+}
+
+test "normals whose sums wrap don't trap" {
+    assert blood_draco.decode(FAR_FAN, 1000) is .Some(_)
+}
+
+test "merging one vertex again and again is refused" {
+    assert blood_draco.decode(growing_fan(10), 100_000) is .Some(_)
+    assert blood_draco.decode(growing_fan(20_000), 100_000) is .None
+}
+
+test "more attributes than a mesh has are refused before their tables are read" {
+    let d: Vec<u8> = b"DRACO\x02\x02\x01\x00\x00\x00".to_vec()
+    d.push_bytes([1u8, 3, 1, 0, 1, 2, 1])
+    varint(mut d, 12_500)
+    for _ in 0..12_500u64 { d.push_bytes([4u8, 5, 1, 0, 0]) }
+    for _ in 0..12_500u64 { d.push(1) }
+    for _ in 0..12_500u64 {
+        d.push_bytes([254u8, 1, 1, 1, 0x80, 0x20])
+        for _ in 0..63u64 { d.push(255) }
+        d.push_bytes([0xfbu8, 0x01, 0x40, 1, 0])
+    }
+    let before = std.perf.heap_bytes()
+    assert blood_draco.decode(d, 1) is .None
+    assert std.perf.heap_bytes() - before < 1_000_000
+}
+
+/// `n` holes that aren't closed. Each has a face over three of its edges, so that all their vertices end up with the same faces around them.
+priv fn open_holes(n: u64) -> Vec<u8> {
+    let bits: Vec<u8> = [1u8, 1, 1]
+    for _ in 0..n { bits.push_bytes([1u8, 1, 1, 1, 0, 0, 1, 1, 0, 1, 1, 0]) }
+    let packed: Vec<u8> = Vec.filled<u8>((bits.len() + 7) / 8, 0)
+    for i in 0..bits.len() { packed[i / 8] |= bits[i] << (i % 8).to_u8() }
+    let d: Vec<u8> = b"DRACO\x02\x02\x01\x01\x00\x00\x00".to_vec()
+    for x in [n * 5 + 3, n * 5 + 2, 1, n * 4 + 1, n, n] { varint(mut d, x) }
+    for _ in 0..n { varint(mut d, 4); varint(mut d, 2) }
+    for _ in 0..(n + 7) / 8 { d.push(0) }
+    varint(mut d, packed.len())
+    d.push_bytes(packed)
+    d.push_bytes([0u8, 1, 5, 0, 1, 5, 0])
+    d
+}
+
+test "holes that aren't closed by their last face are refused" {
+    assert blood_draco.decode(open_holes(1000), 100_000) is .None
+}

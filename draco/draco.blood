@@ -451,11 +451,16 @@ priv struct Split { from: u64, to: u64, right: bool }
 /// What the steps are read from: either bits, or for each of six contexts a list that is used up from its end.
 priv struct Steps { count: u64, limit: u64, by_context: bool, bit: u64, end: u64, codes: Vec<i32>, low: [u64; 6], left: [u64; 6], splits: Vec<Split> }
 
+/// How many corners get another vertex, for each step or face on average. Merging a vertex goes through all faces around it, and a damaged file can
+/// merge the same one again and again
+priv const MOST_TURNS: u64 = 64
+
 /// The faces that the steps make. Answers how many vertices there are, None if it's damaged. `active` has the open edges afterwards, `lost` the
 /// vertices that turned out to be others.
 @inline(always)
 @overflow(wrap)
 priv fn grow(d: [u8], s: Steps, by_context: bool, mut vertex: [u32], mut across: [u32], mut first: [u32], mut rim: [u8], mut valence: [u32], mut active: Vec<u32>, mut lost: Vec<u32>) -> Option<u64> {
+    let turns: u64 = 0
     let steps = s.count
     let limit = first.len()
     let count: u64 = 0
@@ -551,6 +556,8 @@ priv fn grow(d: [u8], s: Steps, by_context: bool, mut vertex: [u32], mut across:
             first[p.to_u64()] = first[twin.to_u64()]
             let start = k
             while k != NONE {
+                turns += 1
+                if turns > s.count * MOST_TURNS { return .None }
                 vertex[k.to_u64()] = p
                 k = across[after(k).to_u64()]
                 if k != NONE { k = after(k) }
@@ -678,6 +685,8 @@ priv fn surface(d: [u8], mut f: Feed, most: u64) -> Option<Hull> {
         if a == b || a == e || b == e || n.across[a.to_u64()] != NONE || n.across[b.to_u64()] != NONE || n.across[e.to_u64()] != NONE { return .None }
         let c = (made * 4).to_u32()
         let p = n.vertex[after(e).to_u64()]
+        // A hole of three edges. Around a longer one, two vertices would share their faces
+        if n.vertex[before(a).to_u64()] != p { return .None }
         join(mut n.across, c, a)
         join(mut n.across, c + 1, b)
         join(mut n.across, c + 2, e)
@@ -689,14 +698,16 @@ priv fn surface(d: [u8], mut f: Feed, most: u64) -> Option<Hull> {
 
     if layers == 0 {
         // Fill the gaps that merged vertices left with the last ones.
+        let turns: u64 = 0
         for gap in lost {
             while count > 0 && first[count - 1] == NONE { count -= 1 }
             if count == 0 || count - 1 < gap.to_u64() { continue }
             let v = count - 1
             let start = first[v]
             let k = start
-            while k != NONE { n.vertex[k.to_u64()] = gap; k = swing_left(n.across, k); if k == start { break } }
-            if k == NONE { k = swing_right(n.across, start); while k != NONE { n.vertex[k.to_u64()] = gap; k = swing_right(n.across, k) } }
+            while k != NONE { turns += 1; n.vertex[k.to_u64()] = gap; k = swing_left(n.across, k); if k == start { break } }
+            if k == NONE { k = swing_right(n.across, start); while k != NONE { turns += 1; n.vertex[k.to_u64()] = gap; k = swing_right(n.across, k) } }
+            if turns > faces * MOST_TURNS { return .None }
             first[gap.to_u64()] = start
             first[v] = NONE
             n.rim[gap.to_u64()] = n.rim[v]
@@ -827,6 +838,7 @@ priv fn points_of(h: Hull, mut indices: Vec<u32>) -> Option<Vec<u32>> {
                     last = k
                     k = swing_right(across, k)
                 }
+                if corners.len() > faces * 3 { return .None }
                 continue
             }
         }
@@ -1566,7 +1578,8 @@ priv fn unlean(d: [u8], named: [u32], leans: [i64], order: [u32], full: i32, mut
         let a = half
         let b: i32 = 0
         let e: i32 = 0
-        if sum != 0 {
+        // Positions of 32 bits can wrap the sum. Below 0 it is damaged, and the lowest number by -1 would trap
+        if sum > 0 {
             a = (x * half.to_i64() / sum).to_i32()
             b = (y * half.to_i64() / sum).to_i32()
             e = half - size_i32(a) - size_i32(b)
@@ -1693,6 +1706,9 @@ priv fn folded(t: Task) -> bool { t.method == 5 && !t.normal }
 /// The bytes one value takes, as Draco numbers the types.
 priv fn width_of(stored: u32) -> u64 { if stored == 1 || stored == 2 || stored == 11 { 1 } else if stored == 3 || stored == 4 { 2 } else if stored == 5 || stored == 6 || stored == 9 { 4 } else { 0 } }
 
+/// Attributes in a file. Each can have tables of 32 KB for a few bytes
+priv const MOST_FIELDS: u64 = 64
+
 /// Decodes a Draco mesh in format 2.2, the one that glTF uses. `most` limits its triangles. None if it's damaged or something else
 @overflow(wrap)
 pub fn decode(d: [u8], most: u64) -> Option<DecodedMesh> {
@@ -1762,7 +1778,7 @@ pub fn decode(d: [u8], most: u64) -> Option<DecodedMesh> {
     let starts: Vec<u64> = [0]
     for g in 0..groups {
         let many = take_varint(d, mut f)
-        if f.bad || many == 0 || many > d.len() { return .None }
+        if f.bad || many == 0 || many > MOST_FIELDS - fields.len() { return .None }
         for _ in 0..many {
             let role = take_byte(d, mut f)
             let stored = take_byte(d, mut f)
