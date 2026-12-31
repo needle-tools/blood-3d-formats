@@ -1,0 +1,22 @@
+namespace blood_meshopt.parallel
+
+/// How many blocks of up to 8192 bytes one core takes at a time
+priv const PART: u64 = 32
+
+/// `blood_meshopt.encode_vertices` with several cores. The result is the same with any number of them.
+pub fn encode_vertices(data: [u8], stride: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    if stride == 0 || stride > 256 || data.len() <= PART * 8192 { return blood_meshopt.encode_vertices(data, stride) }
+    let size = PART * blood_meshopt.block_size(stride) * stride
+    let firsts = [i * PART for i in 0..(data.len() + size - 1) / size]
+    blood_meshopt.vertices_of(std.tasks.par_map_dynamic(firsts, 1) { b => blood_meshopt.encode_blocks(data, stride, b, PART) }, data, stride)
+}
+
+/// `blood_meshopt.decode_into` with several cores for the filter. Where the groups of a stream start is only known after those before them, so one core
+/// decodes them.
+pub fn decode_into(data: [u8], mode: u32, filter: u32, count: u32, stride: u32, mut out: [u8]) -> u32 needs { std.tasks.Tasks } {
+    let fits = if filter == 1 || filter == 4 { stride == 4 || stride == 8 } else if filter == 2 { stride == 8 } else { filter == 3 }
+    if mode != 0 || !fits || out.len() < PART * 8192 { return blood_meshopt.decode_into(data, mode, filter, count, stride, mut out) }
+    let r = blood_meshopt.decode_into(data, 0, 0, count, stride, mut out)
+    if r == blood_meshopt.OK { std.tasks.par_for_chunks_mut(mut out, 65536) { _, mut part => blood_meshopt.unfilter(filter, stride.to_u64(), mut part) } }
+    r
+}

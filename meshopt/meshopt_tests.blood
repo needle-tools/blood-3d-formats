@@ -113,3 +113,106 @@ test "filters are undone" {
     assert blood_meshopt.decode_into(blood_meshopt.encode_vertices(blood_meshopt.to_octahedral(normals, 4), 4), 0, 1, 100, 4, mut bytes) == blood_meshopt.OK
     for i in 0..400u64 { assert (((bytes[i].to_u32() << 24).to_i32() >> 24).to_f32() / 127.0 - normals[i]).abs() < 0.02 }
 }
+
+/// Bytes of which many are 0 or 255, so that groups of all sizes and with many long numbers appear
+@overflow(wrap)
+priv fn stream(n: u64, seed: u32) -> Vec<u8> {
+    [if (x & 0x700) == 0 { 0u8 } else if (x & 0x700) == 0x100 { 255u8 } else { (x & 255).to_u8() } for x in noise(n, seed)]
+}
+
+/// The attributes in `body`, one byte after another like the text of KHR_meshopt_compression describes it. Returns how much of `body` they take.
+@overflow(wrap)
+priv fn step_by_step(body: [u8], newer: bool, count: u64, stride: u64, first: [u8], modes: [u8], mut out: [u8]) -> u64 {
+    let last = first.to_vec()
+    let most = std.num.min(8192 / stride & 0xfffffffffffffff0, 256)
+    let at: u64 = 1
+    let done: u64 = 0
+    while done < count {
+        let n = std.num.min(count - done, most)
+        let control = at
+        if newer { at += stride / 4 }
+        let planes: Vec<u8> = Vec.filled(256 * stride, 0u8)
+        for k in 0..stride {
+            let how = if newer { (body[control + k / 4].to_u64() >> (k % 4 * 2)) & 3 } else { 4 }
+            if how == 2 { continue }
+            if how == 3 { for i in 0..n { planes[k * 256 + i] = body[at + i] }; at += n; continue }
+            let groups = (n + 15) / 16
+            let heads = at
+            at += (groups + 3) / 4
+            for g in 0..groups {
+                let h = (body[heads + g / 4].to_u64() >> (g % 4 * 2)) & 3
+                let bits = if how == 0 { [0u64, 1, 2, 4][h] } else if how == 1 { [1u64, 2, 4, 8][h] } else { [0u64, 2, 4, 8][h] }
+                if bits == 0 { continue }
+                let far = at + bits * 2
+                for i in 0..16u64 {
+                    let b = body[at + i * bits / 8].to_u64()
+                    // numbers of one bit start with the lowest one, all others with the highest
+                    let v = (if bits == 1 { b >> (i % 8) } else { b >> (8 - bits - i * bits % 8) }) & ((1u64 << bits) - 1)
+                    if bits < 8 && v == (1u64 << bits) - 1 { v = body[far].to_u64(); far += 1 }
+                    planes[k * 256 + g * 16 + i] = (v & 255).to_u8()
+                }
+                at = far
+            }
+        }
+        for i in 0..n { for c in 0..stride / 4 {
+            let mode = modes[c]
+            let to = (done + i) * stride + c * 4
+            let d = [planes[(c * 4 + k) * 256 + i] for k in 0..4u64]
+            if mode == 0 { for k in 0..4u64 { last[c * 4 + k] = last[c * 4 + k] + ((d[k] >> 1) ^ (0 - (d[k] & 1))) } }
+            else if mode == 1 { for k in [0u64, 2] {
+                let v = std.bytes.load_u16_le(d, k)
+                let x = std.bytes.load_u16_le(last, c * 4 + k) + ((v >> 1) ^ (0 - (v & 1)))
+                last[c * 4 + k] = (x & 255).to_u8()
+                last[c * 4 + k + 1] = (x >> 8).to_u8()
+            } }
+            else {
+                let turn = (mode >> 4).to_u32()
+                let v = std.bytes.load_u32_le(d, 0).to_u64()
+                let x = ((v >> turn) | (v << (32 - turn))) & 0xffffffff
+                for k in 0..4u64 { last[c * 4 + k] = last[c * 4 + k] ^ ((x >> (k * 8)) & 255).to_u8() }
+            }
+            for k in 0..4u64 { out[to + k] = last[c * 4 + k] }
+        } }
+        done += n
+    }
+    at
+}
+
+test "attributes come out the same as one byte after another" {
+    let seed: u32 = 1
+    for newer in [false, true] { for stride in [4u64, 8, 12, 16, 20, 32, 44, 64, 256] { for count in [1u64, 15, 16, 31, 100, 256, 300] {
+        seed += 1
+        let body = stream(count * stride + count * stride / 2 + 4096, seed)
+        body[0] = if newer { 0xa1 } else { 0xa0 }
+        let r = noise(stride * 2, seed + 1000)
+        let first: Vec<u8> = [(r[i] & 255).to_u8() for i in 0..stride]
+        let modes: Vec<u8> = Vec.filled(stride / 4, 0u8)
+        if newer { for c in 0..stride / 4 { let x = r[stride + c]; modes[c] = if (x & 3) < 2 { (x & 3).to_u8() } else { (2 | ((x >> 4) & 15) << 4).to_u8() } } }
+        let want: Vec<u8> = Vec.filled(count * stride, 0u8)
+        let used = step_by_step(body, newer, count, stride, first, modes, mut want)
+        let packed = body[0..used].to_vec()
+        let tail = if newer { stride + stride / 4 } else { stride }
+        for _ in tail..if newer { 24u64 } else { 32u64 } { packed.push(0u8) }
+        for x in first { packed.push(x) }
+        if newer { for x in modes { packed.push(x) } }
+        let out: Vec<u8> = Vec.filled(count * stride, 1u8)
+        assert blood_meshopt.decode_into(packed, 0, 0, count.to_u32(), stride.to_u32(), mut out) == blood_meshopt.OK
+        assert out == want
+        // and anything may be wrong with it
+        for x in noise(20, seed) { let hurt = packed.clone(); hurt[x.to_u64() % packed.len()] = (x >> 16).to_u8(); let _ = blood_meshopt.decode_into(hurt, 0, 0, count.to_u32(), stride.to_u32(), mut out) }
+        assert blood_meshopt.decode_into(packed[0..packed.len() - 1], 0, 0, count.to_u32(), stride.to_u32(), mut out) != blood_meshopt.OK
+    } } }
+}
+
+test "indices of one and more bytes in any order" {
+    for every in [1u32, 2, 7, 17, 100] { for n in [1u64, 15, 16, 17, 33, 500] {
+        let r = noise(n, every)
+        let list: Vec<u32> = [(if r[i] % every == 0 { r[i] % 60000 } else { 30000 + (r[i] & 15) }) for i in 0..n]
+        let packed = blood_meshopt.encode_indices(list)
+        let (wide, narrow): (Vec<u8>, Vec<u8>) = (Vec.filled(n * 4, 0u8), Vec.filled(n * 2, 0u8))
+        assert blood_meshopt.decode_into(packed, 2, 0, n.to_u32(), 4, mut wide) == blood_meshopt.OK
+        assert blood_meshopt.decode_into(packed, 2, 0, n.to_u32(), 2, mut narrow) == blood_meshopt.OK
+        for i in 0..n { assert std.bytes.load_u32_le(wide, i * 4) == list[i]; assert std.bytes.load_u16_le(narrow, i * 2).to_u32() == list[i] }
+        for k in 0..packed.len() { assert blood_meshopt.decode_into(packed[0..k], 2, 0, n.to_u32(), 4, mut wide) != blood_meshopt.OK }
+    } }
+}

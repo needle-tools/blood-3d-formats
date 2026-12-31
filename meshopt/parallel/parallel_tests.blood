@@ -1,0 +1,31 @@
+namespace blood_meshopt.parallel_tests
+
+@overflow(wrap)
+priv fn noise(n: u64) -> Vec<u8> { let x: u32 = 7; let r: Vec<u8> = Vec.with_capacity<u8>(n); for i in 0..n { x = x * 1664525 + 1013904223; r.push(((x >> 24) & (if i % 3 == 0 { 3 } else { 63 })).to_u8()) }; r }
+
+test "several cores make the same" {
+    provide { std.tasks.PoolTasks } {
+        for stride in [4u64, 12, 36, 256] { for n in [0u64, 1, 300, 262144 / stride, 262144 / stride + 1, 2000000 / stride] {
+            let data = noise(n * stride)
+            assert blood_meshopt.parallel.encode_vertices(data, stride) == blood_meshopt.encode_vertices(data, stride)
+        } }
+        assert blood_meshopt.parallel.encode_vertices(noise(300000), 6).len() == 0
+    }
+}
+
+test "filters come out the same with several cores" {
+    provide { std.tasks.PoolTasks } {
+        for (filter, stride) in [(0u32, 8u32), (1, 4), (1, 8), (2, 8), (3, 4), (3, 12), (4, 4), (4, 8), (2, 4), (5, 8)] { for size in [1200u64, 600000] {
+            let n = size.to_u32() / stride
+            let data = noise(size)
+            // what the octahedral filter takes for 1
+            if filter == 1 { for i in 0..size { if i % stride.to_u64() == (stride / 2).to_u64() { data[i] = 127 } else if stride == 4 && i % 4 < 2 { data[i] = data[i] & 63 } } }
+            let packed = blood_meshopt.encode_vertices(data, stride.to_u64())
+            let (a, b): (Vec<u8>, Vec<u8>) = (Vec.filled(size, 0u8), Vec.filled(size, 0u8))
+            let r = blood_meshopt.decode_into(packed, 0, filter, n, stride, mut a)
+            assert blood_meshopt.parallel.decode_into(packed, 0, filter, n, stride, mut b) == r
+            assert r != blood_meshopt.OK || a == b
+            assert blood_meshopt.parallel.decode_into(packed[0..packed.len() / 2], 0, filter, n, stride, mut b) != blood_meshopt.OK
+        } }
+    }
+}
