@@ -1,0 +1,410 @@
+namespace gltf_write
+
+/// Draco makes the smallest files. Meshopt is several times faster to unpack, keeps morph targets, and packs animations too. With Draco, parts that have morph targets
+/// are packed with meshopt.
+@derive(Copy, Eq)
+pub enum Codec { Draco, Meshopt }
+
+/// A picture to put in place of one that the file has: PNG, JPEG, WebP or KTX2
+pub struct Picture { image: u64, data: Vec<u8> }
+
+/// meshes: how to pack them, or not at all. The bits are for Draco: positions, texture coordinates and others have this many for the longest side of their box, normals
+/// for each side of the square that they are folded onto.
+pub struct How { meshes: Option<Codec> = .Some(Codec.Draco), positions: u32 = 14, normals: u32 = 10, coords: u32 = 12, colors: u32 = 8, others: u32 = 12, pictures: Vec<Picture> = [] }
+
+/// An attribute to pack: its names in the part, and its accessor
+priv struct Input { names: Vec<str>, accessor: u64 }
+/// What is packed in one go, for all parts of meshes (mesh, primitive) that have exactly these accessors
+priv struct Job { key: str, inputs: Vec<Input>, targets: Vec<Vec<Input>>, indices: Option<u64>, users: Vec<(u64, u64)> }
+
+/// A stream for meshopt. text: the rest of its accessor
+priv struct Strand { text: str, data: Vec<u8>, count: u64, stride: u64, mode: str, filter: str }
+priv enum Made { Draco { p: blood_draco.Packed, box: str }, Streams { all: Vec<Strand> }, Left { why: str } }
+
+/// Parts with other extensions stay as they are, because these may point into their data
+priv fn may_pack(p: std.json.Value) -> bool {
+    if number_or(p, "mode", 4) != 4 { return false }
+    if p.get_view("extensions") is .Some(.Object { keys, .. }) { for i in 0..keys.len() { if keys[i] != "KHR_materials_variants" && !keys[i].starts_with("NEEDLE_") { return false } } }
+    true
+}
+
+priv fn inputs_of(v: std.json.Value) -> Option<Vec<Input>> {
+    let r: Vec<Input> = []
+    let .Object { keys, values } = v else { return .None }
+    for i in 0..keys.len() {
+        let .Some(a) = whole_of(values[i]) else { return .None }
+        let same = false
+        for k in 0..r.len() { if r[k].accessor == a && role_of(r[k].names[0]) == role_of(keys[i]) { r[k].names.push(keys[i].clone()); same = true } }
+        if !same { r.push(Input { names: [keys[i].clone()], accessor: a }) }
+    }
+    .Some(move r)
+}
+priv fn put_key(mut key: std.bytes.Bytes, list: Vec<Input>) { for i in list { key.push_u64(i.accessor); for n in i.names { key.push_str(","); key.push_str(n) }; key.push_str(";") }; key.push_str("|") }
+
+priv fn jobs_of(doc: std.json.Value, mut notes: Vec<str>) -> Vec<Job> {
+    let r: Vec<Job> = []
+    let seen: std.Map<str, u64> = std.Map.new<str, u64>()
+    for m in 0..count_of(doc, "meshes") {
+        let .Some(mesh) = item(doc, "meshes", m) else { continue }
+        for p in 0..count_of(mesh, "primitives") {
+            let .Some(prim) = item(mesh, "primitives", p) else { continue }
+            if extension(prim, "KHR_draco_mesh_compression") is .Some(_) { continue }
+            if !may_pack(prim) { notes.push("mesh $m, part $p isn't packed: it has no plain triangles"); continue }
+            let .Some(a) = prim.get_view("attributes") else { continue }
+            let .Some(inputs) = inputs_of(a) else { continue }
+            if number(a, "POSITION") is .None { continue }
+            let key = std.bytes.Bytes.with_capacity(128)
+            put_key(mut key, inputs)
+            let targets: Vec<Vec<Input>> = []
+            for t in 0..count_of(prim, "targets") { if item(prim, "targets", t) is .Some(x) { if inputs_of(x) is .Some(list) { put_key(mut key, list); targets.push(move list) } } }
+            let indices = number(prim, "indices")
+            if indices is .Some(i) { key.push_str("#"); key.push_u64(i) }
+            let name = text_from(move key)
+            if seen.get_view(name) is .Some(k) { r[k.to_owned()].users.push((m, p)); continue }
+            seen.insert(name.clone(), r.len())
+            r.push(Job { key: name, inputs: move inputs, targets: move targets, indices, users: [(m, p)] })
+        }
+    }
+    r
+}
+
+/// The columns of a job, those of its targets last, and its triangles
+priv struct Cloth { columns: Vec<Column>, names: Vec<(str, bool)>, indices: Vec<u32>, count: u64 }
+@overflow(wrap)
+priv fn cloth_of(j: Job, doc: std.json.Value, bin: [u8]) -> Option<Cloth> {
+    let r = Cloth { columns: [], names: [], indices: [], count: 0 }
+    for t in 0..j.targets.len() + 1 { for i in if t == 0 { j.inputs.clone() } else { j.targets[t - 1].clone() } {
+        let .Some(made) = column_of(doc, i.accessor, bin, role_of(i.names[0])) else { return .None }
+        let (c, n) = move made
+        if r.count != 0 && n != r.count { return .None }
+        r.count = n
+        r.names.push((i.names[0].clone(), t != 0))
+        r.columns.push(move c)
+    } }
+    if j.indices is .Some(x) {
+        let .Some(made) = column_of(doc, x, bin, .Generic) else { return .None }
+        if made.0.reals.len() > 0 || made.0.size != 1 { return .None }
+        for v in made.0.wholes { let u = v.to_u32(); if u.to_u64() >= r.count { return .None }; r.indices.push(u) }
+    } else { for v in 0..r.count { r.indices.push(v.to_u32()) } }
+    r.indices.truncate(r.indices.len() / 3 * 3)
+    if r.indices.len() == 0 { return .None }
+    // Only the vertices that the triangles use, each once
+    r.count = weld(mut r.columns, mut r.indices, r.count)
+    .Some(move r)
+}
+
+/// Less than what the description of packed data takes
+priv fn is_small(c: Cloth) -> bool { c.count * c.columns.len() < 24 }
+
+@overflow(wrap)
+priv fn with_draco(c: Cloth, how: How) -> Made {
+    let streams: Vec<blood_draco.Stream> = []
+    let box = ""
+    let all: Vec<u32> = Vec.with_capacity<u32>(c.count)
+    for i in 0..c.count { all.push(i.to_u32()) }
+    for x in c.columns {
+        if x.role == .Position { box = limits_of(x, all) }
+        if x.reals.len() == 0 { streams.push(blood_draco.plain(x.role, x.component, x.size, x.wholes.clone())); continue }
+        let bits = match x.role { .Position => how.positions, .Normal => how.normals, .Color => how.colors, .TexCoord => how.coords, .Generic => how.others }
+        let made = if x.role == .Normal && x.size == 3 { blood_draco.octahedral(bits, x.reals) } else { blood_draco.quantized(x.role, x.size, bits, x.reals) }
+        let .Some(s) = made else { return .Left { why: "it has numbers that aren't finite" } }
+        streams.push(move s)
+    }
+    match blood_draco.pack(streams, c.indices, c.count) { .Some(p) => .Draco { p, box }, .None => .Left { why: "all its triangles are empty" } }
+}
+
+@overflow(wrap)
+priv fn with_meshopt(c: Cloth) -> Made {
+    let indices = blood_meshopt.sorted(c.indices, c.count)
+    // Vertices are numbered as the triangles meet them
+    let name: Vec<u32> = Vec.filled(c.count, NONE)
+    let order: Vec<u32> = Vec.with_capacity<u32>(c.count)
+    for i in 0..indices.len() {
+        let v = indices[i].to_u64()
+        if name[v] == NONE { name[v] = order.len().to_u32(); order.push(v.to_u32()) }
+        indices[i] = name[v]
+    }
+    // Targets use the steps of the positions that they move
+    let step: i32 = -15
+    let sets: u64 = 0
+    for i in 0..c.columns.len() {
+        if c.names[i].0.starts_with("WEIGHTS_") { sets += 1 }
+        if c.names[i].0 == "POSITION" && !c.names[i].1 && c.columns[i].reals.len() > 0 { if blood_draco.extent(3, c.columns[i].reals) is .Some((_, long)) { step = blood_meshopt.step_for(long, 15) } }
+    }
+    let r: Vec<Strand> = []
+    for i in 0..c.columns.len() { r.push(strand_of(c.columns[i], c.names[i].0, c.names[i].1, sets < 2, order, step)) }
+    let wide = order.len() > 65535
+    let (kind, n) = (if wide { 5125u32 } else { 5123 }, indices.len())
+    r.push(Strand { text: "\"type\":\"SCALAR\",\"componentType\":$kind,\"count\":$n", data: blood_meshopt.pack_triangles(indices), count: n, stride: if wide { 4 } else { 2 }, mode: "TRIANGLES", filter: "" })
+    .Streams { all: move r }
+}
+
+/// One attribute as a stream, vertices in `order`
+@overflow(wrap)
+priv fn strand_of(c: Column, name: str, target: bool, single: bool, order: Vec<u32>, step: i32) -> Strand {
+    let (n, kind) = (order.len(), SHAPES[c.size])
+    if c.reals.len() == 0 {
+        let wide = bytes_of(c.component)
+        let out = std.bytes.Bytes.with_capacity(n * c.size * wide + 16)
+        for o in order {
+            for k in 0..c.size { let x = c.wholes[o.to_u64() * c.size + k].to_u32(); for b in 0..wide { out.push_byte(((x >> (b * 8).to_u32()) & 255).to_u8()) } }
+            pad4(mut out, 0u8)
+        }
+        let whole = if c.divide > 1.0 { ",\"normalized\":true" } else { "" }
+        let box = if c.role == .Position { limits_of(c, order) } else { "" }
+        let stride = out.len() / n
+        return Strand { text: "\"type\":\"$kind\",\"componentType\":${c.component},\"count\":$n$whole$box", data: blood_meshopt.pack_vertices(out.view_of(), stride), count: n, stride, mode: "ATTRIBUTES", filter: "" }
+    }
+    let v: Vec<f32> = Vec.with_capacity<f32>(n * c.size)
+    for o in order { for k in 0..c.size { v.push(c.reals[o.to_u64() * c.size + k]) } }
+    if !target && (name == "NORMAL" || name == "TANGENT") && c.size > 2 {
+        return Strand { text: "\"type\":\"$kind\",\"componentType\":5120,\"normalized\":true,\"count\":$n", data: blood_meshopt.pack_vertices(blood_meshopt.to_octahedral(v, c.size), 4), count: n, stride: 4, mode: "ATTRIBUTES", filter: "OCTAHEDRAL" }
+    }
+    let (least, most) = (0.0f32, 0.0f32)
+    for x in v { least = least.min(x); most = most.max(x) }
+    if !target && least >= 0.0 && most <= 1.0 && c.size > 1 && (c.role == .Color || name.starts_with("WEIGHTS_")) {
+        let out: Vec<u8> = Vec.with_capacity<u8>(n * 4)
+        for i in 0..n {
+            let each = [0u32; 4]
+            let (sum, top) = (0u32, 0u64)
+            for k in 0..c.size { each[k] = (v[i * c.size + k] * 255.0 + 0.5).to_u32(); sum += each[k]; if each[k] > each[top] { top = k } }
+            // The weights of a vertex still have to add up to one
+            if c.role != .Color && single && sum > 251 && sum < 260 { each[top] = each[top] + 255 - sum }
+            for k in 0..4u64 { out.push(each[k].to_u8()) }
+        }
+        return Strand { text: "\"type\":\"$kind\",\"componentType\":5121,\"normalized\":true,\"count\":$n", data: blood_meshopt.pack_vertices(out, 4), count: n, stride: 4, mode: "ATTRIBUTES", filter: "" }
+    }
+    let stride = c.size * 4
+    if c.role == .Generic && !target { return Strand { text: "\"type\":\"$kind\",\"componentType\":5126,\"count\":$n", data: blood_meshopt.pack_vertices(as_bytes(v), stride), count: n, stride, mode: "ATTRIBUTES", filter: "" } }
+    let e = if c.role == .Position { step } else if name == "NORMAL" || name == "TANGENT" { -7 } else { blood_meshopt.step_for(most - least, if c.role == .Color { 10 } else { 13 }) }
+    let data = blood_meshopt.to_exponential(v, e)
+    // The box is that of the numbers that come out again
+    let box = ""
+    if c.role == .Position {
+        let same: Vec<u32> = Vec.with_capacity<u32>(n)
+        for i in 0..n { same.push(i.to_u32()) }
+        let now: Vec<f32> = Vec.with_capacity<f32>(v.len())
+        for i in 0..v.len() { let x = std.bytes.load_u32_le(data, i * 4); now.push(((x << 8).to_i32() >> 8).to_f32() * std.f32.pow(2.0, ((x.to_i32()) >> 24).to_f32())) }
+        box = limits_of(Column { size: c.size, reals: move now, wholes: [], role: c.role, component: 5126, divide: 1.0 }, same)
+    }
+    Strand { text: "\"type\":\"$kind\",\"componentType\":5126,\"count\":$n$box", data: blood_meshopt.pack_vertices(data, stride), count: n, stride, mode: "ATTRIBUTES", filter: "EXPONENTIAL" }
+}
+priv fn as_bytes(v: [f32]) -> Vec<u8> { let out = std.bytes.Bytes.with_capacity(v.len() * 4); for x in v { out.push_u32_le(x.to_bits()) }; std.bytes.Bytes.into_vec(move out) }
+
+/// Marks the accessors that something refers to. Too many marks only keep more data
+priv fn mark_accessors(v: std.json.Value, mut kept: Vec<bool>) {
+    match v {
+        .Object { keys, values } => { for i in 0..keys.len() {
+            let key: view str = keys[i]
+            if key == "indices" || key == "inverseBindMatrices" || key == "input" || key == "output" || key == "accessor" { mark(values[i], mut kept) }
+            else if key == "attributes" { mark_each(values[i], mut kept) }
+            else if key == "targets" { for t in 0..values[i].len() { if values[i].at_view(t) is .Some(x) { mark_each(x, mut kept) } } }
+            mark_accessors(values[i], mut kept)
+        } }
+        .List { items } => { for i in 0..items.len() { mark_accessors(items[i], mut kept) } }
+        _ => {}
+    }
+}
+priv fn mark_each(v: std.json.Value, mut kept: Vec<bool>) { if v is .Object { values, .. } { for i in 0..values.len() { mark(values[i], mut kept) } } }
+
+/// Accessors that get new data: the number of the old one if nothing else needs that, otherwise a new number
+priv struct Places { kept: Vec<bool>, count: u64 }
+priv fn Places.put(mut p: Places, old: Option<u64>, move text: str, mut edits: Vec<Edit>) -> u64 {
+    if old is .Some(a) { if a < p.kept.len() { if !p.kept[a] { p.kept[a] = true; edits.push(Edit { path: "/accessors/$a", text }); return a } } }
+    edits.push(Edit { path: "/accessors/+", text })
+    p.count += 1
+    p.count - 1
+}
+/// An accessor without its place in the file, for `count` vertices. box: its limits, if it needs any
+priv fn bare_accessor(doc: std.json.Value, a: u64, count: u64, box: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"count\":$count")
+    if item(doc, "accessors", a) is .Some(x) { put_others(mut out, x, ["bufferView", "byteOffset", "count", "min", "max", "sparse"]) }
+    out.push_str(box)
+    out.push_str("}")
+    text_from(move out)
+}
+/// Adds a compressed stream and answers its view
+priv fn Model.stream(mut m: Model, s: Strand, mut views: u64, mut edits: Vec<Edit>) -> u64 {
+    let filter = if s.filter.len() > 0 { ",\"filter\":\"${s.filter}\"" } else { "" }
+    // Only vertices have a stride in glTF itself
+    let stride = if s.mode == "ATTRIBUTES" && s.text.starts_with("\"type\"") { ",\"byteStride\":${s.stride}" } else { "" }
+    while m.bin.len() & 3 != 0 { m.bin.push(0u8) }
+    let (from, size, whole) = (m.bin.len(), s.data.len(), s.count * s.stride)
+    m.bin.append_copy(s.data)
+    edits.push(Edit { path: "/bufferViews/+", text: "{\"buffer\":0,\"byteLength\":$whole$stride,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":$from,\"byteLength\":$size,\"byteStride\":${s.stride},\"count\":${s.count},\"mode\":\"${s.mode}\"$filter}}}" })
+    views += 1
+    views - 1
+}
+
+/// Packs meshes and, with meshopt, animations, and puts new pictures in. What can't be packed stays as it is, with a note.
+@overflow(wrap)
+pub fn Model.pack(mut m: Model, how: How) needs { std.tasks.Tasks } fails { Bad } {
+    let edits: Vec<Edit> = []
+    let views = count_of(m.doc, "bufferViews")
+    let names: Vec<str> = []
+    let p = Places { kept: Vec.filled(count_of(m.doc, "accessors"), false), count: count_of(m.doc, "accessors") }
+    if how.meshes is .Some(codec) {
+        let notes: Vec<str> = []
+        let jobs = jobs_of(m.doc, mut notes)
+        let (doc, bin): (view std.json.Value, [u8]) = (m.doc, m.bin)
+        let made = std.tasks.par_map_dynamic(jobs, 1) { j => match cloth_of(j, doc, bin) {
+            .None => Made.Left { why: "its data can't be read" },
+            .Some(c) => if is_small(c) { Made.Left { why: "" } } else if codec == .Draco && j.targets.len() == 0 { with_draco(c, how) } else { with_meshopt(c) },
+        } }
+        // Whatever isn't packed keeps its accessors
+        let packed = Set.new<(u64, u64)>()
+        for j in 0..jobs.len() { if made[j] is .Left { why } { let (a, b) = jobs[j].users[0]; if why.len() > 0 { notes.push("mesh $a, part $b isn't packed: $why") } } else { for u in jobs[j].users { packed.insert(u) } } }
+        if m.doc is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != "meshes" && keys[i] != "accessors" { mark_accessors(values[i], mut p.kept) } } }
+        for a in 0..count_of(m.doc, "meshes") { if item(m.doc, "meshes", a) is .Some(mesh) { for b in 0..count_of(mesh, "primitives") { if !packed.contains((a, b)) { if item(mesh, "primitives", b) is .Some(prim) { mark_accessors(prim, mut p.kept) } } } } }
+        for n in move notes { m.notes.push(n) }
+        if codec == .Meshopt { m.pack_animations(mut p, mut views, mut edits, mut names) }
+        for j in 0..jobs.len() {
+            let job: view Job = jobs[j]
+            // The new accessors: those of the inputs, of the targets, and the indices
+            let at: Vec<u64> = []
+            let last: u64 = 0
+            let extra = ""
+            match made[j] {
+                .Left { .. } => { continue }
+                .Draco { p: x, box } => {
+                    let v = add_view(mut m, x.data, "", mut views, mut edits)
+                    let list = ""
+                    for k in 0..job.inputs.len() {
+                        let first: view str = job.inputs[k].names[0]
+                        at.push(p.put(.Some(job.inputs[k].accessor), bare_accessor(m.doc, job.inputs[k].accessor, x.vertices, if first == "POSITION" { box } else { "" }), mut edits))
+                        for n in job.inputs[k].names { let q = std.json.encode(n); list = if list.len() == 0 { "$q:$k" } else { "$list,$q:$k" } }
+                    }
+                    let kind = if x.vertices > 65535 { 5125u32 } else { 5123 }
+                    last = p.put(job.indices, "{\"type\":\"SCALAR\",\"componentType\":$kind,\"count\":${x.faces * 3}}", mut edits)
+                    extra = "{\"bufferView\":$v,\"attributes\":{$list}}"
+                    if !names.contains("KHR_draco_mesh_compression") { names.push("KHR_draco_mesh_compression") }
+                }
+                .Streams { all } => {
+                    let old: Vec<Option<u64>> = []
+                    for i in job.inputs { old.push(.Some(i.accessor)) }
+                    for t in job.targets { for i in t { old.push(.Some(i.accessor)) } }
+                    old.push(job.indices)
+                    for k in 0..all.len() { let v = m.stream(all[k], mut views, mut edits); at.push(p.put(old[k], "{\"bufferView\":$v,${all[k].text}}", mut edits)) }
+                    last = at[at.len() - 1]
+                    for n in ["EXT_meshopt_compression", "KHR_mesh_quantization"] { if !names.contains(n) { names.push(n.clone()) } }
+                }
+            }
+            for (a, b) in job.users {
+                let path = "/meshes/$a/primitives/$b"
+                let k: u64 = 0
+                for i in job.inputs { for n in i.names { edits.push(Edit { path: "$path/attributes/$n", text: "${at[k]}" }) }; k += 1 }
+                for t in 0..job.targets.len() { for i in job.targets[t] { for n in i.names { edits.push(Edit { path: "$path/targets/$t/$n", text: "${at[k]}" }) }; k += 1 } }
+                edits.push(Edit { path: "$path/indices", text: "$last" })
+                if extra.len() > 0 {
+                    let has = match item(m.doc, "meshes", a) { .Some(mesh) => match item(mesh, "primitives", b) { .Some(prim) => prim.get_view("extensions") is .Some(_), .None => false }, .None => false }
+                    edits.push(if has { Edit { path: "$path/extensions/KHR_draco_mesh_compression", text: extra.clone() } } else { Edit { path: "$path/extensions", text: "{\"KHR_draco_mesh_compression\":$extra}" } })
+                }
+            }
+        }
+        // Accessors that nothing needs any more are empty, so that others keep their numbers
+        for a in 0..p.kept.len() { if !p.kept[a] { edits.push(Edit { path: "/accessors/$a", text: "{\"componentType\":5121,\"count\":1,\"type\":\"SCALAR\"}" }) } }
+    }
+    let gone = m.put_pictures(how.pictures, mut views, mut edits, mut names)?
+    if views > 0 && m.doc.get_view("bufferViews") is .None { m.doc = edited(m.doc, [Edit { path: "/bufferViews", text: "[]" }])? }
+    m.doc = edited(m.doc, edits)?
+    put_names(mut m, names, gone)?
+}
+
+/// Tracks of animations and matrices of skins as streams, one for each kind of data. Accessors that something else uses too stay as they are.
+@overflow(wrap)
+priv fn Model.pack_animations(mut m: Model, mut p: Places, mut views: u64, mut edits: Vec<Edit>, mut names: Vec<str>) {
+    // 1: as it is, 2: rotations, 3: places and sizes. Splines of rotations stay as they are: the signs of their keys and slopes belong together
+    let ways: Vec<u32> = Vec.filled(p.kept.len(), 0u32)
+    for i in 0..count_of(m.doc, "animations") { if item(m.doc, "animations", i) is .Some(x) {
+        for c in 0..count_of(x, "channels") { if item(x, "channels", c) is .Some(ch) { if item(x, "samplers", number_or(ch, "sampler", 0xffffffff)) is .Some(s) {
+            let path = match ch.get_view("target") { .Some(t) => text_of(t, "path"), .None => "" }
+            put_way(mut ways, number(s, "input"), 1)
+            put_way(mut ways, number(s, "output"), if path == "rotation" && text_of(s, "interpolation") != "CUBICSPLINE" { 2 } else if path == "translation" || path == "scale" { 3 } else { 1 })
+        } } }
+    } }
+    for i in 0..count_of(m.doc, "skins") { if item(m.doc, "skins", i) is .Some(s) { put_way(mut ways, number(s, "inverseBindMatrices"), 1) } }
+    // Those that a mesh or an extension uses are left alone
+    let others: Vec<bool> = Vec.filled(p.kept.len(), false)
+    if m.doc is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != "animations" && keys[i] != "skins" && keys[i] != "accessors" { mark_accessors(values[i], mut others) } } }
+    let reels: Vec<(u32, u64, Vec<u8>, Vec<(u64, u64)>)> = []
+    for a in 0..ways.len() {
+        if ways[a] == 0 || others[a] { continue }
+        let .Some(x) = item(m.doc, "accessors", a) else { continue }
+        let kind = text_of(x, "type")
+        let size: u64 = if kind == "SCALAR" { 1 } else if kind == "VEC3" { 3 } else if kind == "VEC4" { 4 } else if kind == "MAT4" { 16 } else { continue }
+        if number_or(x, "componentType", 0) != 5126 || x.get_view("sparse") is .Some(_) { continue }
+        let .Some(at) = place_of_data(m.doc, x, 5126, size, number_or(x, "count", 0), m.bin.len()) else { continue }
+        let v = reals(m.bin, at)
+        let way = ways[a]
+        for f in v { if f - f != 0.0 { way = 1 } }
+        if way == 2 { if size != 4 { way = 1 } else { for i in 0..v.len() / 4 { let sum = v[i * 4] * v[i * 4] + v[i * 4 + 1] * v[i * 4 + 1] + v[i * 4 + 2] * v[i * 4 + 2] + v[i * 4 + 3] * v[i * 4 + 3]; if !(sum > 0.999 && sum < 1.001) { way = 1; break } } } }
+        if way == 3 && size != 3 { way = 1 }
+        let data: Vec<u8> = []
+        // Every key has its own step: 12 bits for the largest of its three numbers
+        if way == 2 { data = blood_meshopt.to_quaternions(v) } else if way == 3 { for i in 0..v.len() / 3 { let far = v[i * 3].abs().max(v[i * 3 + 1].abs()).max(v[i * 3 + 2].abs()); data.append_copy(blood_meshopt.to_exponential(v[i * 3..i * 3 + 3], blood_meshopt.step_for(far, 11))) } } else { data = as_bytes(v) }
+        let stride = if way == 2 { 8 } else { size * 4 }
+        let k: u64 = 0
+        while k < reels.len() && (reels[k].0 != way || reels[k].1 != stride) { k += 1 }
+        if k == reels.len() { reels.push((way, stride, [], [])) }
+        reels[k].3.push((a, reels[k].2.len()))
+        reels[k].2.append_copy(data)
+    }
+    for r in reels {
+        let (way, stride, data, list) = r
+        // `mode` first: these views have no stride of their own
+        let small = blood_meshopt.pack_vertices(data, stride)
+        // A few keys take less as they are
+        if small.len() + 200 > data.len() { continue }
+        let v = m.stream(Strand { text: "", data: move small, count: data.len() / stride, stride, mode: "ATTRIBUTES", filter: if way == 2 { "QUATERNION" } else if way == 3 { "EXPONENTIAL" } else { "" } }, mut views, mut edits)
+        for (a, from) in list {
+            edits.push(Edit { path: "/accessors/$a/bufferView", text: "$v" })
+            edits.push(Edit { path: "/accessors/$a/byteOffset", text: "$from" })
+            if way != 1 { edits.push(Edit { path: "/accessors/$a/min", text: "" }); edits.push(Edit { path: "/accessors/$a/max", text: "" }) }
+            if way == 2 { edits.push(Edit { path: "/accessors/$a/componentType", text: "5122" }); edits.push(Edit { path: "/accessors/$a/normalized", text: "true" }) }
+        }
+        if !names.contains("EXT_meshopt_compression") { names.push("EXT_meshopt_compression") }
+    }
+}
+priv fn put_way(mut ways: Vec<u32>, a: Option<u64>, w: u32) { if a is .Some(i) { if i < ways.len() { ways[i] = if ways[i] == 0 || ways[i] == w { w } else { 1 } } } }
+
+priv const PICTURE_EXTENSIONS: [(str, str); 3] = [("KHR_texture_basisu", "image/ktx2"), ("EXT_texture_webp", "image/webp"), ("EXT_texture_avif", "image/avif")]
+
+/// New data for images. Textures then name the extension that their picture needs, and only that one. Answers the extensions that no texture has any more
+priv fn Model.put_pictures(mut m: Model, pictures: Vec<Picture>, mut views: u64, mut edits: Vec<Edit>, mut names: Vec<str>) -> Vec<str> fails { Bad } {
+    let gone: Vec<str> = []
+    if pictures.len() == 0 { return gone }
+    let mimes: Vec<str> = Vec.filled(count_of(m.doc, "images"), "")
+    for p in pictures {
+        let i = p.image
+        let mime = mime_of(p.data)
+        if i >= mimes.len() || mime.len() == 0 { fail Bad { why: "image $i isn't there, or its new data is no picture that glTF has" } }
+        mimes[i] = mime.clone()
+        let v = add_view(mut m, p.data, "", mut views, mut edits)
+        let name = match item(m.doc, "images", i) { .Some(im) => match im.get_view("name") { .Some(n) => { let q = n.encode(); ",\"name\":$q" }, .None => "" }, .None => "" }
+        edits.push(Edit { path: "/images/$i", text: "{\"bufferView\":$v,\"mimeType\":\"$mime\"$name}" })
+    }
+    let used = [false; 3]
+    for t in 0..count_of(m.doc, "textures") {
+        let .Some(x) = item(m.doc, "textures", t) else { continue }
+        // The picture that a program shows if it knows all extensions
+        let shown = number(x, "source")
+        let has = [false; 3]
+        for k in 0..3u64 { if extension(x, PICTURE_EXTENSIONS[2 - k].0) is .Some(e) { has[2 - k] = true; if number(e, "source") is .Some(s) { shown = .Some(s) } } }
+        let new = false
+        if shown is .Some(s) { if s < mimes.len() { new = mimes[s].len() > 0 } }
+        if !new { for k in 0..3u64 { used[k] = used[k] || has[k] }; continue }
+        let s = shown ?? 0
+        let text = ""
+        for k in 0..3u64 { if mimes[s] == PICTURE_EXTENSIONS[k].1 { used[k] = true; let n = PICTURE_EXTENSIONS[k].0; text = "\"$n\":{\"source\":$s}"; if !names.contains(n) { names.push(n) } } }
+        edits.push(Edit { path: "/textures/$t/source", text: if text.len() == 0 { "$s" } else { "" } })
+        if x.get_view("extensions") is .Some(.Object { keys, values }) { for i in 0..keys.len() {
+            let mine = false
+            for e in PICTURE_EXTENSIONS { if e.0 == keys[i] { mine = true } }
+            if !mine { let (q, v) = (std.json.encode(keys[i]), values[i].encode()); text = if text.len() == 0 { "$q:$v" } else { "$text,$q:$v" } }
+        } }
+        edits.push(Edit { path: "/textures/$t/extensions", text: if text.len() > 0 { "{$text}" } else { "" } })
+    }
+    for k in 0..3u64 { if !used[k] { gone.push(PICTURE_EXTENSIONS[k].0.clone()) } }
+    gone
+}

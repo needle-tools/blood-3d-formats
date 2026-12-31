@@ -1,0 +1,220 @@
+namespace blood_exr
+
+// DWAA and DWAB, the lossy compression by DreamWorks Animation: cosine transforms of 8 by 8 pixels, on half floats that went through a curve. It follows OpenEXR's code
+// (ImfDwaCompressor), see NOTICE.md.
+
+/// For every half float in a file, the light it stands for, also as a half float
+@overflow(wrap)
+priv fn curve_of() -> Vec<u16> needs { std.tasks.Tasks } {
+    let out: Vec<u16> = Vec.filled(65536, 0u16)
+    std.tasks.par_for_chunks_mut(mut out, 4096) { at, mut some => for i in 0..some.len() {
+        let bits = at * 4096 + i
+        if bits & 0x7c00 == 0x7c00 { continue }
+        let f = std.f32.abs(f16.to_f32(f16.from_bits(bits.to_u16())))
+        let v = f16.to_bits(f32.to_f16(if f <= 1.0 { std.f32.pow(f, 2.2) } else { std.f32.pow(9.0250135, f - 1.0) }))
+        some[i] = v | (bits & 0x8000).to_u16()
+    } }
+    out
+}
+
+/// Where the coefficients go. The block lies on its side, because `columns` runs first for what are rows.
+priv const ZIGZAG: [u8; 64] = [
+    0, 8, 1, 2, 9, 16, 24, 17, 10, 3, 4, 11, 18, 25, 32, 40,
+    33, 26, 19, 12, 5, 6, 13, 20, 27, 34, 41, 48, 56, 49, 42, 35,
+    28, 21, 14, 7, 15, 22, 29, 36, 43, 50, 57, 58, 51, 44, 37, 30,
+    23, 31, 38, 45, 52, 59, 60, 53, 46, 39, 47, 54, 61, 62, 55, 63]
+
+/// The inverse cosine transform of all eight columns
+@inline(always)
+priv fn columns(mut d: [simd<f32, 8>; 8]) {
+    let a = std.simd.f32x8.splat(0.35355339)
+    let b = std.simd.f32x8.splat(0.49039264)
+    let c = std.simd.f32x8.splat(0.46193977)
+    let e = std.simd.f32x8.splat(0.27778512)
+    let f = std.simd.f32x8.splat(0.19134172)
+    let g = std.simd.f32x8.splat(0.09754516)
+    let k = std.simd.f32x8.splat(0.41573481)
+    let b0 = b * d[1] + k * d[3] + e * d[5] + g * d[7]
+    let b1 = k * d[1] - g * d[3] - b * d[5] - e * d[7]
+    let b2 = e * d[1] - b * d[3] + g * d[5] + k * d[7]
+    let b3 = g * d[1] - e * d[3] + k * d[5] - b * d[7]
+    let t0 = a * (d[0] + d[4])
+    let t3 = a * (d[0] - d[4])
+    let t1 = c * d[2] + f * d[6]
+    let t2 = f * d[2] - c * d[6]
+    let g0 = t0 + t1
+    let g1 = t3 + t2
+    let g2 = t3 - t2
+    let g3 = t0 - t1
+    d = [g0 + b0, g1 + b1, g2 + b2, g3 + b3, g3 - b3, g2 - b2, g1 - b1, g0 - b0]
+}
+
+/// The next block. Its average is `dc`, the rest comes from `ac`, where 0xff00 ends the block and 0xffNN skips NN values. False if `ac` ends too early.
+@inline(always)
+@overflow(wrap)
+priv fn block(ac: [u16], mut at: u64, dc: u16, mut d: [simd<f32, 8>; 8]) -> bool {
+    let raw = [0.0f32; 64]
+    raw[0] = f16.to_f32(f16.from_bits(dc))
+    let i: u64 = 1
+    let any = false
+    while i < 64 {
+        if at >= ac.len() { return false }
+        let v = ac[at]
+        at += 1
+        if v >> 8u16 == 0xffu16 { if v == 0xff00u16 { break }; i += (v & 0xffu16).to_u64(); continue }
+        raw[ZIGZAG[i].to_u64()] = f16.to_f32(f16.from_bits(v))
+        any = true
+        i += 1
+    }
+    if !any { d = [std.simd.f32x8.splat(raw[0] * 0.125); 8]; return true }
+    for r in 0..8u64 { d[r] = std.simd.f32x8.load_slice(raw, r * 8) }
+    columns(mut d)
+    let turned = [0.0f32; 64]
+    for r in 0..8u64 { let v = std.simd.f32x8.to_array(d[r]); for c in 0..8u64 { turned[c * 8 + r] = v[c] } }
+    for r in 0..8u64 { d[r] = std.simd.f32x8.load_slice(turned, r * 8) }
+    columns(mut d)
+    true
+}
+
+/// `n` values of a row -> bytes from `o` on, in the type of the channel
+@inline(always)
+@overflow(wrap)
+priv fn put(v: simd<f32, 8>, p: Plane, curve: [u16], curved: bool, n: u64, mut raw: [u8], o: u64) {
+    let h = halved(v)
+    if curved { for i in 0..8u64 { h[i] = curve[h[i].to_u64()] } }
+    if p.kind == 1 { for i in 0..n { std.bytes.store_u16_le_slice(mut raw, o + i * 2, h[i]) } }
+    else { for i in 0..n { std.bytes.store_u32_le_slice(mut raw, o + i * 4, f32.to_bits(f16.to_f32(f16.from_bits(h[i])))) } }
+}
+
+/// `n` bytes of a zlib stream from byte `at` of `x`
+priv fn unzipped(x: [u8], at: u64, size: u64, n: u64) -> Option<Vec<u8>> {
+    let out = std.Vec.zeroed_u8(n + 64)
+    if n > 0 && !unzip(x[at..], size, mut out, n) { return .None }
+    .Some(out)
+}
+
+/// Half floats from `n` bytes
+@overflow(wrap)
+priv fn words(x: [u8], n: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.filled(n / 2, 0u16)
+    for i in 0..out.len() { out[i] = std.bytes.load_u16_le(x, i * 2) }
+    out
+}
+
+/// Whether a rule for the channel `name` is for `full`: the same name, or one with a layer in front
+priv fn fits(full: str, name: str) -> bool {
+    let (n, k) = (full.len(), name.len())
+    full.ends_with(name) && (n == k || full.byte(n - k - 1) == 46u8)
+}
+
+/// A DWA chunk -> rows of the channels, `line` bytes each
+@overflow(wrap)
+priv fn dwa(head: Head, c: Chunk, x: [u8], line: u64, curve: [u16], mut raw: [u8], mut tab: [u32], mut len: [u8]) -> bool {
+    if c.size < 90 { return false }
+    // version; sizes of the bytes that are only zipped, unpacked and packed; packed sizes of AC, DC and RLE; RLE before and after its runs; numbers of AC and DC values; zlib for AC
+    let n = [0u64; 11]
+    for i in 0..11u64 { n[i] = std.bytes.load_u64_le(x, i * 8); if n[i] > 0xffffffff { return false } }
+    let rules_size = std.bytes.load_u16_le(x, 88).to_u64()
+    let ac_at = 88 + rules_size + n[2]
+    let dc_at = ac_at + n[3]
+    let rle_at = dc_at + n[4]
+    if n[0] < 2 || rules_size < 2 || rle_at + n[5] > c.size { return false }
+    let area = c.w * c.h
+    let wide = (c.w + 7) / 8
+    let high = (c.h + 7) / 8
+    let blocks = wide * high
+    let many = head.planes.len()
+    if n[8] > blocks * many * 64 || n[9] > blocks * many || n[1] > area * many * 4 || n[7] > area * many * 4 || n[6] > n[7] * 2 + 16 { return false }
+
+    // how each channel is stored (0 zipped, 1 cosine transform, 2 RLE), and which three are luma and chroma
+    let ways: Vec<u8> = Vec.filled(many, 0u8)
+    let mixed = [many; 3]
+    let rules = x[90..88 + rules_size]
+    let at: u64 = 0
+    while at < rules.len() {
+        let end = at
+        while end < rules.len() && rules[end] != 0u8 { end += 1 }
+        if rules.len() - end < 3 { return false }
+        let name = str.from_utf8_lossy(rules[at..end])
+        let how = rules[end + 1]
+        for p in 0..many {
+            if head.planes[p].kind != rules[end + 2].to_u32() || !fits(head.planes[p].name, name) { continue }
+            ways[p] = (how >> 2u8) & 3u8
+            let k = (how >> 4u8).to_u64()
+            if k >= 1 && k <= 3 { mixed[k - 1] = p }
+        }
+        at = end + 3
+    }
+
+    let ac: Vec<u16> = Vec.filled(if n[10] == 0 { n[8] } else { 0 }, 0u16)
+    if n[8] > 0 {
+        if n[10] == 0 { if !piz_codes(x, ac_at, n[3], mut len, mut tab, mut ac, n[8]) { return false } }
+        else { let .Some(b) = unzipped(x, ac_at, n[3], n[8] * 2) else { return false }; ac = words(b, n[8] * 2) }
+    }
+    let .Some(dc_bytes) = unzipped(x, dc_at, n[4], n[9] * 2) else { return false }
+    let dc: Vec<u16> = []
+    if n[9] > 0 { let b = std.Vec.zeroed_u8(n[9] * 2 + 64); undo(mut dc_bytes, n[9] * 2, mut b); dc = words(b, n[9] * 2) }
+    let .Some(packed) = unzipped(x, rle_at, n[5], if n[7] > 0 { n[6] } else { 0 }) else { return false }
+    let rle = std.Vec.zeroed_u8(n[7])
+    if n[7] > 0 && !runs(packed, 0, n[6], mut rle, n[7]) { return false }
+    let .Some(plain) = unzipped(x, 88 + rules_size, n[2], n[1]) else { return false }
+
+    let lefts: Vec<u64> = []
+    let left: u64 = 0
+    for p in head.planes { lefts.push(left); left += c.w * (if p.kind == 1 { 2 } else { 4 }) }
+    let in_ac: u64 = 0
+    let in_dc: u64 = 0
+    let none = [std.simd.f32x8.splat(0.0); 8]
+    let trio = mixed[0] < many && mixed[1] < many && mixed[2] < many && mixed[0] != mixed[1] && mixed[1] != mixed[2] && mixed[0] != mixed[2]
+    if trio {
+        if dc.len() < blocks * 3 { return false }
+        for m in mixed { if head.planes[m].kind == 0 { return false } }
+        let (r, g, b) = (mixed[0], mixed[1], mixed[2])
+        let step = [0u64; 3]
+        for k in 0..3u64 { step[k] = if head.planes[mixed[k]].kind == 1 { 2 } else { 4 } }
+        for by in 0..high { for bx in 0..wide {
+            let i = by * wide + bx
+            let (y, cb, cr) = (none, none, none)
+            if !block(ac, mut in_ac, dc[i], mut y) || !block(ac, mut in_ac, dc[blocks + i], mut cb) || !block(ac, mut in_ac, dc[blocks * 2 + i], mut cr) { return false }
+            let k = if c.w - bx * 8 < 8 { c.w - bx * 8 } else { 8u64 }
+            for j in 0..(if c.h - by * 8 < 8 { c.h - by * 8 } else { 8u64 }) {
+                let o = (by * 8 + j) * line
+                put(y[j] + cr[j] * std.simd.f32x8.splat(1.5747), head.planes[r], curve, true, k, mut raw, o + lefts[r] + bx * 8 * step[0])
+                put(y[j] - cb[j] * std.simd.f32x8.splat(0.1873) - cr[j] * std.simd.f32x8.splat(0.4682), head.planes[g], curve, true, k, mut raw, o + lefts[g] + bx * 8 * step[1])
+                put(y[j] + cb[j] * std.simd.f32x8.splat(1.8556), head.planes[b], curve, true, k, mut raw, o + lefts[b] + bx * 8 * step[2])
+            }
+        } }
+        in_dc = blocks * 3
+    }
+    let in_rle: u64 = 0
+    let in_plain: u64 = 0
+    for p in 0..many {
+        if trio && (p == mixed[0] || p == mixed[1] || p == mixed[2]) { continue }
+        let plane: view Plane = head.planes[p]
+        let bytes: u64 = if plane.kind == 1 { 2 } else { 4 }
+        if ways[p] == 1u8 {
+            if dc.len() < in_dc + blocks || plane.kind == 0 { return false }
+            for by in 0..high { for bx in 0..wide {
+                let y = none
+                if !block(ac, mut in_ac, dc[in_dc], mut y) { return false }
+                in_dc += 1
+                if plane.place == 4 { continue }
+                let k = if c.w - bx * 8 < 8 { c.w - bx * 8 } else { 8u64 }
+                for j in 0..(if c.h - by * 8 < 8 { c.h - by * 8 } else { 8u64 }) { put(y[j], plane, curve, !plane.linear, k, mut raw, (by * 8 + j) * line + lefts[p] + bx * 8 * bytes) }
+            } }
+            continue
+        }
+        // the first bytes of all values, then the second ones and so on; or whole values
+        let turned = ways[p] == 2u8
+        let from = if turned { in_rle } else { in_plain }
+        if from + area * bytes > (if turned { n[7] } else { n[1] }) { return false }
+        if turned { in_rle += area * bytes } else { in_plain += area * bytes }
+        if plane.place == 4 { continue }
+        for y in 0..c.h {
+            let o = y * line + lefts[p]
+            if turned { for b in 0..bytes { let row = rle[from + b * area + y * c.w..from + b * area + y * c.w + c.w]; for i in 0..c.w { raw[o + i * bytes + b] = row[i] } } }
+            else { let _ = std.slice.copy_bytes(mut raw[o..o + c.w * bytes], plain[from + y * c.w * bytes..from + (y + 1) * c.w * bytes]) }
+        }
+    }
+    true
+}

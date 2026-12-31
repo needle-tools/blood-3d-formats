@@ -1,0 +1,98 @@
+namespace blood_hdr.file_tests
+
+/// Pixel `x` of scan line `y` in a file: three mantissas and the exponent
+priv fn pixel(x: u64, y: u64) -> [u8; 4] { [(130 + x).to_u8(), (20 + y).to_u8(), if x < 5 { 7u8 } else { 200u8 }, if x == 3 { 0u8 } else if x == 9 { 160u8 } else { 129u8 }] }
+
+priv fn light(p: [u8; 4], c: u64) -> f32 {
+    if c == 3 { return 1.0 }
+    if p[3] == 0u8 { 0.0 } else if p[3] == 160u8 { p[c].to_f32() * 16777216.0 } else { p[c].to_f32() / 128.0 }
+}
+
+/// How the scan lines are stored
+priv enum How { Plain, Old, New }
+
+/// `lines` scan lines of `w` pixels
+priv fn file(size: str, w: u64, lines: u64, how: How) -> Vec<u8> {
+    let b = std.bytes.of_str("#?RADIANCE\n# made by a test\nFORMAT=32-bit_rle_rgbe\r\nEXPOSURE=1.0\n\n$size\n")
+    for y in 0..lines {
+        match how {
+            .Plain => { for x in 0..w { for v in pixel(x, y) { b.push(v) } } }
+            // the first pixel, and that it comes `w - 1` times more
+            .Old => { for v in pixel(0, y) { b.push(v) }; for v in [1u8, 1u8, 1u8, ((w - 1) & 255).to_u8()] { b.push(v) }; if w > 256 { for v in [1u8, 1u8, 1u8, ((w - 1) >> 8).to_u8()] { b.push(v) } } }
+            .New => {
+                for v in [2u8, 2u8, (w >> 8).to_u8(), (w & 255).to_u8()] { b.push(v) }
+                for c in 0..4u64 {
+                    // five values as they are, then runs
+                    b.push(5u8)
+                    for x in 0..5u64 { b.push(pixel(x, y)[c]) }
+                    for x in 5..w { b.push(129u8); b.push(pixel(x, y)[c]) }
+                }
+            }
+        }
+    }
+    b
+}
+
+priv fn why(b: [u8]) -> str needs { std.tasks.Tasks } { try { let _ = blood_hdr.File.open(b)?.floats()?; "" } catch { blood_hdr.Bad { why } => why } }
+
+test "all orders of scan lines, plain and with runs" {
+    provide { std.tasks.PoolTasks } {
+        for how in [How.Plain, How.New] {
+            for (size, columns, up, left) in [("-Y 20 +X 12", false, false, false), ("+Y 20 +X 12", false, true, false), ("-Y 20 -X 12", false, false, true), ("+Y 20 -X 12", false, true, true)
+                ("+X 20 -Y 12", true, false, false), ("-X 20 -Y 12", true, false, true), ("+X 20 +Y 12", true, true, false), ("-X 20 +Y 12", true, true, true)] {
+                let b = file(size, 12, 20, how)
+                let f = blood_hdr.File.open(b)?
+                let (w, h) = if columns { (20u64, 12u64) } else { (12u64, 20u64) }
+                assert f.width == w && f.height == h && !f.alpha
+                let (p, q) = (f.floats()?, f.halves()?)
+                for y in 0..h { for x in 0..w {
+                    let (a, d) = (if left { w - 1 - x } else { x }, if up { h - 1 - y } else { y })
+                    let from = if columns { pixel(d, a) } else { pixel(a, d) }
+                    for c in 0..4u64 {
+                        let v = light(from, c)
+                        let i = (y * w + x) * 4 + c
+                        assert p[i] == v && q[i] == f16.to_bits(f32.to_f16(if v > 65504.0 { 65504.0 } else { v }))
+                    }
+                } }
+            }
+        }
+    }
+}
+
+test "the older run lengths" {
+    provide { std.tasks.PoolTasks } {
+        for w in [12u64, 600u64] {
+            let p = blood_hdr.File.open(file("-Y 3 +X $w", w, 3, .Old))?.floats()?
+            for i in 0..p.len() { assert p[i] == light(pixel(0, i / 4 / w), i % 4) }
+        }
+    }
+}
+
+test "errors say what is wrong" {
+    provide { std.tasks.PoolTasks } {
+        assert why([1u8, 2u8, 3u8]) == "this is not an HDR file"
+        let b = file("-Y 20 +X 12", 12, 20, .New)
+        assert why(b) == ""
+        assert why(b[0..b.len() - 1]) == "the HDR file is cut short"
+        assert why(file("-Y 20 +X 0", 12, 20, .New)) == "the HDR file has no size, or too many pixels"
+        assert why(file("-Y 20 +Y 12", 12, 20, .New)) == "the HDR file has no size"
+        // 65536 by 4096 pixels from a small file
+        assert why(file("-Y 4096 +X 65536", 12, 20, .New)) == "the HDR file is cut short"
+        assert why(std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_xyze\n\n-Y 1 +X 1\n1234")) == "the HDR file has a format other than RGBE, which can't be read"
+        assert why(std.bytes.of_str("#?RADIANCE\n\n-Y 1 +X 1\n1234")) == "the HDR file has no format in its header"
+    }
+}
+
+test "damaged files don't stop the program" {
+    provide { std.tasks.PoolTasks } {
+        for b in [file("-Y 20 +X 12", 12, 20, .New), file("+X 20 -Y 12", 12, 20, .New), file("-Y 20 +X 12", 12, 20, .Old), file("-Y 20 +X 12", 12, 20, .Plain)] {
+            for n in 0..b.len() { assert why(b[0..n]).len() > 0 }
+            for i in 0..b.len() { for bit in [1u8, 128u8, 255u8] {
+                let c = b.clone()
+                c[i] = c[i] ^ bit
+                // some changes only give other pixels
+                let _ = why(c)
+            } }
+        }
+    }
+}

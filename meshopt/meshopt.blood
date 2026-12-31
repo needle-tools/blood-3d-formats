@@ -44,6 +44,14 @@ pub fn unpack(data: [u8], mode: u32, filter: u32, count: u32, stride: u32, mut o
     if s == 2 { indices(data, n, false, mut out) } else { indices(data, n, true, mut out) }
 }
 
+/// `unpack` into bytes of its own. None if the data is damaged, or too short for what it's said to hold: a byte of it stands for at most 1024.
+pub fn unpacked(data: [u8], mode: u32, filter: u32, count: u32, stride: u32) -> Option<Vec<u8>> {
+    let size = count.to_u64() * stride.to_u64()
+    if size > data.len() * 1024 { return .None }
+    let out: Vec<u8> = Vec.filled(size, 0u8)
+    if unpack(data, mode, filter, count, stride, mut out) == OK { .Some(move out) } else { .None }
+}
+
 // ---- vectors seen as other vectors
 
 @inline(always)

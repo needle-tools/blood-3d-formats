@@ -1,0 +1,9 @@
+/// `gltf_write`: writes glTF files, packs their meshes, animations and pictures, and unpacks them again.
+Package {
+    name: "gltf_write"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "blood_draco" }, Dep { name: "blood_meshopt" }]
+}

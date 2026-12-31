@@ -131,13 +131,13 @@ pub fn ktx2_levels(d: [u8], first: u64, many: u64, to: u32, srgb: bool, alpha: b
 }
 
 /// The unpacked bytes of a level, with some more behind them, and what it takes to get there. For one level after another
-priv struct Plain { bytes: Vec<u8>, z: Zstd }
-priv fn new_plain() -> Plain { Plain { bytes: [], z: new_zstd() } }
+priv struct Plain { bytes: Vec<u8>, z: blood_zstd.Zstd }
+priv fn new_plain() -> Plain { Plain { bytes: [], z: blood_zstd.new_zstd() } }
 
 @overflow(wrap)
 priv fn unpacked_level(data: [u8], scheme: u64, size: u64, mut to: Plain) -> bool {
     if to.bytes.len() < size + 64 { to.bytes = Vec.filled(size + 64, 0u8) }
-    if scheme == 2 { return unzstd(mut to.z, data, mut to.bytes, size) }
+    if scheme == 2 { return blood_zstd.unzstd(mut to.z, data, mut to.bytes, size) }
     // zlib: the inflate for PNG files, which wants room behind both. The checksum is at the end
     let n = data.len()
     if n < 6 { return false }

@@ -1,0 +1,290 @@
+namespace blood_meshopt
+
+// What `unpack` reads. The way to look for matches follows meshoptimizer (MIT, Arseny Kapoulkine).
+
+priv const NONE: u32 = 0xffffffff
+
+@overflow(wrap)
+priv fn put_varint(mut out: std.bytes.Bytes, v: u64) {
+    let left = v
+    while left >= 128 { out.push_byte(((left & 127) | 128).to_u8()); left = left >> 7 }
+    out.push_byte(left.to_u8())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn folded(v: u8) -> u8 { (v << 1) ^ (0 - (v >> 7)) }
+
+/// How many bytes 16 deltas take at 2 or 4 bits each, with those that do not fit stored behind.
+@inline(always)
+@overflow(wrap)
+priv fn group_size(d: [u8], at: u64, bits: u64) -> u64 {
+    let v = std.simd.u8x16.load_slice(d, at)
+    bits * 2 + (v > std.simd.u8x16.splat(((1u32 << bits.to_u32()) - 2).to_u8())).bitmask().popcount().to_u64()
+}
+
+/// Vertices of `stride` bytes, a multiple of 4 up to 256.
+@overflow(wrap)
+pub fn pack_vertices(data: [u8], stride: u64) -> Vec<u8> {
+    let n = data.len() / stride
+    let out = std.bytes.Bytes.with_capacity(data.len() / 2 + 64)
+    out.push_byte(0xa0u8)
+    let most = 8192 / stride & 0xfffffffffffffff0
+    if most > 256 { most = 256 }
+    let last: Vec<u8> = Vec.filled(stride, 0u8)
+    if n > 0 { for k in 0..stride { last[k] = data[k] } }
+    let deltas = [0u8; 256]
+    let first: u64 = 0
+    while first < n {
+        let count = if n - first < most { n - first } else { most }
+        let room = (count + 15) & 0xfffffffffffffff0
+        for k in 0..stride {
+            let p = last[k]
+            for i in 0..count { let c = data[(first + i) * stride + k]; deltas[i] = folded(c - p); p = c }
+            for i in count..room { deltas[i] = 0 }
+            last[k] = p
+            let groups = room / 16
+            let heads = [0u8; 4]
+            let kinds = [0u32; 16]
+            for g in 0..groups {
+                let kind: u32 = 3
+                if std.bytes.load_u64_le(deltas, g * 16) == 0 && std.bytes.load_u64_le(deltas, g * 16 + 8) == 0 { kind = 0 } else {
+                    let two = group_size(deltas, g * 16, 2)
+                    let four = group_size(deltas, g * 16, 4)
+                    if two <= four && two < 16 { kind = 1 } else if four < 16 { kind = 2 }
+                }
+                kinds[g] = kind
+                heads[g / 4] |= (kind << ((g & 3) * 2).to_u32()).to_u8()
+            }
+            for h in 0..(groups + 3) / 4 { out.push_byte(heads[h]) }
+            for g in 0..groups {
+                if kinds[g] == 0 { continue }
+                let at = g * 16
+                if kinds[g] == 3 { for i in 0..16u64 { out.push_byte(deltas[at + i]) }; continue }
+                let bits = kinds[g] * 2
+                let most_ = ((1u32 << bits) - 1).to_u8()
+                let each = (8 / bits).to_u64()
+                for i in 0..16 / each {
+                    let b: u8 = 0
+                    for j in 0..each { let v = deltas[at + i * each + j]; b = (b << bits.to_u8()) | (if v >= most_ { most_ } else { v }) }
+                    out.push_byte(b)
+                }
+                for i in 0..16u64 { if deltas[at + i] >= most_ { out.push_byte(deltas[at + i]) } }
+            }
+        }
+        first += count
+    }
+    if stride < 32 { for _ in stride..32u64 { out.push_byte(0u8) } }
+    for k in 0..stride { out.push_byte(if n > 0 { data[k] } else { 0u8 }) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv const USUAL: [u8; 16] = [0x00, 0x76, 0x87, 0x56, 0x67, 0x78, 0xa9, 0x86, 0x65, 0x89, 0x68, 0x98, 0x01, 0x69, 0, 0]
+
+/// The last 16 vertices and edges met.
+priv struct Recent { edges: [u64; 16], edge: u64, vertices: [u32; 16], vertex: u64, last: u32 }
+
+@inline(always)
+@overflow(wrap)
+priv fn push_edge(mut r: Recent, a: u32, b: u32) { r.edges[r.edge] = (a.to_u64() << 32) | b.to_u64(); r.edge = (r.edge + 1) & 15 }
+@inline(always)
+@overflow(wrap)
+priv fn push_vertex(mut r: Recent, v: u32) { r.vertices[r.vertex] = v; r.vertex = (r.vertex + 1) & 15 }
+@inline(always)
+@overflow(wrap)
+priv fn seen_vertex(r: Recent, v: u32) -> u32 { for i in 0..16u64 { if r.vertices[(r.vertex - 1 - i) & 15] == v { return i.to_u32() } }; 99 }
+@overflow(wrap)
+priv fn put_index(mut out: std.bytes.Bytes, mut r: Recent, v: u32) {
+    let d = v - r.last
+    r.last = v
+    put_varint(mut out, ((d << 1) ^ (0 - (d >> 31))).to_u64())
+}
+
+/// Triangles, best with vertices numbered in the order they are met.
+@overflow(wrap)
+pub fn pack_triangles(indices: [u32]) -> Vec<u8> {
+    let codes = std.bytes.Bytes.with_capacity(indices.len() + 32)
+    codes.push_byte(0xe1u8)
+    let more = std.bytes.Bytes.with_capacity(indices.len())
+    let r = Recent { edges: [0xffffffffffffffffu64; 16], edge: 0, vertices: [NONE; 16], vertex: 0, last: 0 }
+    let next: u32 = 0
+    let i: u64 = 0
+    while i + 2 < indices.len() {
+        let t = [indices[i], indices[i + 1], indices[i + 2]]
+        i += 3
+        let turn: u64 = 0
+        let edge: u32 = 99
+        for k in 0..15u64 {
+            let e = r.edges[(r.edge - 1 - k) & 15]
+            if e == (t[0].to_u64() << 32) | t[1].to_u64() { edge = k.to_u32(); break }
+            if e == (t[1].to_u64() << 32) | t[2].to_u64() { edge = k.to_u32(); turn = 1; break }
+            if e == (t[2].to_u64() << 32) | t[0].to_u64() { edge = k.to_u32(); turn = 2; break }
+        }
+        if edge == 99 { if t[1] == next { turn = 1 } else if t[2] == next { turn = 2 } }
+        let a = t[turn]
+        let b = t[(turn + 1) % 3]
+        let c = t[(turn + 2) % 3]
+        if edge != 99 {
+            let fc = seen_vertex(r, c)
+            let code: u32 = 15
+            if fc >= 1 && fc < 13 { code = fc } else if c == next { next += 1; code = 0 } else if c + 1 == r.last { code = 13; r.last = c } else if c == r.last + 1 { code = 14; r.last = c }
+            codes.push_byte(((edge << 4) | code).to_u8())
+            if code == 15 { put_index(mut more, mut r, c) }
+            if code == 0 || code >= 13 { push_vertex(mut r, c) }
+            push_edge(mut r, c, b)
+            push_edge(mut r, a, c)
+            continue
+        }
+        let reset = a == 0 && b == 1 && c == 2 && next > 0
+        if reset { next = 0; r.vertices = [NONE; 16] }
+        let fb = seen_vertex(r, b)
+        let fc = seen_vertex(r, c)
+        let ca: u32 = if a == next { next += 1; 0 } else { 15 }
+        let cb: u32 = if fb < 14 { fb + 1 } else if b == next { next += 1; 0 } else { 15 }
+        let cc: u32 = if fc < 14 { fc + 1 } else if c == next { next += 1; 0 } else { 15 }
+        let both = ((cb << 4) | cc).to_u8()
+        let known: u32 = 99
+        for k in 0..14u64 { if USUAL[k] == both { known = k.to_u32(); break } }
+        if ca == 0 && known < 14 && !reset { codes.push_byte((0xf0 | known).to_u8()) } else { codes.push_byte((0xfe | ca).to_u8()); more.push_byte(both) }
+        if ca == 15 { put_index(mut more, mut r, a) }
+        if cb == 15 { put_index(mut more, mut r, b) }
+        if cc == 15 { put_index(mut more, mut r, c) }
+        push_vertex(mut r, a)
+        if cb == 0 || cb == 15 { push_vertex(mut r, b) }
+        if cc == 0 || cc == 15 { push_vertex(mut r, c) }
+        push_edge(mut r, b, a)
+        push_edge(mut r, c, b)
+        push_edge(mut r, a, c)
+    }
+    codes.push_bytes(more.view_of())
+    codes.push_bytes(USUAL)
+    std.bytes.Bytes.into_vec(move codes)
+}
+
+/// The triangles in an order that meets the same vertices again soon (Sander et al., "Fast Triangle Reordering").
+@overflow(wrap)
+pub fn sorted(indices: [u32], count: u64) -> Vec<u32> {
+    let room: u32 = 16
+    let from: Vec<u32> = Vec.filled(count + 1, 0u32)
+    for v in indices { from[v.to_u64() + 1] += 1 }
+    let live: Vec<u32> = Vec.filled(count, 0u32)
+    for v in 0..count { live[v] = from[v + 1]; from[v + 1] += from[v] }
+    let at = from.clone()
+    let around: Vec<u32> = Vec.filled(indices.len(), 0u32)
+    for i in 0..indices.len() { let v = indices[i].to_u64(); around[at[v].to_u64()] = (i / 3).to_u32(); at[v] += 1 }
+    let met: Vec<u32> = Vec.filled(count, 0u32)
+    let done: Vec<bool> = Vec.filled(indices.len() / 3, false)
+    let stack: Vec<u32> = Vec.with_capacity<u32>(indices.len())
+    let out: Vec<u32> = Vec.with_capacity<u32>(indices.len())
+    let now = room + 1
+    let next: u64 = 1
+    let v: u64 = 0
+    loop {
+        let start = stack.len()
+        for k in from[v].to_u64()..from[v + 1].to_u64() {
+            let t = around[k].to_u64()
+            if done[t] { continue }
+            done[t] = true
+            for c in 0..3u64 {
+                let x = indices[t * 3 + c]
+                out.push(x)
+                stack.push(x)
+                live[x.to_u64()] -= 1
+                if now - met[x.to_u64()] > room { met[x.to_u64()] = now; now += 1 }
+            }
+        }
+        let best = NONE
+        let most: u32 = 0
+        for k in start..stack.len() {
+            let x = stack[k]
+            let left = live[x.to_u64()]
+            if left == 0 { continue }
+            let age = now - met[x.to_u64()]
+            let rank = if 2 * left + age <= room { age + 1 } else { 1 }
+            if rank > most { most = rank; best = x }
+        }
+        while best == NONE && stack.len() > 0 { let x = stack.pop() ?? 0; if live[x.to_u64()] > 0 { best = x } }
+        while best == NONE && next < count { if live[next] > 0 { best = next.to_u32() } else { next += 1 } }
+        if best == NONE { return out }
+        v = best.to_u64()
+    }
+}
+
+/// Any list of indices, for mode INDICES: lines, points, or triangles that have to keep their order
+@overflow(wrap)
+pub fn pack_indices(indices: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(indices.len() * 2 + 8)
+    out.push_byte(0xd1u8)
+    // Two numbers that indices are counted from: the lowest bit says which one
+    let last = [0u32; 2]
+    let now: u64 = 0
+    for v in indices {
+        let far = v - last[now]
+        if far + 1 > 31 && 0 - far > 30 { now = now ^ 1 }
+        let d = v - last[now]
+        put_varint(mut out, ((((d << 1) ^ (0 - (d >> 31))).to_u64() << 1) | now) & 0xffffffff)
+        last[now] = v
+    }
+    for _ in 0..4u64 { out.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- filters. Each makes what pack_vertices() packs well, and `unpack` undoes it
+
+@inline(always)
+priv fn nearest(v: f32) -> i32 { (if v < 0.0 { v - 0.5 } else { v + 0.5 }).to_i32() }
+@inline(always)
+priv fn held(v: f32) -> f32 { if v > 1.0 { 1.0 } else if v < -1.0 { -1.0 } else { v } }
+
+/// Normals and tangents, `size` 3 or 4 floats each, as 4 signed bytes. The filter is octahedral, the accessor has normalized bytes.
+@overflow(wrap)
+pub fn to_octahedral(v: [f32], size: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(v.len() / size * 4)
+    for i in 0..v.len() / size {
+        let k = i * size
+        let sum = std.f32.abs(v[k]) + std.f32.abs(v[k + 1]) + std.f32.abs(v[k + 2])
+        let s = if sum > 0.0 { 1.0 / sum } else { 0.0 }
+        let x = v[k] * s
+        let y = v[k + 1] * s
+        let a = if v[k + 2] >= 0.0 { x } else { (1.0 - std.f32.abs(y)) * (if x >= 0.0 { 1.0 } else { -1.0 }) }
+        let b = if v[k + 2] >= 0.0 { y } else { (1.0 - std.f32.abs(x)) * (if y >= 0.0 { 1.0 } else { -1.0 }) }
+        for f in [a, b, 1.0f32, if size == 4 { v[k + 3] } else { 0.0f32 }] { out.push((nearest(held(f) * 127.0).to_u32() & 255).to_u8()) }
+    }
+    out
+}
+
+/// Rotations as 4 numbers of 16 bits. The filter is quaternion, the accessor has normalized shorts.
+@overflow(wrap)
+pub fn to_quaternions(v: [f32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(v.len() * 2)
+    for i in 0..v.len() / 4 {
+        let top: u64 = 0
+        for c in 1..4u64 { if std.f32.abs(v[i * 4 + c]) > std.f32.abs(v[i * 4 + top]) { top = c } }
+        // The largest is left out: it follows from the others, which are at most the root of a half.
+        let by: f32 = if v[i * 4 + top] < 0.0 { -1.4142135 } else { 1.4142135 }
+        for c in 1..4u64 { out.push_u16_le((nearest(held(v[i * 4 + ((top + c) & 3)] * by) * 32767.0).to_u32() & 0xffff).to_u16()) }
+        out.push_u16_le((32764 | top).to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The exponent of the step with which numbers up to `most` take `bits` bits and a sign
+pub fn step_for(most: f32, bits: i32) -> i32 {
+    let e: i32 = -100
+    if !(most > 0.0) { return 0 - bits }
+    while e < 100 && std.f32.pow(2.0, (e + bits).to_f32()) < most { e += 1 }
+    e
+}
+
+/// Floats in steps of 2^`e`, or more where a number is too large for that. The filter is exponential, the accessor keeps its floats.
+@overflow(wrap)
+pub fn to_exponential(v: [f32], e: i32) -> Vec<u8> {
+    let far: f32 = 0.0
+    for x in v { if std.f32.abs(x) > far { far = std.f32.abs(x) } }
+    let up = e
+    while up < 100 && far / std.f32.pow(2.0, up.to_f32()) > 8388600.0 { up += 1 }
+    let step = std.f32.pow(2.0, up.to_f32())
+    let out = std.bytes.Bytes.with_capacity(v.len() * 4)
+    for x in v { out.push_u32_le((nearest(x / step).to_u32() & 0xffffff) | ((up.to_u32() & 255) << 24)) }
+    std.bytes.Bytes.into_vec(move out)
+}

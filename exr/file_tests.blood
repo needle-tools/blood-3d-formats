@@ -1,0 +1,176 @@
+namespace blood_exr.file_tests
+
+// Chunks of a picture of 12 by 10 pixels, from OpenEXR 3.4. The tests put headers in front. `wanted` calculates the picture.
+
+priv const ZIP: str = "785e6368c0051890202e30aa8658350e607e0998ec405251d3d0d0d008c56d24aae94452534d819a2e24355514a8e946525349819a1e24351524aa010039cc49ca"
+priv const PIZ: str = "d007000801000000000000000000000000000000010001000100010001000100000000000100000001000000010000000100000001120200000000000000000100c5010000c3010000000000000461c718017b140144ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff041421808ff8b93830d6890d48ff8b93830c787fffc70c79feff618f17fff9618f3fdfec31e3fe7fce18f01ef2f78bb0d39feff61a500ef0bbc5d86320"
+priv const PXR24: str = "785ec5ccbb1180300c44c12d8b808f4aa3680a2063065f6c4b8aee055be031de1e05d87eebfebe98ea1c51d0e89c51d0e85c51d0e854142c705e164729a5"
+priv const PXR24_FLOAT: str = "785ed5cd410d80400c05d1270147ac34a42005292821dce0676b603bbd4cda2633c0e3e70807f6f07ac5f4c3f64d3258b6758627dd5b5778d2bd7587271d5ba36c2aabb55e681f1efb"
+priv const B44: str = "c000020820820820820820820820c0001e0820820820208208820820b400020820820820820820820820c000020820820820820820820820c0001e0820820820208208820820b400020820820820820820820820c000020820820820820820820820c0001e0820820820208208820820b400020820820820820820820820bc00120c20820820820820820820bc00120c20820820820820820820bc00120c20820820820820820820be00120c20820820820820820820be00120c20820820820820820820be00120c20820820820820820820c000020820820820820820820820c000020820820820820820820820c000020820820820820820820820b8000e0820820820c30c30820820b9000e0820820820c30c30820820ba000e0820820820c30c30820820b8000e0820820820c30c30820820b9000e0820820820c30c30820820ba000e0820820820c30c30820820b8000e0820820820c30c30820820b9000e0820820820c30c30820820ba000e0820820820c30c30820820"
+priv const B44A: str = "c000fcc0001e0820820820208208820820b400fcc000fcc0001e0820820820208208820820b400fcc000fcc0001e0820820820208208820820b400fcbc00120c20820820820820820820bc00120c20820820820820820820bc00120c20820820820820820820be00120c20820820820820820820be00120c20820820820820820820be00120c20820820820820820820c000fcc000fcc000fcb8000e0820820820c30c30820820b9000e0820820820c30c30820820ba000e0820820820c30c30820820b8000e0820820820c30c30820820b9000e0820820820c30c30820820ba000e0820820820c30c30820820b8000e0820820820c30c30820820b9000e0820820820c30c30820820ba000e0820820820c30c30820820"
+priv const DWAA: str = "020000000000000000000000000000000000000000000000a5020000000000002300000000000000000000000000000000000000000000000000000000000000cc000000000000000c0000000000000000000000000000000e00520014024700240242003402000000000bff00000402000062040000000000000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffda07ffffff41bff91ffffffd07ffe47fde47ffe47fde45ffe46ffe47fde47fde47fde47fde47fce47fce47ffe47fde47fee47ffffff41fffffffffffffffffffeb87f87fc947fe647fd047ffffffffffffffffffffffd747ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc347ffffffffffffea1fffffffffffffa86ffffff417fffffd06ffe47ffe46fde47fffff741ff591fffffc506fffff741bfb91ff791fffffe507ff847ffffffffc5c7ff647ff247ff647fe547fffffffffffffffc0c7fffff821bffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff8840051450c517b14701e999c80540e7372703e257990b2c45d9b2b009d249eb7268e6d5a528ae1ccc02f564bbfb03267af26671a89cab81f03421788bb02884abd6eb51abc515c76216abbfba87ac7923f900a83f9b92823895e6d596422f3656003a491733c9a3986b4a886e1ccc14eac8c31d81930f7891fc6a2faa82381a357908bc0a202a5ccf5a81af221b8ec54a9863ba81ec0785e011800e7ff3e6bf56c14c2f0e1d8eb01f1e28080806c0c70917c7c867dac740d3d"
+/// The first row with RLE, and with ZIP
+priv const RLE: str = "ff001880f500800080008000800080400480ff740480ff880a80ff7c0280ff810280ff810280"
+priv const ROW: str = "78da6368c00518e0d001cc2f01931d482a6a80b8118a018bb820bb"
+
+priv fn unhexed(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let v = if b[i] < 58u8 { b[i] - 48u8 } else { b[i] - 87u8 }
+        if i % 2 == 0 { out.push(v * 16u8) } else { out[i / 2] = out[i / 2] + v }
+    }
+    out
+}
+
+priv fn put32(mut b: Vec<u8>, v: u64) { for k in 0..4u64 { b.push(((v >> (k * 8)) & 255).to_u8()) } }
+priv fn put(mut b: Vec<u8>, v: [u8]) { for x in v { b.push(x) } }
+priv fn name(mut b: Vec<u8>, s: str) { put(mut b, std.bytes.of_str(s)); b.push(0u8) }
+
+/// A file whose picture starts at -3, -9. `channels`: names and types. `tile`: width and height of the tiles, or 0. The chunks are in reading order.
+priv fn file(pack: u8, channels: [(str, u64)], w: u64, h: u64, tile: (u64, u64), chunks: [Vec<u8>]) -> Vec<u8> {
+    let b: Vec<u8> = [118u8, 47u8, 49u8, 1u8, 2u8, if tile.0 > 0 { 2u8 } else { 0u8 }, 0u8, 0u8]
+    name(mut b, "channels"); name(mut b, "chlist")
+    let list: Vec<u8> = []
+    for c in channels { name(mut list, c.0); put32(mut list, c.1); put32(mut list, 0); put32(mut list, 1); put32(mut list, 1) }
+    list.push(0u8)
+    put32(mut b, list.len()); put(mut b, list)
+    name(mut b, "compression"); name(mut b, "compression"); put32(mut b, 1); b.push(pack)
+    name(mut b, "dataWindow"); name(mut b, "box2i"); put32(mut b, 16)
+    put32(mut b, 0xfffffffd); put32(mut b, 0xfffffff7); put32(mut b, (0xfffffffc + w) & 0xffffffff); put32(mut b, (0xfffffff6 + h) & 0xffffffff)
+    if tile.0 > 0 { name(mut b, "tiles"); name(mut b, "tiledesc"); put32(mut b, 9); put32(mut b, tile.0); put32(mut b, tile.1); b.push(0u8) }
+    b.push(0u8)
+    let at = b.len() + chunks.len() * 8
+    for c in chunks { put32(mut b, at); put32(mut b, 0); at += c.len() + (if tile.0 > 0 { 20 } else { 8 }) }
+    let tall: u64 = match pack { 0u8 => 1, 1u8 => 1, 2u8 => 1, 3u8 => 16, 5u8 => 16, 9u8 => 256, _ => 32 }
+    for i in 0..chunks.len() {
+        if tile.0 > 0 { let across = (w + tile.0 - 1) / tile.0; put32(mut b, i % across); put32(mut b, i / across); put32(mut b, 0); put32(mut b, 0) }
+        else { put32(mut b, (0xfffffff7 + i * tall) & 0xffffffff) }
+        put32(mut b, chunks[i].len())
+        put(mut b, chunks[i])
+    }
+    b
+}
+
+priv fn rgb(kind: u64) -> [(str, u64); 3] { [("B", kind), ("G", kind), ("R", kind)] }
+
+/// Pixel `x`, `y` of the picture that the constants above hold
+priv fn wanted(x: u64, y: u64) -> [f32; 4] { [0.5 + (x / 2).to_f32() * 0.0625, 1.0 + (y / 2).to_f32() * 0.25, if x < 6 { 2.0 } else { 0.25 }, 1.0] }
+
+/// The largest difference from `wanted`. Half floats must be the same as the floats, rounded.
+priv fn off(b: [u8]) -> f32 needs { std.tasks.Tasks, std.test.Asserts } fails { blood_exr.Bad } {
+    let f = blood_exr.File.open(b)?
+    assert f.width == 12 && !f.alpha
+    let (p, q) = (f.floats()?, f.halves()?)
+    assert p.len() == 12 * f.height * 4 && q.len() == p.len()
+    let most = 0.0f32
+    for i in 0..p.len() {
+        most = most.max(std.f32.abs(p[i] - wanted(i / 4 % 12, i / 48)[i % 4]))
+        assert f16.to_bits(f32.to_f16(p[i])) == q[i]
+    }
+    most
+}
+
+priv fn why(b: [u8]) -> str needs { std.tasks.Tasks } { try { let _ = blood_exr.File.open(b)?.floats()?; "" } catch { blood_exr.Bad { why } => why } }
+
+priv fn samples() -> Vec<Vec<u8>> {
+    [
+        file(1u8, rgb(1), 12, 1, (0, 0), [unhexed(RLE)]), file(2u8, rgb(1), 12, 1, (0, 0), [unhexed(ROW)]), file(3u8, rgb(1), 12, 10, (0, 0), [unhexed(ZIP)])
+        file(4u8, rgb(2), 12, 10, (0, 0), [unhexed(PIZ)]), file(5u8, rgb(1), 12, 10, (0, 0), [unhexed(PXR24)]), file(5u8, rgb(2), 12, 10, (0, 0), [unhexed(PXR24_FLOAT)])
+        file(6u8, rgb(1), 12, 10, (0, 0), [unhexed(B44)]), file(7u8, rgb(1), 12, 10, (0, 0), [unhexed(B44A)])
+        file(8u8, rgb(2), 12, 10, (0, 0), [unhexed(DWAA)]), file(9u8, rgb(2), 12, 10, (0, 0), [unhexed(DWAA)])
+        file(3u8, rgb(1), 12, 10, (12, 10), [unhexed(ZIP)])
+    ]
+}
+
+test "every compression" {
+    provide { std.tasks.PoolTasks } {
+        let all = samples()
+        for i in 0..all.len() {
+            let d = off(all[i])?
+            // B44 and DWA lose a little
+            assert if i >= 6 && i <= 9 { d < 0.02 } else { d == 0.0 }
+        }
+    }
+}
+
+test "tiles, channels of all types, and values that are not finite" {
+    provide { std.tasks.PoolTasks } {
+        // 5 by 3 pixels in tiles of 2 by 2: A half, B uint, G float, R half, and a channel that nobody asks for
+        let chunks: Vec<Vec<u8>> = []
+        for ty in 0..2u64 { for tx in 0..3u64 {
+            let b: Vec<u8> = []
+            let w: u64 = if tx == 2 { 1 } else { 2 }
+            for y in ty * 2..(if ty == 1 { 3 } else { 2u64 }) {
+                for x in tx * 2..tx * 2 + w { let v: u16 = if x == 0 { 0x7e00u16 } else { 0x3800u16 }; b.push((v & 255u16).to_u8()); b.push((v >> 8u16).to_u8()) }
+                for x in tx * 2..tx * 2 + w { put32(mut b, x + y * 100000) }
+                for x in tx * 2..tx * 2 + w { put32(mut b, f32.to_bits(if x == 4 { 1.0e9 } else { 0.0 - x.to_f32() }).to_u64()) }
+                for _ in 0..w { put32(mut b, 7) }
+                for x in tx * 2..tx * 2 + w { let v: u16 = if x == 1 { 0x7c00u16 } else { 0xc000u16 }; b.push((v & 255u16).to_u8()); b.push((v >> 8u16).to_u8()) }
+            }
+            chunks.push(move b)
+        } }
+        let b = file(0u8, [("A", 1), ("B", 0), ("G", 2), ("Layer.R", 2), ("R", 1)], 5, 3, (2, 2), chunks)
+        let f = blood_exr.File.open(b)?
+        assert f.width == 5 && f.height == 3 && f.alpha
+        let (p, q) = (f.floats()?, f.halves()?)
+        for y in 0..3u64 { for x in 0..5u64 {
+            let o = (y * 5 + x) * 4
+            assert p[o] == (if x == 1 { 0.0 } else { -2.0 }) && p[o + 2] == (x + y * 100000).to_f32() && p[o + 3] == (if x == 0 { 1.0 } else { 0.5 })
+            assert p[o + 1] == (if x == 4 { 1.0e9 } else { 0.0 - x.to_f32() })
+            assert q[o] == (if x == 1 { 0u16 } else { 0xc000u16 })
+        } }
+        assert q[4 * 4 + 1] == 0x7bffu16 && q[10 * 4 + 2] == 0x7bffu16
+    }
+}
+
+test "errors say what is wrong" {
+    provide { std.tasks.PoolTasks } {
+        assert why([1u8, 2u8, 3u8, 4u8, 5u8]) == "this is not an EXR file"
+        let b = file(3u8, rgb(1), 12, 10, (0, 0), [unhexed(ZIP)])
+        assert why(b[0..b.len() - 1]) == "the EXR file is cut short"
+        let c = b.clone()
+        c[5] = 16u8
+        assert why(c) == "the EXR file has several parts, which can't be read"
+        c[5] = 8u8
+        assert why(c) == "the EXR file has deep pixels, which can't be read"
+        c = b.clone()
+        c[c.len() - 40] = c[c.len() - 40] ^ 255u8
+        assert why(c) == "the EXR file has damaged data"
+        assert why(file(3u8, [("Y", 1)], 12, 10, (0, 0), [unhexed(ZIP)])) == "the EXR file has no channels R, G and B"
+        assert why(file(10u8, rgb(1), 12, 10, (0, 0), [unhexed(ZIP)])) == "the EXR file has an unknown compression"
+        // 65536 by 4096 pixels from 65 bytes
+        assert why(file(3u8, rgb(1), 65536, 10, (0, 0), [unhexed(ZIP)])) == "the EXR file has damaged data"
+        assert why(file(3u8, rgb(1), 65536, 4096, (0, 0), [unhexed(ZIP)])) == "the EXR file is cut short"
+        assert why(file(3u8, rgb(1), 70000, 4096, (0, 0), [unhexed(ZIP)])) == "the EXR file has too many pixels"
+    }
+}
+
+test "damaged files don't stop the program" {
+    provide { std.tasks.PoolTasks } {
+        for b in samples() {
+            for n in 0..b.len() { assert why(b[0..n]).len() > 0 }
+            for i in 0..b.len() { for bit in [1u8, 128u8, 255u8] {
+                let c = b.clone()
+                c[i] = c[i] ^ bit
+                // some changes only give other pixels
+                let _ = why(c)
+            } }
+        }
+    }
+}
+
+test "the function for single chunks" {
+    for (kind, hex, rows) in [(1u32, RLE, 1u64), (2u32, ROW, 1u64), (2u32, ZIP, 10u64), (4u32, PIZ, 10u64)] {
+        let src = unhexed(hex)
+        let n = src.len()
+        for _ in 0..16u64 { src.push(0u8) }
+        let t: u32 = if kind == 4 { 2 } else { 1 }
+        let (raw, tmp) = ([0u8; 2048], [0u8; 2048])
+        let (vals, out) = ([0u16; 1024], [0u16; 360])
+        let tab: Vec<u32> = Vec.filled(65537 + 8192, 0u32)
+        let len: Vec<u8> = Vec.filled(65537, 0u8)
+        assert blood_exr.exr(src, 0, n.to_u32(), kind, 12, rows.to_u32(), [t, 2, t, 1, t, 0], mut raw, mut tmp, mut vals, mut tab, mut len, mut out) == 0
+        for y in 0..rows { for c in 0..3u64 { for x in 0..12u64 { assert out[(y * 3 + c) * 12 + x] == f16.to_bits(f32.to_f16(wanted(x, y)[c])) } } }
+    }
+}

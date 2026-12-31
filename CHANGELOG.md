@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-31 – Writing compressed glTF files
+
+### Added
+
+- `gltf_write` makes GLB files from any glTF file, and packs the geometry with Draco or meshopt. Morph targets, animations and skins become smaller too.
+- `unpack()` turns packed geometry back into plain data, for programs that can't read Draco or meshopt.
+- `edited()` changes the JSON of a file by path, and leaves everything else in it as it was.
+- Encoders for Draco, meshopt and Zstandard, in the packages `blood_draco`, `blood_meshopt` and `blood_zstd`.
+- `ktx2_write()` puts compressed textures into KTX2 files, with mipmaps, cube maps and Zstandard.
+- `blood_exr` and `blood_hdr` read whole files as floats or half floats, on all processor cores. OpenEXR files can have tiles and every compression, now also PXR24, B44 and DWA. The lines of Radiance files can be in any order.
+
 ## 2026-12-29 – HDR textures and cube maps in KTX2
 
 ### Added

@@ -1,0 +1,454 @@
+namespace blood_exr
+
+// Whole OpenEXR files: one part with scan lines or tiles, in any compression. Of files with several levels, the largest one.
+// PXR24, B44 and DWA follow the code of OpenEXR, see NOTICE.md.
+
+/// Why a file can't be read, as a sentence
+pub struct Bad { why: str }
+
+/// An open file. It borrows the bytes.
+pub struct File { width: u64, height: u64, alpha: bool, priv bytes: view [u8], priv head: Head }
+
+/// A channel. `kind`: 0 uint, 1 half, 2 float. `linear`: its values are not perceptual, which B44 and DWA treat differently. `place`: 0 to 3 for R G B A, 4 for others.
+priv struct Plane { name: str, kind: u32, linear: bool, place: u64 }
+
+/// `tall` and `wide`: size of a chunk before the edges cut it. `lead`: bytes in front of a chunk's data. `at`: where the table of chunks starts.
+priv struct Head { planes: Vec<Plane>, pack: u32, w: u64, h: u64, top: i64, wide: u64, tall: u64, tiled: bool, lead: u64, at: u64 }
+
+/// Where a chunk goes and where its bytes are
+@derive(Copy)
+priv struct Chunk { x: u64, y: u64, w: u64, h: u64, at: u64, size: u64 }
+
+/// Memory for a chunk after the other
+priv struct Room { raw: Vec<u8>, tmp: Vec<u8>, vals: Vec<u16>, tab: Vec<u32>, len: Vec<u8>, end: Vec<u8>, now: u32 }
+
+/// The bytes of the chunk that was decoded last: `now` is 0 if they are in `raw`, 1 in `end`, 2 in the file
+priv fn Room.bytes(r: Room, c: Chunk, file: [u8]) -> [u8] from { r, file } { if r.now == 0 { r.raw[0..] } else if r.now == 1 { r.end[0..] } else { file[c.at..c.at + c.size + 32] } }
+
+priv fn short() -> Bad { Bad { why: "the EXR file is cut short" } }
+priv fn broken(what: str) -> Bad { Bad { why: "the EXR file has $what" } }
+priv fn damaged() -> Bad { broken("damaged data") }
+
+priv fn u32_at(x: [u8], at: u64) -> u32 fails { Bad } { if at > x.len() || x.len() - at < 4 { fail short() }; std.bytes.load_u32_le(x, at) }
+priv fn u64_at(x: [u8], at: u64) -> u64 fails { Bad } { if at > x.len() || x.len() - at < 8 { fail short() }; std.bytes.load_u64_le(x, at) }
+priv fn part(x: [u8], at: u64, n: u64) -> [u8] from { x } fails { Bad } { if at > x.len() || x.len() - at < n { fail short() }; x[at..at + n] }
+priv fn signed(v: u32) -> i64 { v.to_i32().to_i64() }
+
+/// The name at `at`, and where the bytes after its zero start. Names have up to 255 bytes.
+priv fn word_at(x: [u8], at: u64) -> (str, u64) fails { Bad } {
+    let end = at
+    while true { if end >= x.len() { fail short() }; if x[end] == 0u8 { break }; if end - at == 255 { fail broken("a name that is too long") }; end += 1 }
+    (str.from_utf8_lossy(x[at..end]), end + 1)
+}
+
+priv fn head_of(x: [u8]) -> Head fails { Bad } {
+    if x.len() < 4 || std.bytes.load_u32_le(x, 0) != 20000630 { fail Bad { why: "this is not an EXR file" } }
+    let flags = u32_at(x, 4)?
+    if flags & 0xff != 2 { fail broken("an unknown version") }
+    if flags & 0x1000 != 0 { fail broken("several parts, which can't be read") }
+    if flags & 0x800 != 0 { fail broken("deep pixels, which can't be read") }
+    let planes: Vec<Plane> = []
+    let pack: u32 = 99
+    let box = [0i64, 0i64, -1i64, -1i64]
+    let tile = (0u64, 0u64)
+    let at: u64 = 8
+    while true {
+        let (name, a) = word_at(x, at)?
+        if name.len() == 0 { at = a; break }
+        let (_, b) = word_at(x, a)?
+        let size = u32_at(x, b)?.to_u64()
+        let v = part(x, b + 4, size)?
+        at = b + 4 + size
+        if name == "compression" { if size < 1 { fail short() }; pack = v[0].to_u32() }
+        else if name == "dataWindow" { for i in 0..4u64 { box[i] = signed(u32_at(v, i * 4)?) } }
+        else if name == "tiles" { tile = (u32_at(v, 0)?.to_u64(), u32_at(v, 4)?.to_u64()) }
+        else if name == "channels" {
+            let q: u64 = 0
+            while true {
+                let (full, next) = word_at(v, q)?
+                if full.len() == 0 { break }
+                let kind = u32_at(v, next)?
+                if kind > 2 { fail broken("a channel of an unknown type") }
+                if u32_at(v, next + 8)? != 1 || u32_at(v, next + 12)? != 1 { fail broken("channels of different sizes, which can't be read") }
+                if planes.len() == 1024 { fail broken("more than 1024 channels") }
+                q = next + 16
+                let place: u64 = if full == "R" { 0 } else if full == "G" { 1 } else if full == "B" { 2 } else if full == "A" { 3 } else { 4 }
+                planes.push(Plane { name: move full, kind, linear: v[next + 4] != 0u8, place })
+            }
+        }
+    }
+    if box[2] < box[0] || box[3] < box[1] { fail broken("no size") }
+    let w = (box[2] - box[0] + 1).to_u64()
+    let h = (box[3] - box[1] + 1).to_u64()
+    if w > 65536 || h > 65536 || w * h > 0x10000000 { fail broken("too many pixels") }
+    let have: u64 = 0
+    for p in planes { if p.place < 3 { have |= 1u64 << p.place } }
+    if have != 7 { fail broken("no channels R, G and B") }
+    let tall: u64 = if pack <= 2 { 1 } else if pack == 3 || pack == 5 { 16 } else if pack == 4 || pack >= 6 && pack <= 8 { 32 } else if pack == 9 { 256 } else { fail broken("an unknown compression") }
+    let tiled = flags & 0x200 != 0
+    if !tiled { tile = (w, tall) }
+    if tile.0 == 0 || tile.1 == 0 { fail broken("tiles without a size") }
+    Head { planes: move planes, pack, w, h, top: box[1], wide: tile.0, tall: tile.1, tiled, lead: if tiled { 20 } else { 8 }, at }
+}
+
+/// Bytes of a row of `w` pixels
+priv fn Head.line(head: Head, w: u64) -> u64 { let n: u64 = 0; for p in head.planes { n += if p.kind == 1 { 2 } else { 4 } }; n * w }
+
+/// How many times larger a chunk can be than its data, so that a damaged file can't ask for lots of memory
+priv fn most(pack: u32) -> u64 { match pack { 0 => 1, 1 => 64, 4 => 512, 5 => 1400, 6 => 11, 7 => 11, 8 => 100000, 9 => 100000, _ => 1032 } }
+
+priv fn chunks_of(x: [u8], head: Head) -> Vec<Chunk> fails { Bad } {
+    let across = (head.w + head.wide - 1) / head.wide
+    let down = (head.h + head.tall - 1) / head.tall
+    // the largest level is the first one in the table
+    if head.at > x.len() || (x.len() - head.at) / 8 < across * down { fail short() }
+    let chunks: Vec<Chunk> = Vec.with_capacity(across * down)
+    for i in 0..across * down {
+        let at = u64_at(x, head.at + i * 8)?
+        if at > x.len() || x.len() - at < head.lead { fail short() }
+        let size = u32_at(x, at + head.lead - 4)?.to_u64()
+        let _ = part(x, at + head.lead, size)?
+        let cx = i % across * head.wide
+        let cy = i / across * head.tall
+        if head.tiled { if u32_at(x, at)?.to_u64() != i % across || u32_at(x, at + 4)?.to_u64() != i / across { fail broken("tiles in the wrong place") } }
+        else if signed(u32_at(x, at)?) != head.top + cy.to_i64() { fail broken("rows in the wrong place") }
+        let c = Chunk { x: cx, y: cy, w: if head.w - cx < head.wide { head.w - cx } else { head.wide }, h: if head.h - cy < head.tall { head.h - cy } else { head.tall }, at: at + head.lead, size }
+        if head.line(c.w) * c.h > size * most(head.pack) { fail damaged() }
+        chunks.push(c)
+    }
+    chunks
+}
+
+/// Open a file: reads the header, but no pixels.
+pub fn File.open(x: [u8]) -> File from { x } fails { Bad } {
+    let head = head_of(x)?
+    let alpha = false
+    for p in head.planes { if p.place == 3 { alpha = true } }
+    File { width: head.w, height: head.h, alpha, bytes: x, head: move head }
+}
+
+/// The pixels as floats, R G B A, the top row first. Alpha is 1 if the file has none. Infinite values and those that are no numbers become 0, or 1 in alpha.
+pub fn File.floats(f: File) -> Vec<f32> needs { std.tasks.Tasks } fails { Bad } {
+    let chunks = chunks_of(f.bytes, f.head)?
+    let out: Vec<f32> = Vec.filled(f.width * f.height * 4, 0.0f32)
+    f.paint_all(chunks, mut out, 0.0f32)?
+    out
+}
+
+/// `floats` as half floats. Values beyond their range become 65504 or -65504.
+pub fn File.halves(f: File) -> Vec<u16> needs { std.tasks.Tasks } fails { Bad } {
+    let chunks = chunks_of(f.bytes, f.head)?
+    let out: Vec<u16> = Vec.filled(f.width * f.height * 4, 0u16)
+    f.paint_all(chunks, mut out, 0u16)?
+    out
+}
+
+/// What pixels are made of. `zero` only says which type.
+priv trait Texel { fn eight(zero: Self, v: simd<f32, 8>) -> [Self; 8] }
+impl Texel for f32 { @inline(always) fn eight(_zero: f32, v: simd<f32, 8>) -> [f32; 8] { std.simd.f32x8.to_array(v) } }
+impl Texel for u16 {
+    @inline(always)
+    fn eight(_zero: u16, v: simd<f32, 8>) -> [u16; 8] { halved(std.simd.f32x8.clamp(v, -65504.0, 65504.0)) }
+}
+
+@inline(always)
+priv fn halved(v: simd<f32, 8>) -> [u16; 8] {
+    let a = std.simd.f16x8.to_array(std.simd.f32x8.to_f16(v))
+    let out = [0u16; 8]
+    for i in 0..8u64 { out[i] = f16.to_bits(a[i]) }
+    out
+}
+
+/// Keep `why` if no earlier chunk failed
+priv fn blame(bad: std.sync.Mutex<(u64, str)>, i: u64, why: str) { bad.with { mut b => if i < b.0 { b.0 = i; b.1 = why.clone() } } }
+
+priv fn File.paint_all<T: Texel + std.Copy + std.Portable>(f: File, chunks: [Chunk], mut out: [T], zero: T) -> () needs { std.tasks.Tasks } fails { Bad } {
+    let x = f.bytes
+    let head: view Head = f.head
+    let curve: Vec<u16> = if head.pack >= 8 { curve_of() } else { [] }
+    let across = (head.w + head.wide - 1) / head.wide
+    let down = chunks.len() / across
+    if across > 1 && down < std.tasks.Tasks.width() * 2 {
+        // too few rows of tiles to keep all threads busy
+        let made = std.tasks.par_map_dynamic(chunks, 1) { c => head.unpacked(c, x, curve) }
+        for m in made { if m is .Err(e) { fail Bad { why: e.why.clone() } } }
+        std.tasks.par_for_chunks_mut(mut out, head.w * 4 * 16) { band, mut to => head.paint_rows(chunks, made, across, band * 16, mut to, zero) }
+        return
+    }
+    // the first chunk that failed, and why
+    let bad = std.sync.Mutex.new((chunks.len(), ""))
+    std.tasks.par_for_chunks_mut(mut out, head.tall * head.w * 4) { band, mut to => head.paint_band(chunks, band * across, across, x, curve, bad, mut to, zero) }
+    let (at, why) = std.sync.Mutex.into_inner(move bad)
+    if at < chunks.len() { fail Bad { why: move why } }
+}
+
+/// `many` chunks side by side, from the one with number `first`
+priv fn Head.paint_band<T: Texel + std.Copy>(head: Head, chunks: [Chunk], first: u64, many: u64, x: [u8], curve: [u16], bad: std.sync.Mutex<(u64, str)>, mut to: [T], zero: T) {
+    let room = head.room(chunks[first])
+    for i in first..first + many {
+        let c = chunks[i]
+        try { head.decode(c, x, curve, mut room)? } catch { Bad { why } => { blame(bad, i, why); break } }
+        head.lay(c, room.bytes(c, x), 0, c.h, mut to, 0, zero)
+    }
+}
+
+/// The bytes of a chunk without its compression, and at least 32 more
+priv fn Head.unpacked(head: Head, c: Chunk, x: [u8], curve: [u16]) -> Result<Vec<u8>, Bad> {
+    let room = head.room(c)
+    try { head.decode(c, x, curve, mut room)? } catch { Bad { why } => { return .Err(Bad { why: why.clone() }) } }
+    if room.now == 0 { .Ok(std.mem.take(mut room.raw)) } else { .Ok(room.bytes(c, x).to_vec()) }
+}
+
+/// Rows of the picture from `first` on, out of chunks that are unpacked
+priv fn Head.paint_rows<T: Texel + std.Copy>(head: Head, chunks: [Chunk], made: [Result<Vec<u8>, Bad>], across: u64, first: u64, mut to: [T], zero: T) {
+    for y in 0..to.len() / (head.w * 4) {
+        let i = (first + y) / head.tall * across
+        for k in i..i + across { if made[k] is .Ok(b) { head.lay(chunks[k], b, (first + y) % head.tall, 1, mut to, y, zero) } }
+    }
+}
+
+/// `c`: the largest chunk to come
+priv fn Head.room(head: Head, c: Chunk) -> Room {
+    let size = head.line(c.w) * c.h
+    let piz = head.pack == 4
+    let huffman = piz || head.pack >= 8
+    Room {
+        raw: std.Vec.zeroed_u8(if head.pack == 0 { 0 } else { size + 64 })
+        tmp: std.Vec.zeroed_u8(if head.pack == 0 || piz || head.pack >= 6 { 0 } else { size + 64 })
+        vals: Vec.filled(if piz { size / 2 } else { 0 }, 0u16)
+        tab: Vec.filled(if huffman { 65537 + 8192u64 } else { 0 }, 0u32)
+        len: std.Vec.zeroed_u8(if huffman { 65537 } else { 0 })
+        end: []
+        now: 0
+    }
+}
+
+/// Undo the compression of a chunk
+@overflow(wrap)
+priv fn Head.decode(head: Head, c: Chunk, file: [u8], curve: [u16], mut room: Room) -> () fails { Bad } {
+    let line = head.line(c.w)
+    let size = line * c.h
+    // the decoders read up to 16 bytes past the end, the pixels up to 32
+    let near = file.len() - c.at - c.size < 32
+    if near { room.end = std.Vec.zeroed_u8(c.size + 32); let _ = std.slice.copy_bytes(mut room.end, file[c.at..c.at + c.size]) }
+    let x: [u8] = if near { room.end[0..] } else { file[c.at..c.at + c.size + 32] }
+    // a chunk that compression would not make smaller is stored as it is
+    let flat = head.pack == 0 || c.size == size
+    room.now = if !flat { 0 } else if near { 1 } else { 2 }
+    if flat { if c.size != size { fail damaged() } }
+    else {
+        let ok = match head.pack {
+            1 => if runs(x, 0, c.size, mut room.tmp, size) { undo(mut room.tmp, size, mut room.raw); true } else { false }
+            2 => if unzip(x, c.size, mut room.tmp, size) { undo(mut room.tmp, size, mut room.raw); true } else { false }
+            3 => if unzip(x, c.size, mut room.tmp, size) { undo(mut room.tmp, size, mut room.raw); true } else { false }
+            4 => piz_raw(head, c, x, size, mut room.raw, mut room.vals, mut room.tab, mut room.len)
+            5 => pxr24(head, c, x, mut room.raw, mut room.tmp)
+            6 => b44(head, c, x, line, mut room.raw)
+            7 => b44(head, c, x, line, mut room.raw)
+            _ => dwa(head, c, x, line, curve, mut room.raw, mut room.tab, mut room.len)
+        }
+        if !ok { fail damaged() }
+    }
+}
+
+/// `rows` rows of a chunk from its row `first` on -> pixels, from row `to` of `out` on
+@overflow(wrap)
+priv fn Head.lay<T: Texel + std.Copy>(head: Head, c: Chunk, b: [u8], first: u64, rows: u64, mut out: [T], to: u64, zero: T) {
+    let line = head.line(c.w)
+    // where the rows of R G B A start, and their types
+    let from = [0u64; 4]
+    let kind = [3u32; 4]
+    let left: u64 = 0
+    for p in head.planes { if p.place < 4 { from[p.place] = left; kind[p.place] = p.kind }; left += c.w * (if p.kind == 1 { 2 } else { 4 }) }
+    let same = kind[0] == kind[1] && kind[1] == kind[2]
+    for y in 0..rows {
+        let o = ((to + y) * head.w + c.x) * 4
+        let r = (first + y) * line
+        // one loop for each usual case, so that the types are known in it
+        if same && kind[0] == 1 && kind[3] == 1 { row(b, r, from, [1; 4], c.w, mut out, o, zero) }
+        else if same && kind[0] == 1 && kind[3] == 3 { row(b, r, from, [1, 1, 1, 3], c.w, mut out, o, zero) }
+        else if same && kind[0] == 2 && kind[3] == 2 { row(b, r, from, [2; 4], c.w, mut out, o, zero) }
+        else if same && kind[0] == 2 && kind[3] == 3 { row(b, r, from, [2, 2, 2, 3], c.w, mut out, o, zero) }
+        else { row(b, r, from, kind, c.w, mut out, o, zero) }
+    }
+}
+
+/// Eight values of a channel from byte `at`; `other` where they are infinite or no numbers
+@inline(always)
+@overflow(wrap)
+priv fn eight_at(b: [u8], at: u64, kind: u32, other: f32) -> simd<f32, 8> {
+    let v = if kind == 1 { std.simd.f16x8.to_f32(std.simd.f16x8.load(b, at)) } else if kind == 2 { std.simd.f32x8.load(b, at) } else if kind == 0 { std.simd.u32x8.to_f32(std.simd.u32x8.load(b, at)) } else { return std.simd.f32x8.splat(other) }
+    std.simd.f32x8.select(std.simd.f32x8.abs(v) <= std.simd.f32x8.splat(3.4028235e38), v, std.simd.f32x8.splat(other))
+}
+
+@inline(always)
+priv fn woven<T: Texel + std.Copy>(p: [[T; 8]; 4], mut to: [T]) { for i in 0..8u64 { for c in 0..4u64 { to[i * 4 + c] = p[c][i] } } }
+
+@inline(always)
+@overflow(wrap)
+priv fn row<T: Texel + std.Copy>(b: [u8], r: u64, from: [u64; 4], kind: [u32; 4], w: u64, mut out: [T], o: u64, zero: T) {
+    let x: u64 = 0
+    while x < w {
+        let p = [[zero; 8]; 4]
+        for c in 0..4u64 { p[c] = Texel.eight(zero, eight_at(b, r + from[c] + x * (if kind[c] == 1 { 2 } else { 4 }), kind[c], if c == 3 { 1.0 } else { 0.0 })) }
+        if x + 8 <= w { woven(p, mut out[o + x * 4..o + x * 4 + 32]) } else { for i in 0..w - x { for c in 0..4u64 { out[o + (x + i) * 4 + c] = p[c][i] } } }
+        x += 8
+    }
+}
+
+/// Exactly `size` bytes out of the zlib stream in the first `n` bytes of `x`. False if they or their checksum are wrong.
+@overflow(wrap)
+priv fn unzip(x: [u8], n: u64, mut out: [u8], size: u64) -> bool {
+    if n < 6 || (x[0] & 15u8) != 8u8 || (x[1] & 32u8) != 0u8 { return false }
+    let a = blood_deflate.at_bit(x, 16)
+    let ended = false
+    let lit = [0u32; 6400]
+    let dist = [0u32; 2048]
+    let inside: u32 = 0
+    if blood_deflate.bytes(x, n, mut a, mut out, 0, size, mut ended, mut lit, mut dist, blood_deflate.NONE, mut inside) != size || !ended { return false }
+    let end = (a.ip * 8 - a.have + 7) / 8
+    end + 4 <= n && std.bytes.load_u32_be(x, end) == adler32(out[0..size])
+}
+
+/// zlib's checksum
+@overflow(wrap)
+priv fn adler32(b: [u8]) -> u32 {
+    let (s, t) = (1u32, 0u32)
+    let at: u64 = 0
+    while at < b.len() {
+        // as many bytes as fit before the sums overflow
+        let n = if b.len() - at < 5552 { b.len() - at } else { 5552u64 }
+        let (sum, weighted) = summed(b[at..at + n])
+        t = (t + (s * n.to_u32()) % 65521 + weighted % 65521) % 65521
+        s = (s + sum) % 65521
+        at += n
+    }
+    t << 16 | s
+}
+
+/// The sum of the bytes, and the one where the last byte counts once, the one before it twice and so on
+@overflow(wrap)
+priv fn summed(b: [u8]) -> (u32, u32) {
+    let (s, t) = (0u32, 0u32)
+    let n = b.len().to_u32()
+    for i in 0..b.len() { let v = b[i].to_u32(); s += v; t += (n - i.to_u32()) * v }
+    (s, t)
+}
+
+/// PIZ -> rows of the channels
+@overflow(wrap)
+priv fn piz_raw(head: Head, c: Chunk, x: [u8], size: u64, mut raw: [u8], mut vals: [u16], mut tab: [u32], mut len: [u8]) -> bool {
+    let ch: Vec<u32> = Vec.with_capacity(head.planes.len() * 2)
+    for p in head.planes { ch.push(p.kind); ch.push(if p.place < 4 { 0 } else { 3 }) }
+    if !piz(x, 0, c.size, c.w, c.h, ch, size, mut vals, mut tab, mut len) { return false }
+    let line = size / c.h
+    let from: u64 = 0
+    let left: u64 = 0
+    for p in head.planes {
+        let n = c.w * (if p.kind == 1 { 1 } else { 2 })
+        if p.place < 4 {
+            for y in 0..c.h { looked_up(vals[from + y * n..from + y * n + n], tab, mut raw[y * line + left..y * line + left + n * 2]) }
+        }
+        from += n * c.h
+        left += n * 2
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn looked_up(v: [u16], tab: [u32], mut to: [u8]) { for i in 0..v.len() { std.bytes.store_u16_le_slice(mut to, i * 2, tab[v[i].to_u64()].to_u16()) } }
+
+/// PXR24: differences along a row, first the highest bytes of all values. Floats are stored without their lowest byte.
+@overflow(wrap)
+priv fn pxr24(head: Head, c: Chunk, x: [u8], mut raw: [u8], mut tmp: [u8]) -> bool {
+    let packed: u64 = 0
+    for p in head.planes { packed += c.w * c.h * (if p.kind == 0 { 4 } else if p.kind == 1 { 2 } else { 3 }) }
+    if !unzip(x, c.size, mut tmp, packed) { return false }
+    let w = c.w
+    let at: u64 = 0
+    let o: u64 = 0
+    for _ in 0..c.h { for p in head.planes {
+        let sum: u32 = 0
+        if p.kind == 1 {
+            let from = tmp[at..at + w * 2]
+            for i in 0..w { sum += from[i].to_u32() << 8 | from[w + i].to_u32(); std.bytes.store_u16_le_slice(mut raw, o + i * 2, sum.to_u16()) }
+            at += w * 2
+            o += w * 2
+        } else {
+            let n: u64 = if p.kind == 0 { 4 } else { 3 }
+            let from = tmp[at..at + w * n]
+            for i in 0..w {
+                sum += from[i].to_u32() << 24 | from[w + i].to_u32() << 16 | from[w * 2 + i].to_u32() << 8 | (if n == 4 { from[w * 3 + i].to_u32() } else { 0 })
+                std.bytes.store_u32_le_slice(mut raw, o + i * 4, sum)
+            }
+            at += w * n
+            o += w * 4
+        }
+    } }
+    true
+}
+
+/// B44 and B44A: 4 by 4 half floats in 14 bytes, or in 3 if they are all the same. Other types are stored as they are.
+@overflow(wrap)
+priv fn b44(head: Head, c: Chunk, x: [u8], line: u64, mut raw: [u8]) -> bool {
+    let left: u64 = 0
+    let at: u64 = 0
+    for p in head.planes {
+        if p.kind != 1 {
+            let n = c.w * 4
+            if at + n * c.h > c.size { return false }
+            for y in 0..c.h { let _ = std.slice.copy_bytes(mut raw[y * line + left..y * line + left + n], x[at + y * n..at + y * n + n]) }
+            at += n * c.h
+            left += n
+            continue
+        }
+        let by: u64 = 0
+        while by < c.h {
+            let bx: u64 = 0
+            while bx < c.w {
+                if at + 3 > c.size { return false }
+                let s = [0u32; 16]
+                let head_ = std.bytes.load_u16_be(x, at).to_u32()
+                if x[at + 2] >= 52u8 {
+                    s = [head_; 16]
+                    at += 3
+                } else {
+                    if at + 14 > c.size { return false }
+                    let bits = std.bytes.load_u64_be(x, at) & 0xffffffffffff
+                    let more = std.bytes.load_u64_be(x, at + 6) & 0xffffffffffff
+                    at += 14
+                    let shift = (bits >> 42).to_u32()
+                    let bias = 0x20u32 << shift
+                    // the first column goes down, then every column adds to the one before
+                    let v = head_
+                    s[0] = v
+                    for k in 0..3u64 { v = v + (((bits >> (36 - k * 6)).to_u32() & 63) << shift) - bias; s[k * 4 + 4] = v }
+                    for k in 0..12u64 {
+                        let d = (if k < 4 { bits >> (18 - k * 6) } else { more >> (42 - (k - 4) * 6) }).to_u32() & 63
+                        let to = (k & 3) * 4 + (k >> 2) + 1
+                        s[to] = s[to - 1] + (d << shift) - bias
+                    }
+                }
+                if p.place < 4 {
+                    let n = if c.w - bx < 4 { c.w - bx } else { 4u64 }
+                    for y in 0..(if c.h - by < 4 { c.h - by } else { 4u64 }) { for i in 0..n {
+                        let v = s[y * 4 + i] & 0xffff
+                        v = if v & 0x8000 != 0 { v & 0x7fff } else { v ^ 0xffff }
+                        if p.linear { v = logarithm(v) }
+                        std.bytes.store_u16_le_slice(mut raw, (by + y) * line + left + (bx + i) * 2, v.to_u16())
+                    } }
+                }
+                bx += 4
+            }
+            by += 4
+        }
+        left += c.w * 2
+    }
+    true
+}
+
+/// B44 stores exp(v / 8) for channels with linear values. This is the way back, for a half float.
+priv fn logarithm(v: u32) -> u32 {
+    let f = f16.to_f32(f16.from_bits(v.to_u16()))
+    if f > 0.0 { f16.to_bits(f32.to_f16(8.0 * std.f32.ln(f))).to_u32() } else { 0 }
+}

@@ -47,3 +47,69 @@ test "damaged data and numbers that don't fit are refused" {
     assert blood_meshopt.unpack(OLD, 0, 2, 6, 4, mut out) == blood_meshopt.ARGUMENTS
     assert blood_meshopt.unpack(OLD, 3, 0, 3, 8, mut out) == blood_meshopt.ARGUMENTS
 }
+
+@overflow(wrap)
+priv fn noise(n: u64, seed: u32) -> Vec<u32> { let x = seed; let r: Vec<u32> = []; for _ in 0..n { x = x * 1664525 + 1013904223; r.push(x >> 8) }; r }
+
+test "what is packed comes back" {
+    for stride in [4u64, 8, 12, 16, 28, 64, 256] { for n in [0u64, 1, 15, 16, 17, 255, 256, 257, 1000] {
+        let data: Vec<u8> = Vec.filled(n * stride, 0u8)
+        let r = noise(n * stride, 7u32)
+        // Some bytes never change, some a little, some a lot
+        for i in 0..n { for k in 0..stride { let x = r[i * stride + k]; data[i * stride + k] = if k % 4 == 0 { 9u8 } else if k % 4 == 1 { (i + (x & 1).to_u64() & 255).to_u8() } else if k % 4 == 2 { (x & 7).to_u8() } else { (x & 255).to_u8() } } }
+        let packed = blood_meshopt.pack_vertices(data, stride)
+        let out: Vec<u8> = Vec.filled(data.len(), 1u8)
+        assert blood_meshopt.unpack(packed, 0, 0, n.to_u32(), stride.to_u32(), mut out) == blood_meshopt.OK
+        assert out == data
+    } }
+}
+
+test "packed indices come back" {
+    let grid: Vec<u32> = []
+    for y in 0..30u32 { for x in 0..30u32 { let a = y * 31 + x; for k in [a, a + 31, a + 1, a + 1, a + 31, a + 32] { grid.push(k) } } }
+    let wild = noise(3000, 3u32)
+    for i in 0..wild.len() { wild[i] = wild[i] % 900 }
+    for list in [grid.clone(), blood_meshopt.sorted(grid, 961), wild.clone()] {
+        let out: Vec<u8> = Vec.filled(list.len() * 4, 0u8)
+        let n = list.len().to_u32()
+        assert blood_meshopt.unpack(blood_meshopt.pack_indices(list), 2, 0, n, 4, mut out) == blood_meshopt.OK
+        for i in 0..list.len() { assert std.bytes.load_u32_le(out, i * 4) == list[i] }
+        assert blood_meshopt.unpack(blood_meshopt.pack_triangles(list), 1, 0, n, 4, mut out) == blood_meshopt.OK
+        for t in 0..list.len() / 3 {
+            let (a, b) = ([list[t * 3], list[t * 3 + 1], list[t * 3 + 2]], [std.bytes.load_u32_le(out, t * 12), std.bytes.load_u32_le(out, t * 12 + 4), std.bytes.load_u32_le(out, t * 12 + 8)])
+            // The same triangle, which may begin with another corner
+            let same = false
+            for k in 0..3u64 { if a[0] == b[k] && a[1] == b[(k + 1) % 3] && a[2] == b[(k + 2) % 3] { same = true } }
+            assert same
+        }
+    }
+    assert blood_meshopt.pack_triangles(blood_meshopt.sorted(grid, 961)).len() < grid.len()
+}
+
+@overflow(wrap)
+priv fn read(out: [u8], i: u64) -> f32 { ((std.bytes.load_u16_le(out, i * 2).to_u32() << 16).to_i32() >> 16).to_f32() / 32767.0 }
+
+test "filters are undone" {
+    let (turns, sizes, normals): (Vec<f32>, Vec<f32>, Vec<f32>) = ([], [], [])
+    for i in 0..100u64 {
+        let a = i.to_f32() * 0.1
+        let q = [std.f32.sin(a) * 0.6, std.f32.sin(a) * 0.8, 0.0f32, std.f32.cos(a)]
+        for x in q { turns.push(x) }
+        for x in [a * 100.0, 0.0f32 - a, 0.001] { sizes.push(x) }
+        for x in [std.f32.sin(a), 0.0f32, std.f32.cos(a), 1.0] { normals.push(x) }
+    }
+    let out: Vec<u8> = Vec.filled(800, 0u8)
+    assert blood_meshopt.unpack(blood_meshopt.pack_vertices(blood_meshopt.to_quaternions(turns), 8), 0, 2, 100, 8, mut out) == blood_meshopt.OK
+    for i in 0..100u64 {
+        // The direction counts: the length is only as exact as 16 bits are
+        let (dot, long, own): (f64, f64, f64) = (0.0, 0.0, 0.0)
+        for c in 0..4u64 { let (x, y) = (read(out, i * 4 + c).to_f64(), turns[i * 4 + c].to_f64()); dot += x * y; long += x * x; own += y * y }
+        assert dot * dot > 0.99999999 * long * own && (long - 1.0).abs() < 0.0001
+    }
+    let more: Vec<u8> = Vec.filled(1200, 0u8)
+    assert blood_meshopt.unpack(blood_meshopt.pack_vertices(blood_meshopt.to_exponential(sizes, blood_meshopt.step_for(1000.0, 20)), 12), 0, 3, 100, 12, mut more) == blood_meshopt.OK
+    for i in 0..300u64 { assert (f32.from_bits(std.bytes.load_u32_le(more, i * 4)) - sizes[i]).abs() < 0.001 }
+    let bytes: Vec<u8> = Vec.filled(400, 0u8)
+    assert blood_meshopt.unpack(blood_meshopt.pack_vertices(blood_meshopt.to_octahedral(normals, 4), 4), 0, 1, 100, 4, mut bytes) == blood_meshopt.OK
+    for i in 0..400u64 { assert (((bytes[i].to_u32() << 24).to_i32() >> 24).to_f32() / 127.0 - normals[i]).abs() < 0.02 }
+}

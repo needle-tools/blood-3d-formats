@@ -1,0 +1,94 @@
+namespace blood_ktx2
+
+// Writes KTX2 files, from the KTX 2.0 specification and the Khronos Data Format Specification. The blocks come from the caller.
+
+/// What a KTX2 file says about its format. vulkan: the format with and without sRGB, 0 if there is none. samples: what the bits of a block are, four words each
+priv struct Shape { vulkan: [u32; 2], model: u32, side: u32, bytes: u64, samples: Vec<[u32; 4]> }
+
+/// One entry about a channel: its first bit, how many there are, which channel, and the numbers that mean nothing and all
+priv fn sample(from: u32, bits: u32, channel: u32, low: u32, high: u32) -> [u32; 4] { [from | (bits - 1) << 16 | channel << 24, 0u32, low, high] }
+
+priv const ONE_BITS: u32 = 0x3f800000
+priv const LESS_BITS: u32 = 0xbf800000
+priv const ALL: u32 = 0xffffffff
+
+priv fn shape_of(k: Ktx2) -> Option<Shape> {
+    let rgba: Vec<[u32; 4]> = []
+    // Alpha is linear even where colors are sRGB
+    for c in 0..4u32 { rgba.push(sample(c * 8, 8, if c == 3 { if k.srgb { 31 } else { 15 } } else { c }, 0, 255)) }
+    let half: Vec<[u32; 4]> = []
+    for c in 0..4u32 { half.push(sample(c * 16, 16, (if c == 3 { 15 } else { c }) | 0xc0, LESS_BITS, ONE_BITS)) }
+    let s = if k.kind == RGBA8 { Shape { vulkan: [37, 43], model: 1, side: 1, bytes: 4, samples: rgba } }
+        else if k.kind == RGBA16F { Shape { vulkan: [97, 0], model: 1, side: 1, bytes: 8, samples: half } }
+        else if k.kind == BC7 { Shape { vulkan: [145, 146], model: 134, side: 4, bytes: 16, samples: [sample(0, 128, 0, 0, ALL)] } }
+        else if k.kind == ASTC { Shape { vulkan: [157, 158], model: 162, side: 4, bytes: 16, samples: [sample(0, 128, 0, 0, ALL)] } }
+        else if k.kind == ETC2 { Shape { vulkan: [147, 148], model: 161, side: 4, bytes: 8, samples: [sample(0, 64, 2, 0, ALL)] } }
+        else if k.kind == ETC2_ALPHA { Shape { vulkan: [151, 152], model: 161, side: 4, bytes: 16, samples: [sample(0, 64, if k.srgb { 31 } else { 15 }, 0, ALL), sample(64, 64, 2, 0, ALL)] } }
+        else if k.kind == UASTC { Shape { vulkan: [0, 0], model: 166, side: 4, bytes: 16, samples: [sample(0, 128, if k.alpha { 3 } else { 0 }, 0, ALL)] } }
+        else if k.kind == ASTC_HDR { Shape { vulkan: [1000066000, 0], model: 162, side: 4, bytes: 16, samples: [sample(0, 128, 0xc0, LESS_BITS, ONE_BITS)] } }
+        else if k.kind == BC6H { Shape { vulkan: [143, 0], model: 133, side: 4, bytes: 16, samples: [sample(0, 128, 0x80, 0, ONE_BITS)] } }
+        else if k.kind == BC6H_SIGNED { Shape { vulkan: [144, 0], model: 133, side: 4, bytes: 16, samples: [sample(0, 128, 0xc0, LESS_BITS, ONE_BITS)] } }
+        // Two pictures of ETC1S: colors, and alpha or green where there is a second one
+        else if k.kind == ETC1S { Shape { vulkan: [0, 0], model: 163, side: 4, bytes: 0, samples: if k.second == ONE { [sample(0, 64, 0, 0, ALL)] } else if k.second == ALPHA { [sample(0, 64, 0, 0, ALL), sample(64, 64, 15, 0, ALL)] } else { [sample(0, 64, 3, 0, ALL), sample(64, 64, 4, 0, ALL)] } } }
+        else { return .None }
+    .Some(move s)
+}
+
+/// A KTX2 file. k: what it holds, as `ktx2_info` describes it. levels: the blocks or pixels of each level, the largest first, with all faces of a cube map one after the other.
+/// k.scheme: 0 stores them as they are, 2 packs them with Zstandard. 1 is for ETC1S, whose levels are ready for the file.
+/// shared: the data that all levels of ETC1S share, otherwise nothing. A single picture of ETC1S holds colors
+/// None if a level doesn't have the size that it should have, or the format can't be written
+@overflow(wrap)
+pub fn ktx2_write(k: Ktx2, levels: [Vec<u8>], shared: [u8]) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    let .Some(s) = shape_of(k) else { return .None }
+    if levels.len() == 0 || levels.len() != k.levels || k.width == 0 || k.height == 0 || std.num.max(k.width, k.height) >> (k.levels - 1) == 0 { return .None }
+    if (k.scheme == 1) != (k.kind == ETC1S) || k.scheme > 2 || (k.faces != 1 && k.faces != 6) || (k.faces == 6 && k.width != k.height) || (k.srgb && s.vulkan[0] != 0 && s.vulkan[1] == 0) { return .None }
+    if k.kind != ETC1S { for l in 0..k.levels { if levels[l].len() != ktx2_level_size(k, l, k.kind) { return .None } } }
+    let packed: Vec<Vec<u8>> = []
+    if k.scheme == 2 { for l in levels { packed.push(blood_zstd.zstd(l)) } }
+
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_bytes([0xabu8, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a])
+    let about = 24 + s.samples.len() * 16 + 4
+    let table = 80 + k.levels * 24
+    let writer = b"\x15\0\0\0KTXwriter\0blood-gltf\0\0\0\0"
+    for x in [s.vulkan[if k.srgb { 1u64 } else { 0u64 }], if k.kind == RGBA16F { 2u32 } else { 1u32 }, k.width.to_u32(), k.height.to_u32(), 0, 0, k.faces.to_u32(), k.levels.to_u32(), k.scheme.to_u32()] { out.push_u32_le(x) }
+    for x in [table, about, table + about, writer.len()] { out.push_u32_le(x.to_u32()) }
+    let after = table + about + writer.len()
+    if shared.len() > 0 { after = (after + 7) / 8 * 8 }
+    out.push_u64_le(if shared.len() > 0 { after } else { 0 })
+    out.push_u64_le(shared.len())
+    // The smallest level comes first in the file
+    let each: u64 = if k.scheme != 0 { 1 } else if s.bytes < 4 { 4 } else { s.bytes }
+    let at: Vec<u64> = Vec.filled(k.levels, 0u64)
+    let next = after + shared.len()
+    for b in 0..k.levels {
+        let l = k.levels - 1 - b
+        next = (next + each - 1) / each * each
+        at[l] = next
+        next += if k.scheme == 2 { packed[l].len() } else { levels[l].len() }
+    }
+    for l in 0..k.levels {
+        out.push_u64_le(at[l])
+        out.push_u64_le(if k.scheme == 2 { packed[l].len() } else { levels[l].len() })
+        out.push_u64_le(if k.scheme == 1 { 0 } else { levels[l].len() })
+    }
+    out.push_u32_le(about.to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(2 | ((about - 4) << 16).to_u32())
+    // Color model, the primaries of BT.709, and how numbers become light
+    out.push_u32_le(s.model | 1 << 8 | (if k.srgb { 2u32 } else { 1 }) << 16)
+    out.push_u32_le((s.side - 1) | (s.side - 1) << 8)
+    out.push_u32_le(if s.bytes == 0 { if s.samples.len() == 2 { 0x808u32 } else { 8u32 } } else { s.bytes.to_u32() })
+    out.push_u32_le(0)
+    for x in s.samples { for w in x { out.push_u32_le(w) } }
+    out.push_bytes(writer)
+    if shared.len() > 0 { pad_to(mut out, after); out.push_bytes(shared) }
+    for b in 0..k.levels {
+        let l = k.levels - 1 - b
+        pad_to(mut out, at[l])
+        out.push_bytes(if k.scheme == 2 { packed[l] } else { levels[l] })
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+priv fn pad_to(mut out: std.bytes.Bytes, to: u64) { while out.len() < to { out.push_byte(0u8) } }

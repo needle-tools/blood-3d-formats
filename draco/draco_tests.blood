@@ -54,3 +54,61 @@ test "damaged files and wishes that don't fit are refused" {
     assert blood_draco.unpack(WALKED, other, mut out) == blood_draco.OTHER
     assert blood_draco.unpack(WALKED, WISHES, mut out[0..59]) == blood_draco.OTHER
 }
+
+/// A bent sheet of `side` * `side` squares: indices, positions, normals and texture coordinates
+priv fn sheet(side: u64) -> (Vec<u32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    let (indices, places, normals, coords): (Vec<u32>, Vec<f32>, Vec<f32>, Vec<f32>) = ([], [], [], [])
+    let wide = side + 1
+    for y in 0..wide { for x in 0..wide {
+        let (u, v) = (x.to_f32() / side.to_f32(), y.to_f32() / side.to_f32())
+        let bend = std.f32.sin(u * 5.0)
+        for k in [u * 4.0, bend, v * 4.0] { places.push(k) }
+        let slope = std.f32.cos(u * 5.0) * 1.25
+        let long = std.f32.sqrt(slope * slope + 1.0)
+        for k in [0.0f32 - slope / long, 1.0 / long, 0.0] { normals.push(k) }
+        coords.push(u)
+        coords.push(v)
+        if x < side && y < side { let a = (y * wide + x).to_u32(); let w = wide.to_u32(); for k in [a, a + w, a + 1, a + 1, a + w, a + w + 1] { indices.push(k) } }
+    } }
+    (move indices, move places, move normals, move coords)
+}
+
+test "what is packed comes back" {
+    for side in [1u64, 2, 7, 40] {
+        let (indices, places, normals, coords) = sheet(side)
+        let count = places.len() / 3
+        let ids: Vec<i32> = []
+        for i in 0..count { ids.push((i & 255).to_i32()) }
+        let .Some(a) = blood_draco.quantized(.Position, 3, 14, places) else { assert false; return }
+        let .Some(b) = blood_draco.octahedral(10, normals) else { assert false; return }
+        let .Some(c) = blood_draco.quantized(.TexCoord, 2, 12, coords) else { assert false; return }
+        let .Some(p) = blood_draco.pack([move a, move b, move c, blood_draco.plain(.Generic, 5121, 1, move ids)], indices, count) else { assert false; return }
+        assert p.faces * 3 == indices.len() && p.vertices == count
+        // The sheet is smooth: far less than the 33 bytes that a vertex has
+        if side == 40 { assert p.data.len() < count * 8 }
+        let n = count.to_u32()
+        let wishes = [0u32, 5126, 3, n, 32, 0, 1, 5126, 3, n, 32, 12, 2, 5126, 2, n, 32, 24, 0xffffffff, 5125, 1, indices.len().to_u32(), 4, n * 32]
+        let out: Vec<u8> = Vec.filled(count * 32 + indices.len() * 4, 0u8)
+        assert blood_draco.unpack(p.data, wishes, mut out) == blood_draco.OK
+        let .Some(o) = blood_draco.undraco(p.data, p.faces) else { assert false; return }
+        let id: Vec<u8> = Vec.filled(count, 0u8)
+        assert o.write(3, 5121, 1, 1, mut id)
+        let met: Vec<bool> = Vec.filled(count, false)
+        for i in 0..count {
+            let v = [0.0f32; 8]
+            for c in 0..8u64 { v[c] = f32.from_bits(std.bytes.load_u32_le(out, i * 32 + c * 4)) }
+            // Which vertex of the sheet this is
+            let was = ((v[7] * side.to_f32()).round() * (side + 1).to_f32() + (v[6] * side.to_f32()).round()).to_u64()
+            assert was < count && !met[was] && id[i].to_u64() == was & 255
+            met[was] = true
+            for c in 0..3u64 { assert (v[c] - places[was * 3 + c]).abs() < 0.0003 && (v[3 + c] - normals[was * 3 + c]).abs() < 0.005 }
+        }
+    }
+}
+
+test "numbers that aren't finite and triangles without a surface are refused" {
+    assert blood_draco.quantized(.Position, 3, 14, [0.0f32, f32.INFINITY, 0.0]) is .None
+    assert blood_draco.octahedral(10, [0.0f32, f32.NAN, 0.0]) is .None
+    let .Some(s) = blood_draco.quantized(.Position, 3, 14, [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0]) else { assert false; return }
+    assert blood_draco.pack([move s], [0u32, 1, 1], 2) is .None
+}

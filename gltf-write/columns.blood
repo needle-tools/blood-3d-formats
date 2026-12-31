@@ -1,0 +1,159 @@
+namespace gltf_write
+
+// Accessors as lists of numbers
+
+priv const NONE: u32 = 0xffffffff
+priv const SHAPES: [str; 5] = ["", "SCALAR", "VEC2", "VEC3", "VEC4"]
+
+/// Values that lie in the binary data
+@derive(Copy)
+priv struct Access { component: u32, size: u64, count: u64, from: u64, stride: u64 }
+/// Bytes of one component
+priv fn bytes_of(component: u32) -> u64 { if component == 5120 || component == 5121 { 1 } else if component == 5122 || component == 5123 { 2 } else { 4 } }
+
+/// Where the elements are that `a`, an accessor or a part of a sparse one, points to.
+@overflow(wrap)
+priv fn place_of_data(doc: std.json.Value, a: std.json.Value, component: u32, size: u64, count: u64, bin: u64) -> Option<Access> {
+    let .Some(v) = number(a, "bufferView") else { return .None }
+    let .Some(view_) = item(doc, "bufferViews", v) else { return .None }
+    if number_or(view_, "buffer", 0) != 0 || meshopt_of(view_) is .Some(_) { return .None }
+    let stride = number_or(view_, "byteStride", size * bytes_of(component))
+    let from = number_or(view_, "byteOffset", 0) + number_or(a, "byteOffset", 0)
+    if count == 0 || count > bin || from > bin || (count - 1) * stride + size * bytes_of(component) > bin - from { return .None }
+    .Some(Access { component, size, count, from, stride })
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn whole(bin: [u8], component: u32, at: u64) -> i32 {
+    if component == 5121 { bin[at].to_i32() }
+    else if component == 5120 { let b = bin[at].to_i32(); if b > 127 { b - 256 } else { b } }
+    else if component == 5123 { std.bytes.load_u16_le(bin, at).to_i32() }
+    else if component == 5122 { let b = std.bytes.load_u16_le(bin, at).to_i32(); if b > 32767 { b - 65536 } else { b } }
+    else { std.bytes.load_u32_le(bin, at).to_i32() }
+}
+
+@overflow(wrap)
+priv fn wholes(bin: [u8], a: Access) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity<i32>(a.count * a.size)
+    let step = bytes_of(a.component)
+    for i in 0..a.count { for c in 0..a.size { out.push(whole(bin, a.component, a.from + i * a.stride + c * step)) } }
+    out
+}
+
+priv fn reals(bin: [u8], a: Access) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(a.count * a.size)
+    for i in 0..a.count { for c in 0..a.size { out.push(f32.from_bits(std.bytes.load_u32_le(bin, a.from + i * a.stride + c * 4))) } }
+    out
+}
+
+/// An attribute, `size` numbers for each vertex, as floats or as whole numbers. divide: what a whole number is divided by if it's normalized
+priv struct Column { size: u64, reals: Vec<f32>, wholes: Vec<i32>, role: blood_draco.Role, component: u32, divide: f32 }
+priv fn role_of(name: str) -> blood_draco.Role {
+    if name == "POSITION" { .Position } else if name == "NORMAL" { .Normal } else if name.starts_with("COLOR_") { .Color } else if name.starts_with("TEXCOORD_") { .TexCoord } else { .Generic }
+}
+
+/// An attribute's values, with the ones a sparse accessor changes.
+@overflow(wrap)
+priv fn column_of(doc: std.json.Value, i: u64, bin: [u8], role: blood_draco.Role) -> Option<(Column, u64)> {
+    let .Some(x) = item(doc, "accessors", i) else { return .None }
+    let whole = match x.get_view("normalized") { .Some(.Bool { value }) => value, _ => false }
+    let component = number_or(x, "componentType", 0).to_u32()
+    let count = number_or(x, "count", 0)
+    let kind = text_of(x, "type")
+    let size: u64 = if kind == "SCALAR" { 1 } else if kind == "VEC2" { 2 } else if kind == "VEC3" { 3 } else if kind == "VEC4" { 4 } else { return .None }
+    let divide: f32 = if !whole { 1.0 } else if component == 5121 { 255.0 } else if component == 5123 { 65535.0 } else if component == 5120 { 127.0 } else { 32767.0 }
+    let real = component == 5126
+    if count == 0 || count > 0x7fffffff { return .None }
+    let c = Column { size, reals: [], wholes: [], role, component, divide }
+    if x.get_view("bufferView") is .Some(_) {
+        let .Some(a) = place_of_data(doc, x, component, size, count, bin.len()) else { return .None }
+        if real { c.reals = reals(bin, a) } else { c.wholes = wholes(bin, a) }
+    } else {
+        // Without a view and changes, there is nothing to back so many zeros.
+        if x.get_view("sparse") is .None { return .None }
+        if count * size > bin.len() * 64 { return .None }
+        if real { c.reals = Vec.filled(count * size, 0.0f32) } else { c.wholes = Vec.filled(count * size, 0i32) }
+    }
+    if x.get_view("sparse") is .Some(s) {
+        let many = number_or(s, "count", 0)
+        let .Some(where_) = s.get_view("indices") else { return .None }
+        let .Some(what) = s.get_view("values") else { return .None }
+        let .Some(a) = place_of_data(doc, where_, number_or(where_, "componentType", 0).to_u32(), 1, many, bin.len()) else { return .None }
+        let .Some(b) = place_of_data(doc, what, component, size, many, bin.len()) else { return .None }
+        let places = wholes(bin, a)
+        let new_reals: Vec<f32> = if real { reals(bin, b) } else { [] }
+        let new_wholes: Vec<i32> = if real { [] } else { wholes(bin, b) }
+        for k in 0..many {
+            let to = places[k].to_u32().to_u64()
+            if to >= count { return .None }
+            for e in 0..size { if real { c.reals[to * size + e] = new_reals[k * size + e] } else { c.wholes[to * size + e] = new_wholes[k * size + e] } }
+        }
+    }
+    for v in c.reals { if v - v != 0.0 { return .None } }
+    .Some((move c, count))
+}
+
+/// Keep one of the vertices that are the same in every bit, in the order triangles first meet them.
+@overflow(wrap)
+priv fn weld(mut columns: Vec<Column>, mut indices: Vec<u32>, count: u64) -> u64 {
+    let slots: u64 = 16
+    while slots < count * 2 { slots *= 2 }
+    let table: Vec<u32> = Vec.filled(slots, NONE)
+    let name: Vec<u32> = Vec.filled(count, NONE)
+    let kept: Vec<u32> = Vec.with_capacity<u32>(count)
+    for i in 0..indices.len() {
+        let v = indices[i].to_u64()
+        if name[v] == NONE {
+            let h: u64 = 0x9e3779b97f4a7c15
+            for c in columns { for k in v * c.size..v * c.size + c.size {
+                let bits = if c.reals.len() > 0 { c.reals[k].to_bits() } else { c.wholes[k].to_u32() }
+                h = (h ^ bits.to_u64()) * 0xd6e8feb86659fd93
+                h = h ^ (h >> 32)
+            } }
+            let slot = h & (slots - 1)
+            while table[slot] != NONE && !same_row(columns, kept[table[slot].to_u64()].to_u64(), v) { slot = (slot + 1) & (slots - 1) }
+            if table[slot] == NONE { table[slot] = kept.len().to_u32(); kept.push(v.to_u32()) }
+            name[v] = table[slot]
+        }
+        indices[i] = name[v]
+    }
+    for c in 0..columns.len() {
+        let size = columns[c].size
+        if columns[c].reals.len() > 0 {
+            let now: Vec<f32> = Vec.with_capacity<f32>(kept.len() * size)
+            for v in kept { for k in 0..size { now.push(columns[c].reals[v.to_u64() * size + k]) } }
+            columns[c].reals = move now
+        } else {
+            let now: Vec<i32> = Vec.with_capacity<i32>(kept.len() * size)
+            for v in kept { for k in 0..size { now.push(columns[c].wholes[v.to_u64() * size + k]) } }
+            columns[c].wholes = move now
+        }
+    }
+    kept.len()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn same_row(columns: Vec<Column>, a: u64, b: u64) -> bool {
+    for c in columns { for k in 0..c.size {
+        if c.reals.len() > 0 { if c.reals[a * c.size + k].to_bits() != c.reals[b * c.size + k].to_bits() { return false } }
+        else if c.wholes[a * c.size + k] != c.wholes[b * c.size + k] { return false }
+    } }
+    true
+}
+
+/// The least and greatest of each component, as an accessor says it.
+priv fn limits_of(c: Column, order: Vec<u32>) -> str {
+    let low = [std.f64.INFINITY; 4]
+    let high = [std.f64.NEG_INFINITY; 4]
+    for o in order { for k in 0..c.size {
+        let x = if c.reals.len() > 0 { c.reals[o.to_u64() * c.size + k].to_f64() } else { c.wholes[o.to_u64() * c.size + k].to_f64() }
+        if x < low[k] { low[k] = x }
+        if x > high[k] { high[k] = x }
+    } }
+    let a = ""
+    let b = ""
+    for k in 0..c.size { let x = std.json.Value.from_f64(low[k]).encode(); let y = std.json.Value.from_f64(high[k]).encode(); let comma = if k > 0 { "," } else { "" }; a = "$a$comma$x"; b = "$b$comma$y" }
+    ",\"min\":[$a],\"max\":[$b]"
+}

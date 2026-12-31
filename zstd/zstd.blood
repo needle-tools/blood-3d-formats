@@ -1,4 +1,4 @@
-namespace blood_ktx2
+namespace blood_zstd
 
 // Zstandard, RFC 8878, straight into a buffer of the known size. Without dictionaries.
 // Streams of bits are read from their end. A place in one is the number of the bit after the next one, counted from the start of the file.
@@ -21,12 +21,12 @@ priv const FAR_COUNTS: [u8; 29] = [2, 2, 2, 2, 2, 2, 3, 3, 3, 2, 2, 2, 2, 2, 2, 
 
 /// What the next block may use again. Entries of codes: the code's value from bit 32 on, where the next state starts from bit 16 on, how many bits its value and the state
 /// take from bits 8 and 0 on. huffman: a byte and how many bits it takes, by the next 11 bits
-priv struct Zstd { codes: Vec<u64>, logs: [u64; 3], huffman: Vec<u16>, literals: Vec<u8>, recent: [u64; 3] }
-priv fn new_zstd() -> Zstd { Zstd { codes: [], logs: [0u64; 3], huffman: [], literals: [], recent: [1u64, 4, 8] } }
+pub struct Zstd { codes: Vec<u64>, logs: [u64; 3], huffman: Vec<u16>, literals: Vec<u8>, recent: [u64; 3] }
+pub fn new_zstd() -> Zstd { Zstd { codes: [], logs: [0u64; 3], huffman: [], literals: [], recent: [1u64, 4, 8] } }
 
 /// Unpack all frames of `src` into `out`, which has to have 64 bytes more than `size`, the exact size of what comes out.
 @overflow(wrap)
-priv fn unzstd(mut z: Zstd, src: [u8], mut out: [u8], size: u64) -> bool {
+pub fn unzstd(mut z: Zstd, src: [u8], mut out: [u8], size: u64) -> bool {
     if out.len() < size + 64 { return false }
     if z.codes.len() == 0 {
         z.codes = Vec.filled(1536, 0u64)

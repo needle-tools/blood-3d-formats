@@ -1,0 +1,106 @@
+namespace gltf_write
+
+/// One change to a document: the JSON that goes to `path`, or nothing to take away what is there. `path` is the keys and numbers that lead there, each after a slash.
+/// `+` as the last one adds to the end of a list.
+pub struct Edit { path: str, text: str }
+
+/// The document with all changes, in one pass. Everything else stays in its order, and numbers keep their digits.
+pub fn edited(doc: std.json.Value, edits: Vec<Edit>) -> std.json.Value fails { Bad } {
+    // The edits right below each path, in their order, and every path on the way to one.
+    let below: std.Map<str, Vec<u64>> = std.Map.new<str, Vec<u64>>()
+    let none: Vec<u64> = []
+    for n in 0..edits.len() {
+        let b = std.bytes.of_str(edits[n].path)
+        let end = b.len()
+        let first = true
+        while end > 0 {
+            end -= 1
+            while end > 0 && b[end] != 47u8 { end -= 1 }
+            let up = str.from_utf8_lossy(b[..end])
+            let list = match below.get_view(up) { .Some(l) => l.to_owned(), .None => none.clone() }
+            if !first && below.contains(up) { break }
+            if first { list.push(n) }
+            below.insert(up, move list)
+            first = false
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(65536)
+    put_edited(mut out, doc, "", edits, below)
+    parsed(out.view_of())?
+}
+
+/// JSON text as a value
+priv fn parsed(text: [u8]) -> std.json.Value fails { Bad } { try { std.json.Value.parse_bytes(text)? } catch { std.json.Bad { .. } => { fail Bad { why: "the JSON can't be read" } } } }
+priv fn quoted(mut out: std.bytes.Bytes, s: str) { out.push_str(std.json.encode(s)) }
+
+/// The last of the edits `list` for `path`
+priv fn edit_at(edits: Vec<Edit>, list: Vec<u64>, path: str) -> Option<view str> from { edits } {
+    let i = list.len()
+    while i > 0 { i -= 1; if edits[list[i]].path == path { return .Some(edits[list[i]].text) } }
+    .None
+}
+priv fn last_part(path: str, from: u64) -> str { str.from_utf8_lossy(std.bytes.of_str(path)[from..]) }
+priv fn as_number(s: str) -> Option<u64> {
+    let n: u64 = 0
+    if s.len() == 0 || s.len() > 9 { return .None }
+    for b in std.bytes.of_str(s) { if b < 48u8 || b > 57u8 { return .None }; n = n * 10 + (b - 48u8).to_u64() }
+    .Some(n)
+}
+
+priv fn put_edited(mut out: std.bytes.Bytes, v: std.json.Value, path: str, edits: Vec<Edit>, below: std.Map<str, Vec<u64>>) {
+    let .Some(mine_) = below.get_view(path) else { out.push_str(v.encode()); return }
+    let mine = mine_.to_owned()
+    let some = false
+    match v {
+        .Object { keys, values } => {
+            out.push_str("{")
+            for i in 0..keys.len() {
+                let key: view str = keys[i]
+                let here = "$path/$key"
+                let new = edit_at(edits, mine, here)
+                if new is .Some(t) { if t.len() == 0 { continue } }
+                if some { out.push_str(",") }
+                some = true
+                quoted(mut out, key)
+                out.push_str(":")
+                if new is .Some(t) { out.push_str(t) } else { put_edited(mut out, values[i], here, edits, below) }
+            }
+            // Keys that it doesn't have yet
+            for n in 0..mine.len() {
+                let e: view Edit = edits[mine[n]]
+                if e.text.len() == 0 { continue }
+                let key = last_part(e.path, path.len() + 1)
+                if v.get_view(key) is .Some(_) { continue }
+                let later = false
+                for m in n + 1..mine.len() { if edits[mine[m]].path == e.path { later = true } }
+                if later { continue }
+                if some { out.push_str(",") }
+                some = true
+                quoted(mut out, key)
+                out.push_str(":")
+                out.push_str(e.text)
+            }
+            out.push_str("}")
+        }
+        .List { items } => {
+            // By number, so that a long list with many changes is still one pass
+            let at: Vec<u64> = Vec.filled(items.len(), edits.len())
+            let more: Vec<u64> = []
+            for n in mine {
+                let tail = last_part(edits[n].path, path.len() + 1)
+                if tail == "+" { more.push(n) } else if as_number(tail) is .Some(k) { if k < at.len() { at[k] = n } }
+            }
+            out.push_str("[")
+            for i in 0..items.len() {
+                let changed = at[i] != edits.len()
+                if changed { if edits[at[i]].text.len() == 0 { continue } }
+                if some { out.push_str(",") }
+                some = true
+                if changed { out.push_str(edits[at[i]].text) } else { put_edited(mut out, items[i], "$path/$i", edits, below) }
+            }
+            for n in more { if some { out.push_str(",") }; some = true; out.push_str(edits[n].text) }
+            out.push_str("]")
+        }
+        _ => out.push_str(v.encode()),
+    }
+}

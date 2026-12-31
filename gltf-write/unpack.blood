@@ -1,0 +1,147 @@
+namespace gltf_write
+
+/// Unpacks everything that is compressed with Draco or meshopt, so that all accessors point to plain data. Damaged data is an error.
+@overflow(wrap)
+pub fn Model.unpack(mut m: Model) needs { std.tasks.Tasks } fails { Bad } {
+    let edits: Vec<Edit> = []
+    let views = count_of(m.doc, "bufferViews")
+    let (doc, bin): (view std.json.Value, [u8]) = (m.doc, m.bin)
+    let ids: Vec<u64> = []
+    for i in 0..views { ids.push(i) }
+    let streams = std.tasks.par_map_dynamic(ids, 1) { i => stream_of(doc, bin, i) }
+    let packed = parts_of(doc)
+    let opened = std.tasks.par_map_dynamic(packed, 1) { p => opened_part(doc, bin, p) }
+    for i in 0..streams.len() {
+        let .Some(v) = item(m.doc, "bufferViews", i) else { continue }
+        if meshopt_of(v) is .None { continue }
+        let .Some(data) = streams[i] else { fail Bad { why: "buffer view $i has damaged meshopt data" } }
+        if data.len() < number_or(v, "byteLength", 0) { fail Bad { why: "buffer view $i is longer than its meshopt data" } }
+        while m.bin.len() & 3 != 0 { m.bin.push(0u8) }
+        let from = m.bin.len()
+        m.bin.append_copy(data)
+        let text = std.bytes.Bytes.with_capacity(128)
+        text.push_str("{\"buffer\":0,\"byteOffset\":$from")
+        put_others(mut text, v, ["buffer", "byteOffset", "extensions"])
+        text.push_str("}")
+        edits.push(Edit { path: "/bufferViews/$i", text: text_from(move text) })
+    }
+    // Which Draco data an accessor has now. Another one that uses the same accessor gets a new accessor
+    let owner: Vec<Option<u64>> = Vec.filled(count_of(m.doc, "accessors"), .None)
+    let count = owner.len()
+    let kept: Vec<bool> = Vec.filled(count, false)
+    // Accessors that parts without Draco share keep what they have
+    for a in 0..count_of(m.doc, "meshes") { if item(m.doc, "meshes", a) is .Some(mesh) { for b in 0..count_of(mesh, "primitives") { if item(mesh, "primitives", b) is .Some(prim) { if extension(prim, "KHR_draco_mesh_compression") is .None { mark_accessors(prim, mut kept) } } } } }
+    let all = m.doc.clone()
+    let id = count
+    for a in 0..count_of(m.doc, "meshes") { if item(all, "meshes", a) is .Some(mesh) { for b in 0..count_of(mesh, "primitives") {
+        let .Some(prim) = item(mesh, "primitives", b) else { continue }
+        let .Some(x) = extension(prim, "KHR_draco_mesh_compression") else { continue }
+        let j: u64 = 0
+        while packed[j].at != number_or(x, "bufferView", 0xffffffff) { j += 1 }
+        let .Some(o) = opened[j] else { fail Bad { why: "mesh $a, part $b has damaged Draco data" } }
+        let path = "/meshes/$a/primitives/$b"
+        let list: Vec<(str, u64, Option<u64>)> = []
+        let single = match prim.get_view("attributes") { .Some(t) => t.get_view("WEIGHTS_1") is .None, .None => false }
+        if number(prim, "indices") is .Some(i) { list.push(("$path/indices", i, .None)) }
+        if x.get_view("attributes") is .Some(.Object { keys, values }) { for k in 0..keys.len() {
+            let id = whole_of(values[k]) ?? 0xffffffff
+            let f: u64 = 0
+            while f < o.fields.len() && o.fields[f].id != id { f += 1 }
+            let at: Option<u64> = match prim.get_view("attributes") { .Some(t) => number(t, keys[k]), .None => .None }
+            if f == o.fields.len() || at is .None { fail Bad { why: "the Draco data of mesh $a, part $b doesn't have what the model says" } }
+            list.push(("$path/attributes/${keys[k]}", at ?? 0, .Some(f)))
+        } }
+        for q in 0..list.len() {
+            let (acc, field) = (list[q].1, list[q].2)
+            if acc >= count { fail Bad { why: "mesh $a, part $b names an accessor that isn't there" } }
+            if owner[acc] == .Some(j) { continue }
+            let .Some(old) = item(m.doc, "accessors", acc) else { continue }
+            let component = number_or(old, "componentType", 5126).to_u32()
+            let wide = bytes_of(component)
+            let (n, stride, data): (u64, u64, Vec<u8>) = (0, 0, [])
+            let box = ""
+            if field is .Some(f) {
+                let size = o.fields[f].size
+                n = o.points
+                stride = (size * wide + 3) / 4 * 4
+                data = Vec.filled(n * stride, 0u8)
+                if size > 4 || text_of(old, "type") != SHAPES[size] || !o.write(f, component, size, stride, mut data) { fail Bad { why: "the Draco data of mesh $a, part $b doesn't have what the model says" } }
+                // Rounding has moved the limits a little, and weights should still add up to one
+                if component == 5126 {
+                    if list[q].0.ends_with("/POSITION") { box = limits_text(data, size, stride) }
+                    if list[q].0.ends_with("/WEIGHTS_0") && single { level_weights(mut data, size, stride) }
+                }
+            } else {
+                n = o.indices.len()
+                if o.points > 65535 || wide == 1 && o.points > 255 { component = 5125; wide = 4 }
+                data = Vec.with_capacity<u8>(n * wide)
+                for v in o.indices { for k in 0..wide { data.push(((v >> (k * 8).to_u32()) & 255).to_u8()) } }
+            }
+            let v = add_view(mut m, data, if stride > 0 { ",\"byteStride\":$stride" } else { "" }, mut views, mut edits)
+            let text = std.bytes.Bytes.with_capacity(128)
+            text.push_str("{\"bufferView\":$v,\"componentType\":$component,\"count\":$n")
+            put_others(mut text, old, if component == 5126 || field is .None { ["bufferView", "byteOffset", "componentType", "count", "sparse", "min", "max"] } else { ["bufferView", "byteOffset", "componentType", "count", "sparse", "", ""] })
+            text.push_str(box)
+            text.push_str("}")
+            if owner[acc] is .None && !kept[acc] { owner[acc] = .Some(j); edits.push(Edit { path: "/accessors/$acc", text: text_from(move text) }); continue }
+            edits.push(Edit { path: "/accessors/+", text: text_from(move text) })
+            edits.push(Edit { path: list[q].0.clone(), text: "$id" })
+            id += 1
+        }
+        let more = false
+        if prim.get_view("extensions") is .Some(.Object { keys, .. }) { more = keys.len() > 1 }
+        edits.push(Edit { path: if more { "$path/extensions/KHR_draco_mesh_compression" } else { "$path/extensions" }, text: "" })
+    } } }
+    if edits.len() == 0 { return }
+    m.doc = edited(m.doc, edits)?
+    put_names(mut m, [], ["KHR_draco_mesh_compression", "EXT_meshopt_compression", "KHR_meshopt_compression"])?
+}
+
+/// The least and greatest of each number, as an accessor says it
+priv fn limits_text(data: Vec<u8>, size: u64, stride: u64) -> str {
+    let v: Vec<f32> = Vec.with_capacity<f32>(data.len() / 4)
+    let all: Vec<u32> = []
+    for i in 0..data.len() / stride { all.push(i.to_u32()); for k in 0..size { v.push(f32.from_bits(std.bytes.load_u32_le(data, i * stride + k * 4))) } }
+    limits_of(Column { size, reals: move v, wholes: [], role: .Position, component: 5126, divide: 1.0 }, all)
+}
+/// Weights of a vertex that add up to nearly one are scaled so that they do
+@overflow(wrap)
+priv fn level_weights(mut data: Vec<u8>, size: u64, stride: u64) {
+    for i in 0..data.len() / stride {
+        let sum: f32 = 0.0
+        for k in 0..size { sum += f32.from_bits(std.bytes.load_u32_le(data, i * stride + k * 4)) }
+        if sum < 0.99 || sum > 1.01 || sum == 1.0 { continue }
+        for k in 0..size { let at = i * stride + k * 4; let x = (f32.from_bits(std.bytes.load_u32_le(data, at)) / sum).to_bits(); for b in 0..4u64 { data[at + b] = ((x >> (b * 8).to_u32()) & 255).to_u8() } }
+    }
+}
+
+/// Draco data in use. most: how many triangles the model says it has
+priv struct Wrapped { at: u64, most: u64 }
+priv fn parts_of(doc: std.json.Value) -> Vec<Wrapped> {
+    let r: Vec<Wrapped> = []
+    for a in 0..count_of(doc, "meshes") { if item(doc, "meshes", a) is .Some(mesh) { for b in 0..count_of(mesh, "primitives") { if item(mesh, "primitives", b) is .Some(prim) {
+        let .Some(x) = extension(prim, "KHR_draco_mesh_compression") else { continue }
+        let v = number_or(x, "bufferView", 0xffffffff)
+        let most = match number(prim, "indices") { .Some(i) => match item(doc, "accessors", i) { .Some(q) => number_or(q, "count", 0) / 3, .None => 0 }, .None => 0 }
+        let known = false
+        for i in 0..r.len() { if r[i].at == v { known = true; r[i].most = std.num.max(r[i].most, most) } }
+        if !known { r.push(Wrapped { at: v, most }) }
+    } } } }
+    r
+}
+priv fn view_bytes(doc: std.json.Value, bin: [u8], i: u64) -> Option<[u8]> { match item(doc, "bufferViews", i) { .Some(v) => part_of(bin, v), .None => .None } }
+priv fn part_of(bin: [u8], v: std.json.Value) -> Option<[u8]> {
+    let (from, size) = (number_or(v, "byteOffset", 0), number_or(v, "byteLength", 0))
+    if from > bin.len() || size > bin.len() - from { .None } else { .Some(bin[from..from + size]) }
+}
+priv fn opened_part(doc: std.json.Value, bin: [u8], p: Wrapped) -> Option<blood_draco.Opened> { let .Some(d) = view_bytes(doc, bin, p.at) else { return .None }; blood_draco.undraco(d, p.most) }
+priv const MODES: [str; 3] = ["ATTRIBUTES", "TRIANGLES", "INDICES"]
+priv const FILTERS: [str; 5] = ["NONE", "OCTAHEDRAL", "QUATERNION", "EXPONENTIAL", "COLOR"]
+priv fn named(s: str, names: [str]) -> u32 { if s.len() == 0 { return 0 }; for i in 0..names.len() { if names[i] == s { return i.to_u32() } }; 99 }
+/// The data of a view that is compressed with meshopt
+priv fn stream_of(doc: std.json.Value, bin: [u8], i: u64) -> Option<Vec<u8>> {
+    let .Some(v) = item(doc, "bufferViews", i) else { return .None }
+    let .Some(x) = meshopt_of(v) else { return .None }
+    let .Some(data) = part_of(bin, x) else { return .None }
+    blood_meshopt.unpacked(data, named(text_of(x, "mode"), MODES), named(text_of(x, "filter"), FILTERS), number_or(x, "count", 0).to_u32(), number_or(x, "byteStride", 0).to_u32())
+}

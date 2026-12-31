@@ -1,6 +1,6 @@
 # 🩸 blood-gltf
 
-blood-gltf reads glTF files and everything that can be inside: compressed geometry, images, Gaussian splats, prefiltered light and MaterialX materials. It's a set of small packages in [Blood](https://github.com/anomalyco/blood), and each one also builds as WebAssembly or as a library for C. Use it when you write your own renderer, viewer or converter and need the data of a file in a form that a GPU takes.
+blood-gltf reads and writes glTF files and everything that can be inside: compressed geometry, images, Gaussian splats, prefiltered light and MaterialX materials. It's a set of small packages in [Blood](https://github.com/anomalyco/blood), and each one also builds as WebAssembly or as a library for C. Use it when you write your own renderer, viewer or converter and need the data of a file in a form that a GPU takes.
 
 ## Usage
 
@@ -44,6 +44,18 @@ fn blocks(file: [u8]) -> Option<Vec<u8>> {
 }
 ```
 
+This makes a smaller GLB, with its geometry in Draco:
+
+```blood
+fn smaller(file: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { gltf_write.Bad } {
+    let m = gltf_write.open(file, [])?
+    m.pack(gltf_write.How {})?
+    m.glb()
+}
+```
+
+[Writing files](#writing-files) has the other options.
+
 ## Packages
 
 Files and compression:
@@ -51,15 +63,17 @@ Files and compression:
 | Package | Folder | |
 | --- | --- | --- |
 | `blood_gltf` | [`gltf/`](gltf) | Reads the JSON. Programs can add extensions of their own |
+| `gltf_write` | [`gltf-write/`](gltf-write) | Writes GLB files. Packs geometry and animations with Draco or meshopt, and unpacks them |
 | `blood_jpeg` | [`jpeg/`](jpeg) | Baseline and progressive JPEG, as coefficients for a GPU |
 | `blood_png` | [`png/`](png) | The rows of PNG files |
 | `blood_webp` | [`webp/`](webp) | Lossy and lossless WebP, with alpha |
-| `blood_ktx2` | [`ktx2/`](ktx2) | KTX2 with UASTC, ETC1S, HDR, cube maps and prefiltered environments, as blocks for the GPU or as pixels |
-| `blood_hdr` | [`hdr/`](hdr) | Radiance HDR |
-| `blood_exr` | [`exr/`](exr) | OpenEXR |
-| `blood_draco` | [`draco/`](draco) | `KHR_draco_mesh_compression`, with the same values as Google's decoder |
-| `blood_meshopt` | [`meshopt/`](meshopt) | `EXT_meshopt_compression` and `KHR_meshopt_compression` |
+| `blood_ktx2` | [`ktx2/`](ktx2) | KTX2 with UASTC, ETC1S, HDR, cube maps and prefiltered environments, as blocks for the GPU or as pixels. Also writes KTX2 files |
+| `blood_hdr` | [`hdr/`](hdr) | Radiance HDR: scan lines for a GPU, or whole files as floats or half floats |
+| `blood_exr` | [`exr/`](exr) | OpenEXR: single chunks, or whole files with scan lines or tiles in every compression, as floats or half floats |
+| `blood_draco` | [`draco/`](draco) | `KHR_draco_mesh_compression`: an encoder, and a decoder that gives the same values as Google's |
+| `blood_meshopt` | [`meshopt/`](meshopt) | `EXT_meshopt_compression` and `KHR_meshopt_compression`, in both directions |
 | `blood_deflate` | [`deflate/`](deflate) | deflate and zlib, for PNG, OpenEXR and KTX2 |
+| `blood_zstd` | [`zstd/`](zstd) | Zstandard, in both directions. KTX2 files use it |
 | `materialx` | [`materialx/`](materialx) | Turns MaterialX materials into numbers and WGSL |
 
 glTF extensions, in folders with their names:
@@ -77,16 +91,33 @@ glTF extensions, in folders with their names:
 
 Add a package with its own `--name` and `--path`, and Blood also adds what it needs. None of them can access files or the network.
 
+## Writing files
+
+`gltf_write.open(file, sides)` takes a GLB, or a .gltf with its buffers and pictures as `sides`. The `Model` that you get can be changed and written again:
+
+| | |
+| --- | --- |
+| `m.pack(how)` | Packs triangles, and swaps pictures. `how.meshes` is `Draco`, `Meshopt` or nothing |
+| `m.unpack()` | Turns Draco and meshopt back into plain data, for programs that can't read them |
+| `m.glb()` | Writes a GLB, without the data that nothing uses |
+| `edited(doc, edits)` | Changes the JSON by path, such as `/materials/0/name` |
+
+Draco makes the smallest files. Meshopt unpacks several times faster and also packs morph targets, animations and skins, so with `Draco` these use meshopt. `How` also has the precision of each kind of attribute.
+
+Pictures come from your program, already compressed: `how.pictures` takes PNG, JPEG, WebP and KTX2 files, and textures get the extension that they need. `blood_ktx2.ktx2_write()` puts blocks that you have into a KTX2 file, with Zstandard if you like.
+
+What `pack()` had to leave alone is in `m.notes`.
+
 ## WebAssembly and C
 
 Most folders have a `cabi` package that exports their functions. `./build.sh` builds these as WebAssembly to `wasm/`, or only the ones you name: `./build.sh wasm ktx2 draco`.
 
 | | Size | With gzip |
 | --- | --: | --: |
-| `gltf.wasm` | 298 KB | 116 KB |
+| `gltf.wasm` | 308 KB | 118 KB |
 | `ktx2.wasm` | 279 KB | 95 KB |
-| `draco.wasm` | 163 KB | 62 KB |
-| `webp.wasm` | 159 KB | 55 KB |
+| `draco.wasm` | 164 KB | 62 KB |
+| `webp.wasm` | 148 KB | 53 KB |
 | `jpeg.wasm` | 50 KB | 19 KB |
 | `meshopt.wasm` | 38 KB | 11 KB |
 | `png.wasm` | 29 KB | 12 KB |
@@ -111,7 +142,9 @@ On an M2 Max, in the browser:
 
 - Draco files can hold triangles, but no strips.
 - 12-bit, lossless and arithmetic coded JPEGs aren't read.
-- OpenEXR files with tiles, several parts or the compressions PXR24, B44 and DWA aren't read.
+- `ktx2_write()` doesn't encode pixels: it takes finished BC7, ASTC, ETC2, UASTC, ETC1S or BC6H data.
+- `pack()` only packs triangles, and rounds their numbers to the precision in `How`.
+- OpenEXR files with several parts or deep pixels aren't read, nor those without channels named R, G and B. `exr.wasm` only decodes single chunks, without PXR24, B44 and DWA.
 - The layout of the plan can change between versions. Word 0 is its version.
 - MaterialX materials become numbers and code for the shader of [blood-renderer](docs/plan.md#who-uses-it). Other shaders need the same names.
 

@@ -252,6 +252,36 @@ priv fn wavelet_as(mut d: [u16], at: u64, nx: u64, ox: u64, ny: u64, oy: u64, wi
     }
 }
 
+/// A PIZ chunk -> its values in `vals`, one channel after the other, as places in the table that is then in `tab`. The wavelet of channels with target 3 is left as it is.
+@inline(always)
+@overflow(wrap)
+priv fn piz(src: [u8], A: u64, N: u64, W: u64, H: u64, ch: [u32], size: u64, mut vals: [u16], mut tab: [u32], mut len: [u8]) -> bool {
+    let C = ch.len() / 2
+    if tab.len() < 65537 + 8192 || len.len() < 65537 || N < 8 { return false }
+    let lo = std.bytes.load_u16_le(src, A).to_u64()
+    let hi = std.bytes.load_u16_le(src, A + 2).to_u64()
+    if hi > 8191 { return false }
+    // a bit for each value that occurs, only for the bytes `lo` to `hi`
+    let map = A + 4
+    let p = map + (if lo <= hi { hi - lo + 1 } else { 0 })
+    if p + 4 > A + N { return false }
+    let k = std.bytes.load_u32_le(src, p).to_u64()
+    p += 4
+    if p + k > A + N { return false }
+    if !piz_codes(src, p, k, mut len, mut tab, mut vals, size / 2) { return false }
+    let top: u64 = 0
+    for i in 0..65536 { let b = i >> 3; if i == 0 || (b >= lo && b <= hi && ((src[map + b - lo].to_u32() >> (i & 7).to_u32()) & 1) != 0) { tab[top] = i.to_u32(); top += 1 } }
+    let s: u64 = 0
+    for c in 0..C {
+        let k = if ch[c * 2] == 1 { 1u64 } else { 2u64 }
+        // half of the time goes into what is not shown
+        if ch[c * 2 + 1] < 3 { for j in 0..k { if top > 16384 { wavelet_as(mut vals, s + j, W, k, H, W * k, true) } else { wavelet_as(mut vals, s + j, W, k, H, W * k, false) } } }
+        s += W * H * k
+    }
+    for i in top..65536 { tab[i] = 0 }
+    true
+}
+
 /// One chunk of an EXR file: `rows` scan lines of `w` pixels from the `n` bytes at `at` -> per row three planes of half floats, R G B, `w` rounded up to even.
 /// kind: 0 not compressed, 1 RLE, 2 ZIP or ZIPS, 4 PIZ. `ch`: per channel in file order its type (0 uint, 1 half, 2 float) and target (0, 1, 2, or 3: none).
 /// `raw` and `tmp` (or `vals`, for PIZ) hold the uncompressed bytes and 64 more, `tab` 65537 + 2^13 words, `len` 65537 bytes. 0 if it worked.
@@ -272,29 +302,8 @@ pub fn exr(src: [u8], at: u32, n: u32, kind: u32, w: u32, rows: u32, ch: [u32], 
     let flat = kind == 0 || N == size
     if flat && N != size { return FAILED }
     if kind == 4 && !flat {
-        if tab.len() < 65537 + 8192 || len.len() < 65537 || N < 8 { return FAILED }
-        let lo = std.bytes.load_u16_le(src, A).to_u64()
-        let hi = std.bytes.load_u16_le(src, A + 2).to_u64()
-        if hi > 8191 { return FAILED }
-        let map = [0u8; 8192]
-        let p = A + 4
-        if lo <= hi { if p + hi - lo + 1 > A + N { return FAILED }; for i in lo..hi + 1 { map[i] = src[p + i - lo] }; p += hi - lo + 1 }
-        if p + 4 > A + N { return FAILED }
-        let k = std.bytes.load_u32_le(src, p).to_u64()
-        p += 4
-        if p + k > A + N { return FAILED }
-        if !piz_codes(src, p, k, mut len, mut tab, mut vals, size / 2) { return FAILED }
-        let top: u64 = 0
-        for i in 0..65536 { if i == 0 || ((map[i >> 3].to_u32() >> (i & 7).to_u32()) & 1) != 0 { tab[top] = i.to_u32(); top += 1 } }
+        if !piz(src, A, N, W, H, ch, size, mut vals, mut tab, mut len) { return FAILED }
         let s: u64 = 0
-        for c in 0..C {
-            let k = if ch[c * 2] == 1 { 1u64 } else { 2u64 }
-            // half of the time goes into what is not shown
-            if ch[c * 2 + 1] < 3 { for j in 0..k { if top > 16384 { wavelet_as(mut vals, s + j, W, k, H, W * k, true) } else { wavelet_as(mut vals, s + j, W, k, H, W * k, false) } } }
-            s += W * H * k
-        }
-        for i in top..65536 { tab[i] = 0 }
-        s = 0
         for c in 0..C {
             let to = ch[c * 2 + 1].to_u64()
             let half_ = ch[c * 2] == 1
