@@ -1,7 +1,7 @@
 /// `needle_box_impostor`: boxes with pictures that stand for a detailed mesh, for the glTF extension of that name.
 Package {
     name: "needle_box_impostor"
-    version: "0.3.0"
+    version: "0.3.1"
     src: "."
     caps: []
     deps: [Dep { name: "gltf" }, Dep { name: "mesh_effects" }, Dep { name: "materialx" }]

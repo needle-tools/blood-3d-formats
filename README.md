@@ -9,7 +9,7 @@ Every format is a small package of its own. Use the packages in Blood, or most o
 ## Quick start
 
 ```sh
-blood pkg add github:needle-tools/blood-3d-formats@v0.3.0 --name=gltf --path=gltf
+blood pkg add github:needle-tools/blood-3d-formats@v0.3.1 --name=gltf --path=gltf
 ```
 
 Open a model, make all materials rough, and write a GLB:
@@ -69,13 +69,17 @@ Add a package with its `--name` and `--path`. Blood adds what it depends on. No 
 Some packages use several CPU cores, marked with ⚡ below. Allow it with `--caps=Scheduler`:
 
 ```sh
-blood pkg add github:needle-tools/blood-3d-formats@v0.3.0 --name=gltf_compress --path=gltf-compress --caps=Scheduler
+blood pkg add github:needle-tools/blood-3d-formats@v0.3.1 --name=gltf_compress --path=gltf-compress --caps=Scheduler
 ```
 
 `blood_ktx2` also needs a grant for the Zstandard package that it uses. Put this line into your `package.blood` before you add it:
 
 ```blood
-grants: [Grant { via: ["blood_ktx2", "blood_zstd"], caps: [.Scheduler] }]
+grants: [Grant {
+    via: ["blood_ktx2", "blood_zstd"]
+    source: .Git { url: "https://github.com/needle-tools/blood-3d-formats.git", path: "zstd" }
+    caps: [.Scheduler]
+}]
 ```
 
 ### glTF
@@ -250,23 +254,23 @@ fn to_hdr(file: [u8]) -> Vec<u16> needs { std.tasks.Tasks } fails { blood_avif.E
 
 | File | Size | gzip |
 | --- | --: | --: |
-| `avif.wasm`, decoder | 498 KB | 188 KB |
-| `avif_write.wasm`, encoder | 474 KB | 174 KB |
-| `gltf-load.wasm` | 285 KB | 111 KB |
-| `ktx2.wasm` | 275 KB | 95 KB |
-| `draco.wasm` | 147 KB | 58 KB |
-| `webp.wasm` | 143 KB | 52 KB |
-| `icc.wasm` | 81 KB | 35 KB |
-| `gain-map_write.wasm`, making and writing | 63 KB | 28 KB |
-| `gain-map.wasm`, reading and applying | 51 KB | 22 KB |
-| `jpeg.wasm` | 49 KB | 19 KB |
-| `etc2.wasm` | 46 KB | 14 KB |
-| `meshopt.wasm` | 37 KB | 11 KB |
-| `png.wasm` | 29 KB | 12 KB |
+| `avif.wasm`, decoder | 464 KB | 180 KB |
+| `avif_write.wasm`, encoder | 411 KB | 161 KB |
+| `gltf-load.wasm` | 239 KB | 96 KB |
+| `ktx2.wasm` | 276 KB | 95 KB |
+| `draco.wasm` | 147 KB | 59 KB |
+| `webp.wasm` | 136 KB | 51 KB |
+| `icc.wasm` | 76 KB | 35 KB |
+| `gain-map_write.wasm`, making and writing | 58 KB | 26 KB |
+| `gain-map.wasm`, reading and applying | 47 KB | 20 KB |
+| `jpeg.wasm` | 46 KB | 19 KB |
+| `etc2.wasm` | 45 KB | 15 KB |
+| `meshopt.wasm` | 38 KB | 11 KB |
+| `png.wasm` | 28 KB | 12 KB |
 | `exr.wasm` | 22 KB | 10 KB |
-| `EXT_lights_image_based.wasm` | 19 KB | 7 KB |
-| `deflate.wasm` | 18 KB | 8 KB |
-| `KHR_gaussian_splatting.wasm` | 18 KB | 7 KB |
+| `EXT_lights_image_based.wasm` | 20 KB | 8 KB |
+| `deflate.wasm` | 18 KB | 9 KB |
+| `KHR_gaussian_splatting.wasm` | 19 KB | 8 KB |
 | `hdr.wasm` | 6 KB | 3 KB |
 
 For a native library with a C interface:
@@ -289,7 +293,7 @@ Measured on an M2 Max.
 
 ## Development
 
-Blood is an early pre-release, and so is blood-3d-formats. You need Blood 0.0.19 on macOS or Linux. WebAssembly also needs `wasm-ld`, and on Linux clang and LLD 19 or newer.
+Blood is an early pre-release, and so is blood-3d-formats. You need Blood 0.0.30 on macOS or Linux. WebAssembly also needs `wasm-ld`, and on Linux clang and LLD 19 or newer.
 
 ```sh
 blood check

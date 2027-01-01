@@ -1,7 +1,7 @@
 /// `blood_avif.try`: reads and writes AVIF files from the command line.
 Package {
     name: "blood_avif.try"
-    version: "0.3.0"
+    version: "0.3.1"
     src: "."
     entry: "blood_avif.try.main"
     deps: [Dep { name: "blood_avif" }]

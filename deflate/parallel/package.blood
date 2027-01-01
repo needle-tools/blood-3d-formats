@@ -1,7 +1,7 @@
 /// `blood_deflate.parallel`: decompresses one deflate stream with several cores. Apart from `blood_deflate`, because whoever installs it has to grant threads.
 Package {
     name: "blood_deflate.parallel"
-    version: "0.3.0"
+    version: "0.3.1"
     src: "."
     test_caps: [.Scheduler]
     deps: [Dep { name: "blood_deflate" }]

@@ -1,7 +1,7 @@
 /// `blood_avif.cabi`: `blood_avif` for C and JavaScript. `avif.wasm` is made from it.
 Package {
     name: "blood_avif.cabi"
-    version: "0.3.0"
+    version: "0.3.1"
     src: "."
     deps: [Dep { name: "blood_avif" }]
     ffi: Ffi { symbols: ["avif_info", "avif_decode_planes", "avif_decode_rgba8", "avif_decode_f16", "avif_gain_map", "avif_decode_gain_map"] }

@@ -1,7 +1,7 @@
 /// `blood_exr`: OpenEXR files.
 Package {
     name: "blood_exr"
-    version: "0.3.0"
+    version: "0.3.1"
     src: "."
     test_caps: [.Scheduler]
     deps: [Dep { name: "blood_deflate" }]

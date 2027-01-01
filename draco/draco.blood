@@ -467,16 +467,6 @@ priv struct Split { from: u64, to: u64, right: bool }
 /// What the steps are read from: either bits, or for each of six contexts a list that is used up from its end.
 priv struct Steps { count: u64, limit: u64, by_context: bool, bit: u64, end: u64, codes: Vec<i32>, low: [u64; 6], left: [u64; 6], splits: Vec<Split> }
 
-/// The vertex at a corner, where `links` has the vertices that merged ones became, if there are any
-@inline(always)
-priv fn name_of(vertex: [u32], mut links: [u32], c: u32) -> u32 { let v = vertex[c.to_u64()]; if links.len() == 0 { v } else { last_name(mut links, v) } }
-@inline(never)
-priv fn last_name(mut links: [u32], v: u32) -> u32 {
-    let x = v.to_u64()
-    while links[x] != x.to_u32() { links[x] = links[links[x].to_u64()]; x = links[x].to_u64() }
-    x.to_u32()
-}
-
 /// The faces that the steps make. For the encoder, that makes them `again`, `codes` has the kind of each step, and the context it could be written with goes to `noted`. Answers how many vertices there are, None if it's damaged. `active` has the open edges afterwards, `lost` the
 /// vertices that turned out to be others.
 @inline(always)
@@ -502,8 +492,8 @@ priv fn grow(d: [u8], s: Steps, by_context: bool, again: bool, mut noted: [u8], 
     let edge: Vec<u32> = Vec.filled(later.len(), NONE)
     let soon: u64 = 0
 
-    // Merged vertices get new names corner by corner. If that becomes too much, `links` has the new name of each vertex instead
-    let links: Vec<u32> = []
+    // A merged vertex gets its new number corner by corner. If that becomes too much, the vertex with fewer corners gets the other's, and `real` has the right ones until the end
+    let real: Vec<u32> = []
     let renamed: u64 = 0
 
     for step in 0..steps {
@@ -534,13 +524,13 @@ priv fn grow(d: [u8], s: Steps, by_context: bool, again: bool, mut noted: [u8], 
         if kind != 7 && top == NONE { return .None }
         let a = top
         if kind == 0 {
-            let x = name_of(vertex, mut links, after(a))
+            let x = vertex[after(a).to_u64()]
             let b = after(first[x.to_u64()])
             if a == b || across[a.to_u64()] != NONE || across[b.to_u64()] != NONE { return .None }
             join(mut across, a, c + 1)
             join(mut across, b, c + 2)
-            let p = name_of(vertex, mut links, before(a))
-            let q = name_of(vertex, mut links, after(b))
+            let p = vertex[before(a).to_u64()]
+            let q = vertex[after(b).to_u64()]
             if x == p || x == q { return .None }
             put_face(mut vertex[at..at + 4], x, q, p)
             first[p.to_u64()] = c + 2
@@ -548,8 +538,8 @@ priv fn grow(d: [u8], s: Steps, by_context: bool, again: bool, mut noted: [u8], 
         } else if kind == 5 || kind == 3 {
             if across[a.to_u64()] != NONE || count >= limit { return .None }
             let fresh = count.to_u32()
-            let v = name_of(vertex, mut links, before(a))
-            let w = name_of(vertex, mut links, after(a))
+            let v = vertex[before(a).to_u64()]
+            let w = vertex[after(a).to_u64()]
             if kind == 5 {
                 join(mut across, c + 2, a)
                 put_face(mut vertex[at..at + 4], v, w, fresh)
@@ -571,28 +561,32 @@ priv fn grow(d: [u8], s: Steps, by_context: bool, again: bool, mut noted: [u8], 
             if a == b || across[a.to_u64()] != NONE || across[b.to_u64()] != NONE { return .None }
             join(mut across, a, c + 2)
             join(mut across, b, c + 1)
-            let p = name_of(vertex, mut links, before(a))
-            let q = name_of(vertex, mut links, before(b))
-            let w = name_of(vertex, mut links, after(a))
+            let p = vertex[before(a).to_u64()]
+            let q = vertex[before(b).to_u64()]
+            let w = vertex[after(a).to_u64()]
             put_face(mut vertex[at..at + 4], p, w, q)
             first[q.to_u64()] = c + 2
             // Two vertices were the same one all along.
             let k = after(b)
-            let twin = name_of(vertex, mut links, k)
+            let twin = vertex[k.to_u64()]
             if by_context { valence[p.to_u64()] += valence[twin.to_u64()] }
             if first[twin.to_u64()] == NONE { return .None }
             first[p.to_u64()] = first[twin.to_u64()]
             if twin == p { return .None }
-            if renamed > steps * 4 && links.len() == 0 { for i in 0..limit { links.push(i.to_u32()) } }
-            if links.len() > 0 { links[twin.to_u64()] = p; k = NONE }
-            while k != NONE {
-                vertex[k.to_u64()] = p
-                renamed += 1
-                k = across[after(k).to_u64()]
-                if k != NONE { k = after(k) }
+            if renamed > steps * 4 && is_right_shorter(across, k, c) {
+                if real.len() == 0 { for v in 0..limit { real.push(v.to_u32()) } }
+                lost.push(real[twin.to_u64()])
+                real[twin.to_u64()] = real[p.to_u64()]
+                if by_context { valence[twin.to_u64()] = valence[p.to_u64()] }
+                first[twin.to_u64()] = first[p.to_u64()]
+                first[p.to_u64()] = NONE
+                k = c
+                while k != NONE { vertex[k.to_u64()] = twin; k = swing_right(across, k) }
+            } else {
+                while k != NONE { vertex[k.to_u64()] = p; renamed += 1; k = swing_left(across, k) }
+                first[twin.to_u64()] = NONE
+                lost.push(if real.len() > 0 { real[twin.to_u64()] } else { twin })
             }
-            first[twin.to_u64()] = NONE
-            lost.push(twin)
         } else if kind == 7 {
             if count + 3 > limit { return .None }
             let fresh = count.to_u32()
@@ -625,8 +619,20 @@ priv fn grow(d: [u8], s: Steps, by_context: bool, again: bool, mut noted: [u8], 
         }
     }
     if top != NONE { active.push(top) }
-    if links.len() > 0 { for c in 0..steps * 4 { if c & 3 != 3 { vertex[c] = last_name(mut links, vertex[c]) } } }
+    if real.len() > 0 { renumber(mut vertex, mut first, mut rim, real) }
     .Some(count)
+}
+/// Whether the corners to the right of `right` end before those to the left of `left`
+@inline(never)
+priv fn is_right_shorter(across: [u32], left: u32, right: u32) -> bool { let (l, r) = (left, right); loop { l = swing_left(across, l); if l == NONE { return false }; r = swing_right(across, r); if r == NONE { return true } } }
+/// Vertex `v` becomes real[v]
+@inline(never)
+priv fn renumber(mut vertex: [u32], mut first: [u32], mut rim: [u8], real: [u32]) {
+    let was = first.to_vec()
+    let side = rim.to_vec()
+    for v in 0..real.len() { first[v] = NONE }
+    for v in 0..real.len() { if was[v] != NONE { first[real[v].to_u64()] = was[v]; rim[real[v].to_u64()] = side[v] } }
+    for c in 0..vertex.len() { if c & 3 != 3 { vertex[c] = real[vertex[c].to_u64()] } }
 }
 /// Sorts numbers below 1 << 32. The one in `std` takes much more code
 @inline(never)
@@ -753,20 +759,21 @@ priv fn surface(d: [u8], mut f: Feed, most: u64, most_bytes: u64, mut torn: Vec<
     if made != faces { return .None }
 
     if layers == 0 {
-        // Fill the gaps that merged vertices left with the last ones.
+        // Fill the gaps that merged vertices left with the last ones. Where that renames too many corners, `from` has the vertices that new ones were, until the end
         let from: Vec<u32> = []
-        if lost.len() > 0 { for v in 0..count { from.push(v.to_u32()) } }
+        let renamed: u64 = 0
         for gap in lost {
             while count > 0 && first[count - 1] == NONE { count -= 1 }
             let to = gap.to_u64()
             if count == 0 || count - 1 < to { continue }
             count -= 1
+            if renamed > faces && from.len() == 0 { for v in 0..count + 1 { from.push(v.to_u32()) } }
+            if from.len() > 0 { from[to] = from[count] } else { renamed += rename_one(mut n.vertex, n.across, first[count], gap) }
             first[to] = first[count]
             first[count] = NONE
             n.rim[to] = n.rim[count]
-            from[to] = from[count]
         }
-        if lost.len() > 0 { rename(mut n.vertex, from, count) }
+        if from.len() > 0 { rename(mut n.vertex, from, count) }
     }
     first.truncate(count)
     n.rim.truncate(count)
@@ -774,6 +781,17 @@ priv fn surface(d: [u8], mut f: Feed, most: u64, most_bytes: u64, mut torn: Vec<
     .Some(Hull { net: move n, first: move first, layers: [], cut: [] })
 }
 
+/// The vertex around corner `start` becomes `to`. Answers how many corners that took
+@inline(never)
+@overflow(wrap)
+priv fn rename_one(mut vertex: [u32], across: [u32], start: u32, to: u32) -> u64 {
+    let n: u64 = 0
+    let k = start
+    while k != NONE { vertex[k.to_u64()] = to; n += 1; k = swing_left(across, k); if k == start { return n } }
+    k = swing_right(across, start)
+    while k != NONE { vertex[k.to_u64()] = to; n += 1; k = swing_right(across, k) }
+    n
+}
 /// Vertex from[v] becomes `v`, for the first `count`
 @inline(never)
 priv fn rename(mut vertex: [u32], from: [u32], count: u64) {

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the packages as WebAssembly: ./build.sh [folder [name]...]. The folder is wasm/ if you don't name one, and the names are those of the folders here, by default all that
-# have a cabi/. Needs Blood 0.0.19 and wasm-ld.
+# have a cabi/. Needs Blood 0.0.30 and wasm-ld.
 set -euo pipefail
 cd "$(dirname "$0")" && here=$PWD; cd "$OLDPWD"
 mkdir -p "${1:-$here/wasm}" && out="$(cd "${1:-$here/wasm}" && pwd)"; [ $# = 0 ] || shift

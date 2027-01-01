@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.1 – 2027-01-01 – Blood 0.0.30, and limits for damaged Draco files
+
+### Added
+
+- `blood_draco` reads files with metadata. The metadata itself is left out.
+- `blood_draco.decode()` takes `most_bytes`, a limit for the memory that a file may use. Without it the limit depends on the size of the file.
+
+### Changed
+
+- The packages need Blood 0.0.30. `avif.wasm`, `avif_write.wasm` and `gltf-load.wasm` are smaller with it.
+
+### Fixed
+
+- Damaged Draco files no longer stop the program while normals are decoded.
+- Draco files in which vertices merge again and again decode in a time that matches their size.
+- `blood_draco` refuses files whose last triangles are on holes with more than three edges. They could take a lot of memory.
+- Draco files with many attributes take memory for the symbols they have, not for the most they could have.
+- zlib data with many short blocks decodes much faster, which also matters for PNG and EXR files.
+
 ## 0.3.0 – 2027-01-01 – ICC profiles and gain maps
 
 ### Added

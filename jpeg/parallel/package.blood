@@ -1,7 +1,7 @@
 /// `blood_jpeg.parallel`: decodes one JPEG file with several cores. Apart from `blood_jpeg`, because whoever installs it has to grant threads.
 Package {
     name: "blood_jpeg.parallel"
-    version: "0.3.0"
+    version: "0.3.1"
     src: "."
     test_caps: [.Scheduler]
     deps: [Dep { name: "blood_jpeg" }]

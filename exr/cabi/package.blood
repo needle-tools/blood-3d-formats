@@ -1,7 +1,7 @@
 /// `blood_exr.cabi`: `blood_exr` for C and JavaScript. `exr.wasm` is made from it.
 Package {
     name: "blood_exr.cabi"
-    version: "0.3.0"
+    version: "0.3.1"
     src: "."
     deps: [Dep { name: "blood_exr" }]
     ffi: Ffi { symbols: ["exr_decode_chunk"] }

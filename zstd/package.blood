@@ -1,7 +1,7 @@
 /// `blood_zstd`: Zstandard (RFC 8878), for the levels of KTX2 files.
 Package {
     name: "blood_zstd"
-    version: "0.3.0"
+    version: "0.3.1"
     src: "."
     test_caps: [.Scheduler]
 }

@@ -1,7 +1,7 @@
 /// `blood_splats.cabi`: `blood_splats` for C and JavaScript. `KHR_gaussian_splatting.wasm` is made from it.
 Package {
     name: "blood_splats.cabi"
-    version: "0.3.0"
+    version: "0.3.1"
     src: "."
     caps: []
     deps: [Dep { name: "blood_splats" }]

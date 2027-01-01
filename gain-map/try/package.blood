@@ -1,7 +1,7 @@
 /// `blood_gain_map.try`: gain maps of JPEG and AVIF files on the command line.
 Package {
     name: "blood_gain_map.try"
-    version: "0.3.0"
+    version: "0.3.1"
     src: "."
     entry: "blood_gain_map.try.main"
     deps: [Dep { name: "blood_gain_map" }, Dep { name: "blood_avif" }]
