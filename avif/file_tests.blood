@@ -139,3 +139,16 @@ test "damaged files give an error or a picture" { provide { std.tasks.PoolTasks 
     assert tried > 4000 && read > 100 && read < tried
 } }
 priv fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+test "a gray picture says in its file that it has no chroma at all" { provide { std.tasks.PoolTasks } {
+    let px: Vec<u8> = Vec.filled(16 * 16 * 4, 200u8)
+    for full in [false, true] {
+        let how = blood_avif.Options.new()
+        how.full_chroma = full
+        let b = blood_avif.encode_rgba8(px, 16, 16, how)?
+        let at: u64 = 0
+        while at + 8 < b.len() && b[at..at + 4] != b"av1C" { at += 1 }
+        // monochrome, and halved in both directions: what the sequence header of AV1 says then
+        assert b[at + 6] & 0x1cu8 == 0x1cu8
+    }
+} }

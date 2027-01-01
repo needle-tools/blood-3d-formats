@@ -236,8 +236,9 @@ fn Crate.settings(mut c: Crate, s: Sequence) {
     b.flag(s.depth > 8)
     b.flag(s.depth == 12)
     b.flag(s.mono)
-    b.flag(s.half_x)
-    b.flag(s.half_y)
+    // a picture without colour counts as one with half the colour resolution
+    b.flag(s.half_x || s.mono)
+    b.flag(s.half_y || s.mono)
     b.put(0, 2)
     c.bytes(b.b[..])
     c.b.push(0)
