@@ -46,6 +46,39 @@ priv fn take_varint(d: [u8], mut f: Feed) -> u64 {
     0
 }
 
+@overflow(wrap)
+priv fn pass(d: [u8], mut f: Feed, size: u64) { if size > d.len() - f.at { f.bad = true } else { f.at += size } }
+
+/// Go past the metadata of the attributes and of the file: names with values, and named groups of them inside each other.
+@inline(never)
+@overflow(wrap)
+priv fn pass_metadata(d: [u8], mut f: Feed) {
+    let attributes = take_varint(d, mut f)
+    if attributes > d.len() { f.bad = true }
+    for i in 0..attributes + 1 {
+        if f.bad { return }
+        if i < attributes { let _ = take_varint(d, mut f) }
+        let groups: u64 = 1
+        let named = false
+        while groups > 0 {
+            if named { let size = take_byte(d, mut f).to_u64(); pass(d, mut f, size) }
+            named = true
+            let values = take_varint(d, mut f)
+            for _ in 0..values {
+                let name = take_byte(d, mut f).to_u64()
+                pass(d, mut f, name)
+                let size = take_varint(d, mut f)
+                if size == 0 { f.bad = true }
+                pass(d, mut f, size)
+                if f.bad { return }
+            }
+            let inside = take_varint(d, mut f)
+            if f.bad || inside > d.len() { f.bad = true; return }
+            groups += inside - 1
+        }
+    }
+}
+
 /// A range coder's state, and the bytes from `low` up to `at` that it still has to read, last one first.
 @derive(Copy)
 priv struct Coder { low: u64, at: u64, state: u32, chance: u32 }
@@ -1697,8 +1730,9 @@ priv fn width_of(stored: u32) -> u64 { if stored == 1 || stored == 2 || stored =
 @overflow(wrap)
 pub fn decode(d: [u8], most: u64) -> Option<DecodedMesh> {
     if d.len() < 12 { return .None }
-    if d[0] != 68u8 || d[1] != 82u8 || d[2] != 65u8 || d[3] != 67u8 || d[4] != 79u8 || d[5] != 2u8 || d[6] != 2u8 || d[7] != 1u8 || d[10] & 128u8 != 0u8 { return .None }
+    if d[0] != 68u8 || d[1] != 82u8 || d[2] != 65u8 || d[3] != 67u8 || d[4] != 79u8 || d[5] != 2u8 || d[6] != 2u8 || d[7] != 1u8 { return .None }
     let f = Feed { at: 11, bad: false }
+    if d[10] & 128u8 != 0u8 { pass_metadata(d, mut f); if f.bad { return .None } }
     let hull: Option<Hull> = .None
     let corners: Vec<u32> = []
     let indices: Vec<u32> = []

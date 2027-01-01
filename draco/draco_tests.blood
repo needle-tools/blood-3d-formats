@@ -38,6 +38,41 @@ test "both ways to store triangles" {
     }
 }
 
+/// An attribute with one name and value, then a file with a group inside a group
+priv const NOTES: [u8; 23] = [1, 0, 1, 1, 97, 1, 120, 0, 0, 1, 1, 98, 1, 1, 99, 2, 121, 122, 1, 1, 100, 0, 0]
+
+priv fn with_notes(mesh: [u8], notes: [u8]) -> Vec<u8> {
+    let file: Vec<u8> = []
+    for i in 0..11u64 { file.push(if i == 10 { 128u8 } else { mesh[i] }) }
+    for b in notes { file.push(b) }
+    for i in 11..mesh.len() { file.push(mesh[i]) }
+    file
+}
+
+test "metadata is skipped" {
+    for walked in [true, false] {
+        let mesh = if walked { WALKED[0..] } else { LISTED[0..] }
+        let (plain, out) = ([0u8; 60], [0u8; 60])
+        assert blood_draco.decode_into(mesh, WISHES, mut plain) == blood_draco.OK
+        let file = with_notes(mesh, NOTES[0..])
+        assert blood_draco.decode_into(file, WISHES, mut out) == blood_draco.OK
+        for i in 0..60u64 { assert out[i] == plain[i] }
+        // Cut off inside the metadata
+        for n in 11..34u64 { assert blood_draco.decode_into(file[0..n], WISHES, mut out) != blood_draco.OK }
+    }
+    // More attributes, values, bytes or groups than the file can have, and a value without any bytes
+    for start in [0u64, 1, 4, 5] {
+        let notes: Vec<u8> = []
+        if start == 5 { notes.push(0); notes.push(0) } else { for i in 0..start { notes.push([0u8, 1, 1, 97][i]) } }
+        for _ in 0..9u64 { notes.push(255) }
+        notes.push(1)
+        let out = [0u8; 60]
+        assert blood_draco.decode_into(with_notes(WALKED[0..], notes), WISHES, mut out) != blood_draco.OK
+    }
+    let out = [0u8; 60]
+    assert blood_draco.decode_into(with_notes(WALKED[0..], [0u8, 1, 1, 97, 0, 0][0..]), WISHES, mut out) != blood_draco.OK
+}
+
 test "what is in a file" {
     let .Some(o) = blood_draco.decode(WALKED, 2) else { assert false; return }
     assert o.indices.len() == 6 && o.points == 4 && o.fields.len() == 1
