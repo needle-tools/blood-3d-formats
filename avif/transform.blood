@@ -43,6 +43,57 @@ fn adst4(mut t: [simd<i32, 8>; 64]) {
     t[3] = rounded(x + y - z, 12)
 }
 
+// The same with 16 bits for each value. That is enough for pictures of 8 bits
+
+/// `a` times `c` and `b` times `d`, rounded
+@inline(always) @overflow(wrap)
+fn spun(low: simd<i16, 8>, high: simd<i16, 8>, c: i32, d: i32) -> simd<i16, 8> {
+    let by = std.simd.i16x8.from_array([c.to_i16(), d.to_i16(), c.to_i16(), d.to_i16(), c.to_i16(), d.to_i16(), c.to_i16(), d.to_i16()])
+    let half = std.simd.i32x4.splat(2048)
+    let x = std.simd.i32x4.to_array((std.simd.i16x8.madd(low, by) + half) >> std.simd.i32x4.splat(12))
+    let y = std.simd.i32x4.to_array((std.simd.i16x8.madd(high, by) + half) >> std.simd.i32x4.splat(12))
+    std.simd.i16x8.from_array([x[0].to_i16(), x[1].to_i16(), x[2].to_i16(), x[3].to_i16(), y[0].to_i16(), y[1].to_i16(), y[2].to_i16(), y[3].to_i16()])
+}
+@inline(always)
+fn short_rot(mut t: [simd<i16, 8>; 64], a: u64, b: u64, c: i32, s: i32) {
+    let (low, high) = (zip_low(t[a], t[b]), zip_high(t[a], t[b]))
+    t[a] = spun(low, high, c, 0 - s)
+    t[b] = spun(low, high, s, c)
+}
+@inline(always)
+fn short_rot_swap(mut t: [simd<i16, 8>; 64], a: u64, b: u64, c: i32, s: i32) {
+    let (low, high) = (zip_low(t[a], t[b]), zip_high(t[a], t[b]))
+    t[b] = spun(low, high, c, 0 - s)
+    t[a] = spun(low, high, s, c)
+}
+@inline(always)
+fn short_both(mut t: [simd<i16, 8>; 64], a: u64, b: u64) {
+    let (x, y): (simd<i16, 8>, simd<i16, 8>) = (t[a], t[b])
+    t[a] = std.simd.i16x8.sat_add(x, y)
+    t[b] = std.simd.i16x8.sat_sub(x, y)
+}
+/// Eight inverse transforms of up to 32 values at once, `kind` is 0 to 2. The values are already in order
+@inline(never) @overflow(wrap)
+fn short_transform(mut t: [simd<i16, 8>; 64], kind: u32, log: u32) {
+    let no = all8(0)
+    if kind == 0 {
+        if log == 2 { short_dct4(mut t) } else if log == 3 { short_dct8(mut t) } else if log == 4 { short_dct16(mut t) } else { short_dct32(mut t) }
+    } else if log == 2 {
+        let v: [simd<i32, 8>; 64] = [all32(0); 64]
+        for i in 0..4u64 { v[i] = wide(t[i]) }
+        adst4(mut v)
+        for i in 0..4u64 { t[i] = narrow(v[i]) }
+    } else if log == 3 {
+        short_adst8(mut t)
+        let o = [t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]]
+        for i in 0..8u64 { let v = o[ORDER_8[i].to_u64()]; t[i] = if i & 1 == 1 { std.simd.i16x8.sat_sub(no, v) } else { v } }
+    } else {
+        short_adst16(mut t)
+        let o = [t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15]]
+        for i in 0..16u64 { let v = o[ORDER_16[i].to_u64()]; t[i] = if i & 1 == 1 { std.simd.i16x8.sat_sub(no, v) } else { v } }
+    }
+}
+
 /// Where the values of a transform go before its steps. `kind` is 0 for a DCT, 1 for an ADST, 2 the same turned around, 3 for none
 fn order_of(kind: u32, log: u32, i: u64) -> u64 {
     let n = 1u64 << log
@@ -116,9 +167,63 @@ fn inverse_exact(mut px: [i16], at: u64, stride: u64, mut coefs: [i32; 1304], de
     let top = (1u32 << depth).to_i32() - 1
     for y in 0..4u64 { for x in 0..4u64 { let o = at + y * stride + x; px[o] = within(px[o].to_i32() + t[x * 4 + y], 0, top).to_i16(); coefs[x * COLUMN + y] = 0 } }
 }
+/// What the transforms work with. Nothing in it lasts, and it isn't cleared either
+struct Work { across: [simd<i32, 8>; 64], down: [simd<i32, 8>; 64], tmp: [i32; 4160], short: [simd<i16, 8>; 64], short_rows: [simd<i16, 8>; 64], short_tmp: [i16; 4160] }
+fn Work.new() -> Work { Work { across: [all32(0); 64], down: [all32(0); 64], tmp: [0i32; 4160], short: [all8(0); 64], short_rows: [all8(0); 64], short_tmp: [0i16; 4160] } }
+/// The same as `inverse` for 8 bits and transforms of up to 32 values that are a DCT or an ADST both ways
+@inline(never) @overflow(wrap)
+fn short_inverse(mut px: [i16], at: u64, stride: u64, mut coefs: [i32; 1304], mut m: Work, tx: u64, kind: u64, cols: u64, rows: u64) {
+    let (lw, lh): (u32, u32) = (TX_W_LOG2[tx].to_u32(), TX_H_LOG2[tx].to_u32())
+    let (w, h): (u64, u64) = (1u64 << lw, 1u64 << lh)
+    let slim = lw + 1 == lh || lh + 1 == lw
+    let shift = ROW_SHIFT[tx].to_i32()
+    let (across, down): (u32, u32) = (ACROSS[kind].to_u32(), DOWN[kind].to_u32())
+    let no = all8(0)
+    let r: u64 = 0
+    while r < rows {
+        for i in 0..w {
+            let j = order_of(across, lw, i)
+            let v = no
+            if j < cols {
+                v = narrow(std.simd.i32x8.load_slice(coefs[..], j * COLUMN + r))
+                std.simd.i32x8.store_slice(all32(0), mut coefs[..], j * COLUMN + r)
+                if slim { v = spun(zip_low(v, no), zip_high(v, no), 2896, 0) }
+            }
+            m.short[i] = v
+        }
+        short_transform(mut m.short, across, lw)
+        for i in 0..w {
+            let v = m.short[i]
+            // rounded without an overflow
+            if shift > 0 { v = (v >> all8(shift)) + ((v >> all8(shift - 1)) & all8(1)) }
+            std.simd.i16x8.store_slice(v, mut m.short_tmp[..], i * 64 + r)
+        }
+        r += 8
+    }
+    let c: u64 = 0
+    while c < w {
+        r = 0
+        while r < rows {
+            let part: [simd<i16, 8>; 8] = [no; 8]
+            for k in 0..least(8, w) { let from = if across == 2 { w - 1 - c - k } else { c + k }; part[k] = at8(m.short_tmp[..], from * 64 + r) }
+            let o = turn(part)
+            for k in 0..8u64 { m.short_rows[r + k] = o[k] }
+            r += 8
+        }
+        for i in 0..h { let j = order_of(down, lh, i); m.short[i] = if j < r { m.short_rows[j] } else { no } }
+        short_transform(mut m.short, down, lh)
+        for y in 0..h {
+            let v = std.simd.i16x8.sat_add(m.short[if down == 2 { h - 1 - y } else { y }], all8(8)) >> all8(4)
+            let o = at + y * stride + c
+            // the values are below 2048 here, and beside 4 columns there are zeros
+            std.simd.i16x8.store_slice(clip8(at8(px, o) + v, 255), mut px, o)
+        }
+        c += 8
+    }
+}
 /// Adds what the coefficients stand for to the prediction, and clears them. `kind` is the type of the transform, `cols` and `rows` are how many have anything in them
 @overflow(wrap)
-fn inverse(mut px: [i16], at: u64, stride: u64, mut coefs: [i32; 1304], mut tmp: [i32; 4160], tx: u64, kind: u64, depth: u32, cols: u64, rows: u64) {
+fn inverse(mut px: [i16], at: u64, stride: u64, mut coefs: [i32; 1304], mut m: Work, tx: u64, kind: u64, depth: u32, cols: u64, rows: u64) {
     let (lw, lh): (u32, u32) = (TX_W_LOG2[tx].to_u32(), TX_H_LOG2[tx].to_u32())
     let (w, h): (u64, u64) = (1u64 << lw, 1u64 << lh)
     let top = (1u32 << depth).to_i32() - 1
@@ -143,33 +248,33 @@ fn inverse(mut px: [i16], at: u64, stride: u64, mut coefs: [i32; 1304], mut tmp:
         return
     }
     let (across, down): (u32, u32) = (ACROSS[kind].to_u32(), DOWN[kind].to_u32())
-    let t: [simd<i32, 8>; 64] = [all32(0); 64]
+    if depth == 8 && across < 3 && down < 3 && lw < 6 && lh < 6 { short_inverse(mut px, at, stride, mut coefs, mut m, tx, kind, cols, rows); return }
     let r: u64 = 0
     while r < rows {
         for i in 0..w {
             let j = order_of(across, lw, i)
-            t[i] = if j < cols { std.simd.i32x8.load_slice(coefs[..], j * COLUMN + r) } else { all32(0) }
-            if slim { t[i] = rounded(t[i] * all32(2896), 12) }
+            let v = if j < cols { std.simd.i32x8.load_slice(coefs[..], j * COLUMN + r) } else { all32(0) }
+            if slim { v = rounded(v * all32(2896), 12) }
+            m.across[i] = v
         }
-        transform(mut t, across, lw, row_top)
-        for i in 0..w { std.simd.i32x8.store_slice(limited(rounded(t[i], shift), col_top), mut tmp[..], i * 64 + r) }
+        transform(mut m.across, across, lw, row_top)
+        for i in 0..w { std.simd.i32x8.store_slice(limited(rounded(m.across[i], shift), col_top), mut m.tmp[..], i * 64 + r) }
         for i in 0..cols { std.simd.i32x8.store_slice(all32(0), mut coefs[..], i * COLUMN + r) }
         r += 8
     }
-    let rows_of: [simd<i32, 8>; 64] = [all32(0); 64]
     let c: u64 = 0
     while c < w {
         r = 0
         while r < rows {
             let part: [simd<i32, 8>; 8] = [all32(0); 8]
-            for k in 0..least(8, w) { let from = if across == 2 { w - 1 - c - k } else { c + k }; part[k] = std.simd.i32x8.load_slice(tmp[..], from * 64 + r) }
+            for k in 0..least(8, w) { let from = if across == 2 { w - 1 - c - k } else { c + k }; part[k] = std.simd.i32x8.load_slice(m.tmp[..], from * 64 + r) }
             let o = turn8(part)
-            for k in 0..8u64 { rows_of[r + k] = o[k] }
+            for k in 0..8u64 { m.down[r + k] = o[k] }
             r += 8
         }
-        for i in 0..h { t[i] = rows_of[order_of(down, lh, i)] }
-        transform(mut t, down, lh, col_top)
-        for y in 0..h { add8(mut px, at + y * stride + c, rounded(t[if down == 2 { h - 1 - y } else { y }], 4), top) }
+        for i in 0..h { let j = order_of(down, lh, i); m.across[i] = if j < r { m.down[j] } else { all32(0) } }
+        transform(mut m.across, down, lh, col_top)
+        for y in 0..h { add8(mut px, at + y * stride + c, rounded(m.across[if down == 2 { h - 1 - y } else { y }], 4), top) }
         c += 8
     }
 }

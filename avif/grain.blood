@@ -25,10 +25,16 @@ fn strengths(points: [[u8; 2]], n: u64) -> [i32; 257] {
     for x in points[n - 1][0].to_u64()..257 { t[x] = points[n - 1][1].to_i32() }
     t
 }
-@inline(always) @overflow(wrap)
-fn strength(t: [i32; 257], v: i32, up: u32) -> i32 {
-    let x = (v >> up.to_i32()).to_u64()
-    if up == 0 || x == 255 { t[x] } else { t[x] + round_off((t[x + 1] - t[x]) * (v & ((1i32 << up.to_i32()) - 1)), up) }
+/// The same for each value that a pixel can have
+@overflow(wrap)
+fn all_strengths(t: [i32; 257], depth: u32) -> [i16; 4096] {
+    let up = depth - 8
+    let r = [0i16; 4096]
+    for v in 0..1i32 << depth.to_i32() {
+        let x = (v >> up.to_i32()).to_u64()
+        r[v.to_u64()] = (if up == 0 || x == 255 { t[x] } else { t[x] + round_off((t[x + 1] - t[x]) * (v & ((1i32 << up.to_i32()) - 1)), up) }).to_i16()
+    }
+    r
 }
 struct Noise { v: Vec<i32>, w: u64, h: u64 }
 fn Noise.new(g: Grain, seed: u32, w: u64, h: u64, some: bool, depth: u32) -> Noise {
@@ -78,52 +84,84 @@ fn add_grain(mut p: [Plane; 3], g: Shared, grain: Grain, identity: bool) needs {
     let max_y = if grain.narrow { 235i32 << up } else { (256i32 << up) - 1 }
     let max_uv = if grain.narrow && !identity { 240i32 << up } else { max_y }
     let y_of = strengths(grain.y[..], grain.points_y.to_u64())
-    let luma = p[0].px.clone()
     let (l_at, l_stride) = (p[0].at, p[0].stride)
-    for i in 0..if mono { 1u64 } else { 3u64 } {
+    // brightness last, because colour needs it as it was
+    for from_last in 0..if mono { 1u64 } else { 3u64 } {
+        let i = if mono { 0 } else { 2 - from_last }
         let (sx, sy) = if i > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
         let points = if i == 0 || grain.from_luma { grain.points_y } else if i == 1 { grain.points_u } else { grain.points_v }
         if points == 0 { continue }
         let noise = if i == 0 { y_noise.clone() } else if i == 1 { u_noise.clone() } else { v_noise.clone() }
         let of = if i == 0 || grain.from_luma { y_of } else if i == 1 { strengths(grain.u[..], points.to_u64()) } else { strengths(grain.v[..], points.to_u64()) }
+        let of = all_strengths(of, depth)
         let mult = if i == 1 { grain.mult_u } else { grain.mult_v }
         let (pw, ph) = ((w + sx.to_u64()) >> sx, (h + sy.to_u64()) >> sy)
         let (stride, at) = (p[i].stride, p[i].at)
         let left = at % stride
         let start = at - left
         let lines = 32u64 >> sy
+        let luma: Vec<i16> = []
+        if i > 0 { std.mem.swap(mut luma, mut p[0].px) }
+        let (low, high, round) = (all8(min), all8(if i == 0 { max_y } else { max_uv }), all32(1i32 << (grain.scaling - 1).to_i32()))
+        let shift = all32(grain.scaling.to_i32())
         each_part(mut p[i].px[start..start + ph * stride], lines * stride) { k, mut part =>
-            let stripe = noise.stripe(grain, k, pw, w, sx, sy, center)
             let rows = part.len() / stride
+            let line = pw + 8
+            let stripe = noise.stripe(grain, k, pw, w, sx, sy, center, 0, rows)
             if grain.overlap && k > 0 {
                 // the last rows of the stripe before go over into this one
-                let last = noise.stripe(grain, k - 1, pw, w, sx, sy, center)
-                for r in 0..least(rows, 2u64 >> sy) {
+                let n = least(rows, 2u64 >> sy)
+                let last = noise.stripe(grain, k - 1, pw, w, sx, sy, center, lines, lines + n)
+                for r in 0..n {
                     let (a, b): (i32, i32) = if sy == 1 { (23, 22) } else if r == 0 { (27, 17) } else { (17, 27) }
-                    for x in 0..pw { stripe[r * pw + x] = within((last[(lines + r) * pw + x] * a + stripe[r * pw + x] * b + 16) >> 5, 0 - center, center - 1) }
+                    for x in 0..pw { stripe[r * line + x] = within((last[r * line + x].to_i32() * a + stripe[r * line + x].to_i32() * b + 16) >> 5, 0 - center, center - 1).to_i16() }
                 }
             }
-            for r in 0..rows { for x in 0..pw {
-                let o = r * stride + left + x
-                let v = part[o].to_i32()
-                let base = v
+            let bright: Vec<i16> = Vec.filled(line + 8, 0i16)
+            for r in 0..rows {
                 if i > 0 {
                     let a = l_at + ((k * lines + r) << sy) * l_stride
-                    let lx = x << sx
-                    let y = luma[a + lx].to_i32()
-                    if sx == 1 { y = (y + luma[a + least(lx + 1, w - 1)].to_i32() + 1) >> 1 }
-                    base = if grain.from_luma { y } else { within(((y * mult[1] + v * mult[0]) >> 6) + mult[2] * (1i32 << up), 0, (256i32 << up) - 1) }
+                    let x: u64 = 0
+                    while x < pw {
+                        if sx == 0 { std.simd.i16x8.store_slice(at8(luma[..], a + x), mut bright[..], x) } else {
+                            // what is beside the picture is too large for a sum
+                            let (e, f, u, v) = (std.simd.i16x8.to_array(at8(luma[..], a + 2 * x) & all8(4095)), std.simd.i16x8.to_array(at8(luma[..], a + 2 * x + 8) & all8(4095)), [0i16; 8], [0i16; 8])
+                            for n in 0..4u64 { u[n] = e[n * 2]; u[n + 4] = f[n * 2]; v[n] = e[n * 2 + 1]; v[n + 4] = f[n * 2 + 1] }
+                            std.simd.i16x8.store_slice((std.simd.i16x8.from_array(u) + std.simd.i16x8.from_array(v) + all8(1)) >> all8(1), mut bright[..], x)
+                        }
+                        x += 8
+                    }
+                    // the last one stands for itself if there is no other beside it
+                    if sx == 1 && w & 1 == 1 { bright[pw - 1] = luma[a + w - 1] }
                 }
-                part[o] = within(v + round_off(strength(of, base, up.to_u32()) * stripe[r * pw + x], grain.scaling), min, if i == 0 { max_y } else { max_uv }).to_i16()
-            } }
+                let x: u64 = 0
+                while x < pw {
+                    let o = r * stride + left + x
+                    let v = at8(part, o)
+                    let base = v
+                    if i > 0 {
+                        base = at8(bright[..], x)
+                        if !grain.from_luma {
+                            let m = ((wide(base) * all32(mult[1]) + wide(v) * all32(mult[0])) >> all32(6)) + all32(mult[2] * (1i32 << up))
+                            base = narrow(std.simd.i32x8.max(std.simd.i32x8.min(m, all32((256i32 << up) - 1)), all32(0)))
+                        }
+                    }
+                    let (b, f) = (std.simd.i16x8.to_array(base), [0i16; 8])
+                    for n in 0..8u64 { f[n] = of[(b[n] & 4095).to_u64()] }
+                    let add = (wide(std.simd.i16x8.from_array(f)) * wide(at8(stripe[..], r * line + x)) + round) >> shift
+                    std.simd.i16x8.store_slice(std.simd.i16x8.max(std.simd.i16x8.min(v + narrow(add), high), low), mut part, o)
+                    x += 8
+                }
+            }
         }
+        if i > 0 { std.mem.swap(mut luma, mut p[0].px) }
     }
 }
-/// The noise of 32 rows of the picture and two more, put together from random parts
+/// The noise of the rows `from` to `end` of 32 rows of the picture and two more, put together from random parts. Rows are `pw` and 8 more apart
 @overflow(wrap)
-fn Noise.stripe(n: Noise, g: Grain, k: u64, pw: u64, w: u64, sx: u32, sy: u32, center: i32) -> Vec<i32> {
-    let rows = 34u64 >> sy
-    let out = Vec.filled(pw * rows, 0i32)
+fn Noise.stripe(n: Noise, g: Grain, k: u64, pw: u64, w: u64, sx: u32, sy: u32, center: i32, from: u64, end: u64) -> Vec<i16> {
+    let line = pw + 8
+    let out = Vec.filled(line * (end - from), 0i16)
     let r = Random { r: g.seed ^ (((k * 37 + 178) & 255) << 8).to_u32() ^ ((k * 173 + 105) & 255).to_u32() }
     let x: u64 = 0
     while x < (w + 1) / 2 {
@@ -132,16 +170,16 @@ fn Noise.stripe(n: Noise, g: Grain, k: u64, pw: u64, w: u64, sx: u32, sy: u32, c
         let from_x = if sx == 1 { 6 + ox } else { 9 + ox * 2 }
         let from_y = if sy == 1 { 6 + oy } else { 9 + oy * 2 }
         let to = if sx == 1 { x } else { x * 2 }
-        for i in 0..rows { for j in 0..34u64 >> sx {
-            if to + j >= pw { break }
-            let v = n.v[(from_y + i) * n.w + from_x + j]
-            let o = i * pw + to + j
-            if g.overlap && x > 0 && j < 2u64 >> sx {
-                let (a, b): (i32, i32) = if sx == 1 { (23, 22) } else if j == 0 { (27, 17) } else { (17, 27) }
-                v = within((out[o] * a + v * b + 16) >> 5, 0 - center, center - 1)
+        let size = if to >= pw { 0 } else { least(34u64 >> sx, pw - to) }
+        let mixed = if g.overlap && x > 0 { least(2u64 >> sx, size) } else { 0 }
+        for i in from..end {
+            let (a, o) = ((from_y + i) * n.w + from_x, (i - from) * line + to)
+            for j in 0..mixed {
+                let (e, f): (i32, i32) = if sx == 1 { (23, 22) } else if j == 0 { (27, 17) } else { (17, 27) }
+                out[o + j] = within((out[o + j].to_i32() * e + n.v[a + j] * f + 16) >> 5, 0 - center, center - 1).to_i16()
             }
-            out[o] = v
-        } }
+            for j in mixed..size { out[o + j] = n.v[a + j].to_i16() }
+        }
         x += 16
     }
     out

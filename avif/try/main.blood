@@ -1,9 +1,9 @@
-/// Reads AVIF files: blood run blood_avif.try.main -- info|planes|pixels|halves|time|sum <file.avif> [out] [data.obu]
+/// Reads AVIF files: blood run blood_avif.try.main -- info|planes|pixels|halves|time|timepixels|sum|sums|sumpixels <file.avif> [out] [data.obu]
 namespace blood_avif.try
 
 fn main() -> u8 needs { std.sys.Host } {
     let a = std.os.args()
-    if a.len() < 2 { std.sys.Stdio.eprintln("info|planes|pixels|halves|time|sum <file.avif> [out] [data.obu]"); return 2 }
+    if a.len() < 2 { std.sys.Stdio.eprintln("info|planes|pixels|halves|time|timepixels|sum|sums|sumpixels <file.avif> [out] [data.obu]"); return 2 }
     provide { std.tasks.PoolTasks } {
         try { run(a)?; 0u8 } catch {
             blood_avif.Error { why } => { std.sys.Stdio.eprintln("${a[1]}: $why"); 1u8 }
@@ -15,20 +15,33 @@ fn run(a: Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { blood_avif.E
     let b = std.sys.Fs.read(a[1])?
     let t = std.perf.now_ns()
     let out: Vec<u8> = []
-    if a[0] == "planes" {
+    if a[0] == "sums" || a[0] == "sumpixels" {
+        // one line for each file: the checksum of its planes or of its pixels, or why it can't be read
+        for i in 1..a.len() {
+            let b = std.sys.Fs.read(a[i])?
+            let r = try {
+                let f = blood_avif.File.open(b)?
+                if a[0] == "sums" { "${sum_of(f.decode_planes()?)}" } else {
+                    let sum = 14695981039346656037u64
+                    for v in f.decode_rgba8()? { sum = (sum ^ v.to_u64()).wrapping_mul(1099511628211u64) }
+                    for v in f.decode_f16()? { sum = (sum ^ v.to_u64()).wrapping_mul(1099511628211u64) }
+                    "$sum"
+                }
+            } catch { blood_avif.Error { why } => why }
+            std.sys.Stdio.eprintln("$r ${a[i]}")
+        }
+        return
+    } else if a[0] == "planes" {
         let (data, planes, depth) = blood_avif.decode_raw_planes(b, true)?
         std.sys.Stdio.eprintln("$depth bits, ${(std.perf.now_ns() - t) / 1000} us")
         out = move planes
         if a.len() > 3 { std.sys.Fs.write(a[3], data)? }
     } else if a[0] == "sum" {
         // the checksum of the planes, as in avif/test_files.blood
-        let p = blood_avif.File.open(b)?.decode_planes()?
-        let sum: u64 = 0xcbf29ce484222325
-        for v in [p.y[..], p.u[..], p.v[..], p.a[..]] { for x in v { sum = add(sum, x) } }
-        std.sys.Stdio.eprintln("$sum")
-    } else if a[0] == "time" {
+        std.sys.Stdio.eprintln("${sum_of(blood_avif.File.open(b)?.decode_planes()?)}")
+    } else if a[0] == "time" || a[0] == "timepixels" {
         let best: u64 = 1000000000
-        for _ in 0..10 { let t = std.perf.now_ns(); let f = blood_avif.File.open(b)?; let p = f.decode_planes()?; assert p.y.len() > 0; let n = (std.perf.now_ns() - t) / 1000; if n < best { best = n } }
+        for _ in 0..10 { let t = std.perf.now_ns(); let f = blood_avif.File.open(b)?; let n = if a[0] == "time" { f.decode_planes()?.y.len() } else { f.decode_rgba8()?.len() }; assert n > 0; let n = (std.perf.now_ns() - t) / 1000; if n < best { best = n } }
         std.sys.Stdio.eprintln("$best us")
     } else if a[0] == "write" || a[0] == "write16" || a[0] == "writehalf" {
         // raw pixels to an AVIF file: write in.rgba out.avif width height [quality=60 effort=3 depth=8 444 lossless cicp=9/16/9 light=1000/400]
@@ -51,7 +64,7 @@ fn run(a: Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { blood_avif.E
         std.sys.Stdio.eprintln("${out.len()} bytes, ${(std.perf.now_ns() - t) / 1000} us")
     } else if a[0] == "damage" {
         // changes some bytes, again and again. Nothing but an error may come of it
-        let (fine, slow) = (0u64, 0u64)
+        let (fine, slow, sum) = (0u64, 0u64, 0u64)
         let r = std.num.parse_u64(a[2]) ?? 1
         for _ in 0..std.num.parse_u64(a[3]) ?? 1000 {
             let c = b.clone()
@@ -63,12 +76,12 @@ fn run(a: Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { blood_avif.E
             }
             if r & 0x7000 == 0 { let n = (r >> 15) % c.len(); while c.len() > n { let _ = c.try_pop() } }
             let t = std.perf.now_ns()
-            let ok = try { let f = blood_avif.File.open(c)?; let _ = f.decode_rgba8()?; true } catch { _ => false }
+            let ok = try { let f = blood_avif.File.open(c)?; let v = f.decode_rgba8()?; for x in v { sum = add(sum, x) }; true } catch { _ => false }
             if ok { fine += 1 }
             let t = (std.perf.now_ns() - t) / 1000
             if t > slow { slow = t }
         }
-        std.sys.Stdio.eprintln("$fine still read, the slowest $slow us")
+        std.sys.Stdio.eprintln("$fine still read, the slowest $slow us, checksum $sum")
         return
     } else {
         let f = blood_avif.File.open(b)?
@@ -78,6 +91,11 @@ fn run(a: Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { blood_avif.E
         if a[0] != "info" { std.sys.Stdio.eprintln("${(std.perf.now_ns() - t) / 1000} us") }
     }
     if a.len() > 2 { std.sys.Fs.write(a[2], out)? }
+}
+fn sum_of(p: blood_avif.Planes) -> u64 {
+    let sum: u64 = 0xcbf29ce484222325
+    for v in [p.y[..], p.u[..], p.v[..], p.a[..]] { for x in v { sum = add(sum, x) } }
+    sum
 }
 @overflow(wrap)
 fn add(sum: u64, x: u8) -> u64 { (sum ^ x.to_u64()) * 0x100000001b3 }

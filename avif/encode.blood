@@ -4,9 +4,10 @@ namespace blood_avif
 
 @inline(always) @overflow(wrap)
 fn sum32(v: simd<i32, 8>) -> i32 { std.simd.i32x8.reduce_add(v) }
-/// How different two blocks are, roughly in the size of what coefficients would have: sums of Hadamard transforms of 8x8 or 4x4 pixels
+/// How different two blocks are, roughly in the size of what coefficients would have: sums of Hadamard transforms of 8x8 or 4x4 pixels.
+/// It stops early when it's more than `enough`, and answers a number above that
 @overflow(wrap)
-fn differ(a: [i16], b: [i16], at: u64, stride: u64, w: u64, h: u64, depth: u32) -> f32 {
+fn differ(a: [i16], b: [i16], at: u64, stride: u64, w: u64, h: u64, depth: u32, enough: f32) -> f32 {
     let sum = all32(0)
     if w < 8 || h < 8 {
         let y: u64 = 0
@@ -30,6 +31,7 @@ fn differ(a: [i16], b: [i16], at: u64, stride: u64, w: u64, h: u64, depth: u32) 
         return sum32(sum).to_f32() * 0.25
     }
     let less = all8((depth - 8).to_i32())
+    let scale = (1u32 << (depth - 8)).to_f32() * 0.125
     let y: u64 = 0
     while y < h {
         let x: u64 = 0
@@ -46,8 +48,9 @@ fn differ(a: [i16], b: [i16], at: u64, stride: u64, w: u64, h: u64, depth: u32) 
             x += 8
         }
         y += 8
+        if y < h { let part = sum32(sum).to_f32() * scale; if part > enough { return part } }
     }
-    sum32(sum).to_f32() * (1u32 << (depth - 8)).to_f32() * 0.125
+    sum32(sum).to_f32() * scale
 }
 
 /// What is known around a block, to try something else. For each of up to 16 places above and to the left: how it's predicted, and so on
@@ -150,9 +153,10 @@ fn Tile.depth_at(t: Tile, b: Block) -> (u64, u32) {
 fn depth_of(b: Block) -> u32 { let tx = MAX_TX[b.size].to_u64(); let n = 0u32; while tx != b.tx && n < 2 { tx = SPLIT_TX[tx].to_u64(); n += 1 }; n }
 
 /// Predicts a transform, chooses its coefficients and makes the pixels that the decoder will make. Answers squared differences, with bits counted in.
-/// `types` has the types to try, up to 99, and the best is put to the front. If `real`, it's kept to be written
+/// `types` has the types to try, up to 99, and the best is put to the front. If `real`, it's kept to be written.
+/// With more than `room` nobody wants it, and then its pixels aren't made
 @overflow(wrap)
-fn Maker.piece(mut m: Maker, g: Shared, b: Block, p: u64, tx: u64, row: u64, col: u64, x: u64, y: u64, mut types: [u8; 8], real: bool) -> f32 {
+fn Maker.piece(mut m: Maker, g: Shared, b: Block, p: u64, tx: u64, row: u64, col: u64, x: u64, y: u64, mut types: [u8; 8], real: bool, room: f32) -> f32 {
     let (sx, sy) = if p > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
     if row >= m.t.rows >> sy || col >= m.t.cols >> sx { return 0.0 }
     let (w4, h4) = (1u64 << TX_W_LOG2[tx].to_u32() >> 2, 1u64 << TX_H_LOG2[tx].to_u32() >> 2)
@@ -191,6 +195,8 @@ fn Maker.piece(mut m: Maker, g: Shared, b: Block, p: u64, tx: u64, row: u64, col
         }
         n += 1
     }
+    let all = (good + (if m.exact { 0.0 } else { sum32(whole).to_f32() })) * (if p > 0 { m.weight } else { 1.0 })
+    if all > room { return all }
     if types[1] < 99u8 { for i in 0..count { m.now[i & 1023] = m.best[i & 1023] } }
     // an empty one has no type
     types[0] = if count == 0 { 0u8 } else { kind.to_u8() }
@@ -205,7 +211,7 @@ fn Maker.piece(mut m: Maker, g: Shared, b: Block, p: u64, tx: u64, row: u64, col
         m.parts.push(Bunch { p, tx, kind, around, sign, count, from: m.levels.len(), b_mode: mode })
         for i in 0..count { m.levels.push(m.now[i & 1023]) }
     }
-    (good + (if m.exact { 0.0 } else { sum32(whole).to_f32() })) * (if p > 0 { m.weight } else { 1.0 })
+    all
 }
 /// The types to try for the transforms of brightness
 @overflow(wrap)
@@ -234,7 +240,7 @@ fn Maker.bright(mut m: Maker, g: Shared, b: Block, mut types: [u8; 16], known: b
         while x < b.w4 {
             let now = all
             if known { now = [99u8; 8]; now[0] = types[n & 15] }
-            sum += m.piece(g, b, 0, b.tx, b.row + y, b.col + x, x, y, mut now, real)
+            sum += m.piece(g, b, 0, b.tx, b.row + y, b.col + x, x, y, mut now, real, limit - sum)
             types[n & 15] = now[0]
             if sum > limit { return sum }
             n += 1
@@ -268,7 +274,7 @@ fn Maker.colour(mut m: Maker, g: Shared, b: Block, p: u64, real: bool, limit: f3
         let x: u64 = 0
         while x < w {
             let now = types
-            sum += m.piece(g, b, p, tx, (b.row >> g.sy) + y, (b.col >> g.sx) + x, x, y, mut now, real)
+            sum += m.piece(g, b, p, tx, (b.row >> g.sy) + y, (b.col >> g.sx) + x, x, y, mut now, real, limit - sum)
             if sum > limit { return sum }
             x += sw
         }
@@ -345,8 +351,12 @@ fn Maker.leaf(mut m: Maker, g: Shared, r: u64, c: u64, size: u64, limit: f32) ->
             b.mode = which[i].0
             b.angle = which[i].1
             b.filter = which[i].2
+            let bits = m.rough * m.mode_bits(g, b)
+            // what is worse than this isn't looked at again
+            let enough = if round == 0 && m.care.fine { std.f32.max(list[tries - 1].0, list[0].0 * 1.16) } else { list[tries - 1].0 }
+            if bits > enough { continue }
             m.t.predict_piece(g, b, 0, r, c, tw, th, 0, 0)
-            let v = differ(m.src[0][..], m.t.px[0][..], at, m.t.stride[0], seen_w, seen_h, g.s.depth) + m.rough * m.mode_bits(g, b)
+            let v = differ(m.src[0][..], m.t.px[0][..], at, m.t.stride[0], seen_w, seen_h, g.s.depth, enough) + bits
             if round == 0 { base[b.mode] = v }
             if v < list[tries - 1].0 {
                 let k = tries - 1
@@ -355,8 +365,9 @@ fn Maker.leaf(mut m: Maker, g: Shared, r: u64, c: u64, size: u64, limit: f32) ->
             }
         }
     }
-    // the best of them for real
+    // the best of them for real. If it's `fresh`, its pixels and what is noted about it are there, else they were put aside
     let best = 1.0e30f32
+    let (fresh, any, zero_bits, after) = (false, false, 0.0f32, start)
     let o = Choice { mode: 0, angle: 0, filter: 5, mode_uv: 0, angle_uv: 0, alpha: [0i32; 2], tx: largest, types: [0u8; 16] }
     let (depth_place, depths) = m.t.depth_at(b)
     for i in 0..tries {
@@ -369,27 +380,28 @@ fn Maker.leaf(mut m: Maker, g: Shared, r: u64, c: u64, size: u64, limit: f32) ->
         let deep = if b.exact || size == 0 { 0 } else { least(m.care.deeper, depths.to_u64() - 1) }
         let before = 1.0e30f32
         for d in 0..deep + 1 {
+            if fresh { m.set_aside(g, b, 0); after = m.t.keep(g, r, c, w4, h4); fresh = false }
             if d > 0 { let next = SPLIT_TX[b.tx].to_u64(); if next == b.tx { break }; b.tx = next }
             let more = m.lambda * (bits + (if b.exact || size == 0 { 0.0 } else { m.cost(depth_place, depths, d.to_u32()) }))
             let types = [0u8; 16]
             m.t.back(g, start, r, c, b.w4, b.h4)
+            m.any = false
+            m.zero_bits = 0.0
             let v = more + m.bright(g, b, mut types, false, false, best - more)
-            if v < best { best = v; o.mode = b.mode; o.angle = b.angle; o.filter = b.filter; o.tx = b.tx; o.types = types }
+            if v < best { best = v; fresh = true; any = m.any; zero_bits = m.zero_bits; o.mode = b.mode; o.angle = b.angle; o.filter = b.filter; o.tx = b.tx; o.types = types }
             // splitting further only if it helped
             if v > before { break }
             before = v
         }
     }
-    m.t.back(g, start, r, c, b.w4, b.h4)
     b.mode = o.mode
     b.angle = o.angle
     b.filter = o.filter
     b.tx = o.tx
-    m.any = false
-    m.zero_bits = 0.0
-    let types = o.types
-    m.bright(g, b, mut types, true, false, 1.0e30)
+    m.any = any
+    m.zero_bits = zero_bits
     if best > limit { return (1.0e30, o) }
+    if !fresh { m.bring_back(g, b, 0); m.t.back(g, after, r, c, w4, h4) }
     if b.colour {
         let (cost_uv, way) = m.leaf_colour(g, b)
         best += cost_uv
@@ -430,8 +442,9 @@ fn Maker.leaf_colour(mut m: Maker, g: Shared, b: Block) -> (f32, (u64, i32, [i32
         if tries < 2 && i != 0 && i != b.mode { continue }
         let v = m.rough * m.colour_bits(g, b)
         for p in 1..3u64 {
+            if v > list[tries - 1].0 { break }
             m.t.predict_piece(g, b, p, row, col, tw, th, 0, 0)
-            v += differ(m.src[p][..], m.t.px[p][..], row * 4 * m.t.stride[p] + col * 4, m.t.stride[p], seen_w, seen_h, g.s.depth)
+            v += differ(m.src[p][..], m.t.px[p][..], row * 4 * m.t.stride[p] + col * 4, m.t.stride[p], seen_w, seen_h, g.s.depth, list[tries - 1].0 - v)
         }
         if v < list[tries - 1].0 {
             let k = tries - 1
@@ -441,7 +454,9 @@ fn Maker.leaf_colour(mut m: Maker, g: Shared, b: Block) -> (f32, (u64, i32, [i32
     }
     let best = 1.0e30f32
     let o = (0u64, 0i32, [0i32; 2])
+    let (fresh, best_any, best_zeros, after) = (false, false, 0.0f32, start)
     for i in 0..tries + 1 {
+        if fresh { m.set_aside(g, b, 1); m.set_aside(g, b, 2); after = m.t.keep(g, r, c, b.w4, b.h4); fresh = false }
         b.alpha = [0i32; 2]
         if i == tries {
             if !follows(g, b) { break }
@@ -452,22 +467,36 @@ fn Maker.leaf_colour(mut m: Maker, g: Shared, b: Block) -> (f32, (u64, i32, [i32
             b.angle_uv = 0
         } else { if list[i].0 > 1.0e29 { break }; b.mode_uv = list[i].1; b.angle_uv = list[i].2 }
         m.t.back(g, start, r, c, b.w4, b.h4)
+        m.any = any
+        m.zero_bits = zeros
         let v = m.lambda * m.colour_bits(g, b)
         v += m.colour(g, b, 1, false, best - v)
         if v < best { v += m.colour(g, b, 2, false, best - v) }
-        if v < best { best = v; o = (b.mode_uv, b.angle_uv, b.alpha) }
+        if v < best { best = v; fresh = true; best_any = m.any; best_zeros = m.zero_bits; o = (b.mode_uv, b.angle_uv, b.alpha) }
     }
-    m.t.back(g, start, r, c, b.w4, b.h4)
-    m.any = any
-    m.zero_bits = zeros
-    b.mode_uv = o.0
-    b.angle_uv = o.1
-    b.alpha = o.2
-    m.colour(g, b, 1, false, 1.0e30)
-    m.colour(g, b, 2, false, 1.0e30)
+    if !fresh { m.bring_back(g, b, 1); m.bring_back(g, b, 2); m.t.back(g, after, r, c, b.w4, b.h4) }
+    m.any = best_any
+    m.zero_bits = best_zeros
     (best, o)
 }
 
+/// Puts the pixels of a block in a plane aside, or brings them back. There is one place for each plane
+@overflow(wrap)
+fn Maker.set_aside(mut m: Maker, g: Shared, b: Block, p: u64) {
+    let (at, stride, w, h) = m.place_of_block(g, b, p)
+    for y in 0..h { let x: u64 = 0; while x < w { std.simd.i16x8.store_slice(at8(m.t.px[p][..], at + y * stride + x), mut m.aside[..], p * 4096 + y * 64 + x); x += 8 } }
+}
+@overflow(wrap)
+fn Maker.bring_back(mut m: Maker, g: Shared, b: Block, p: u64) {
+    let (at, stride, w, h) = m.place_of_block(g, b, p)
+    for y in 0..h { std.slice.copy_from(mut m.t.px[p][at + y * stride..at + y * stride + w], m.aside[p * 4096 + y * 64..p * 4096 + y * 64 + w]) }
+}
+/// Where a block starts in a plane, how far apart its rows are, and its size there
+@overflow(wrap)
+fn Maker.place_of_block(m: Maker, g: Shared, b: Block, p: u64) -> (u64, u64, u64, u64) {
+    let (sx, sy) = if p > 0 { (g.sx, g.sy) } else { (0u32, 0u32) }
+    ((b.row >> sy) * 4 * m.t.stride[p] + (b.col >> sx) * 4, m.t.stride[p], most(b.w4 >> sx, 1) * 4, most(b.h4 >> sy, 1) * 4)
+}
 /// Keeps the pixels of a block, or brings them back. There is a place for each size
 @overflow(wrap)
 fn Maker.pixels(mut m: Maker, g: Shared, r: u64, c: u64, n: u64, back: bool) {
@@ -634,7 +663,7 @@ fn write_tile(g: Shared, from: [Plane; 3], care: Care, row: u64, col: u64) -> Wr
     t.set_steps(g, g.f.q)
     let step = t.steps[0][1].to_f32() / 8.0
     let exact = g.f.all_lossless
-    let m = Maker { t, src, pen: Pen { ops: [] }, price: prices(), care, lambda: if exact { 1.0 } else { 0.18 * step * step }, rough: if exact { 1.0 } else { 0.5 * step }, weight: if exact { 1.0 } else { step * step * 64.0 / (t.steps[1][1] * t.steps[1][1]).to_f32() }, exact, base: [0.0f32; 1680], more: [0.0f32; 2184], half: [[allf(0.0); 32]; 8], work: [allf(0.0); 64], left: [0i16; 4096], f: [0.0f32; 1304], q: [0i32; 1304], now: [0i32; 1024], best: [0i32; 1024], parts: [], levels: [], any: false, zero_bits: 0.0, nodes: [], leaves: [], kept: Vec.filled(5 * 12288, 0i16) }
+    let m = Maker { t, src, pen: Pen { ops: [] }, price: prices(), care, lambda: if exact { 1.0 } else { 0.18 * step * step }, rough: if exact { 1.0 } else { 0.5 * step }, weight: if exact { 1.0 } else { step * step * 64.0 / (t.steps[1][1] * t.steps[1][1]).to_f32() }, exact, base: [0.0f32; 1680], more: [0.0f32; 2184], half: [[allf(0.0); 32]; 8], work: [allf(0.0); 64], left: [0i16; 4096], f: [0.0f32; 1304], q: [0i32; 1304], now: [0i32; 1024], best: [0i32; 1024], parts: [], levels: [], any: false, zero_bits: 0.0, nodes: [], leaves: [], kept: Vec.filled(5 * 12288, 0i16), aside: Vec.filled(3 * 4096 + 8, 0i16) }
     m.run(g)
     let px: [Vec<i16>; 3] = [[], [], []]
     let tx: [Vec<u8>; 2] = [[], []]

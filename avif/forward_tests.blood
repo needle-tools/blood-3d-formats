@@ -18,8 +18,8 @@ test "blood_avif: forward transforms undo the inverse ones" {
         let c = [0i32; 1304]
         for i in 0..1304u64 { let v = f[i] / less; c[i] = (if v < 0.0 { v - 0.5 } else { v + 0.5 }).to_i32() }
         let px = [512i16; 4096]
-        let tmp = [0i32; 4160]
-        blood_avif.inverse(mut px[..], 0, 64, mut c, mut tmp, tx, kind, 10, blood_avif.least(w, 32), blood_avif.least(h, 32))
+        let room = blood_avif.Work.new()
+        blood_avif.inverse(mut px[..], 0, 64, mut c, mut room, tx, kind, 10, blood_avif.least(w, 32), blood_avif.least(h, 32))
         for y in 0..h { for x in 0..w {
             let d = px[y * 64 + x] - 512i16 - left[y * 64 + x]
             assert d >= -2i16 && d <= 2i16

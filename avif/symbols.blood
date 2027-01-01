@@ -2,12 +2,19 @@ namespace blood_avif
 
 // The arithmetic coder of AV1. Follows section 8.2 of the AV1 specification.
 
-/// Reads the symbols of a tile, and has its probabilities
-struct Symbols {
-    data: view [u8], at: u64, end: u64
+/// Where the coder is. Loops that read many symbols keep a copy in registers
+@derive(Copy)
+struct Place {
     /// the next bits, inverted, the first one on top; how many of them there are; and the size of the interval
     value: u64, have: i32, range: u32
-    adapt: bool, p: [i16; 8192]
+    /// the next byte
+    at: u64
+}
+/// Reads the symbols of a tile, and has its probabilities
+struct Symbols {
+    data: view [u8], now: Place, adapt: bool, p: [i16; 8192]
+    /// those from AT_BASE on, for the 4 values of coefficients: 4 numbers in one, the first one at the bottom. The upper one counts how often it was read
+    fours: [u64; 632]
 }
 
 /// The probabilities that a picture starts with
@@ -20,47 +27,101 @@ fn first_probabilities(q: i32) -> [i16; 8192] {
     p
 }
 fn Symbols.open(data: [u8], p: [i16; 8192], adapt: bool) -> Symbols from { data } {
-    let s = Symbols { data, at: 0, end: data.len(), value: 0, have: 1, range: 32768, adapt, p }
-    s.fill()
-    s
+    let fours = [0u64; 632]
+    for i in AT_BASE..AT_END { fours[(i - AT_BASE) / 4] |= p[i].to_u64() << (i % 4 * 16).to_u32() }
+    let now = Place { value: 0, have: 1, range: 32768, at: 0 }
+    now.fill(data)
+    Symbols { data, now, adapt, p, fours }
 }
-@inline(never)
-@overflow(wrap)
-fn Symbols.fill(mut s: Symbols) {
-    let (at, have, value): (u64, i32, u64) = (s.at, s.have, s.value)
-    if s.end - at >= 8 {
-        let w = std.bytes.load_u64_be(s.data, at) ^ 0xffffffffffffffff
-        value |= w >> have.to_u32()
-        let n = (64 - have) >> 3
-        at += n.to_u64()
-        have += n * 8
-    } else {
-        // behind the end there are zeros
-        while have <= 56 {
-            let b = 255u64
-            if at < s.end { b = 255 - s.data[at].to_u64(); at += 1 }
-            value |= b << (56 - have).to_u32()
-            have += 8
-        }
+/// Fills up the bits
+@inline(always) @overflow(wrap)
+fn Place.fill(mut s: Place, data: [u8]) {
+    if s.have >= 16 { return }
+    if data.len() >= 8 && s.at <= data.len() - 8 {
+        s.value |= (std.bytes.load_u64_be(data, s.at) ^ 0xffffffffffffffff) >> s.have.to_u32()
+        let n = (64 - s.have) >> 3
+        s.at += n.to_u64()
+        s.have += n * 8
+    } else { let (value, at, have) = more_bits(data, s.value, s.at, s.have); s.value = value; s.at = at; s.have = have }
+}
+/// The same close to the end. Behind it there are zeros
+@inline(never) @overflow(wrap)
+fn more_bits(data: [u8], value: u64, at: u64, have: i32) -> (u64, u64, i32) {
+    let (value, at, have) = (value, at, have)
+    while have <= 56 {
+        let b = 255u64
+        if at < data.len() { b = 255 - data[at].to_u64(); at += 1 }
+        value |= b << (56 - have).to_u32()
+        have += 8
     }
-    s.at = at
-    s.have = have
-    s.value = value
+    (value, at, have)
 }
 /// The last steps of reading a symbol: its interval becomes the whole one
 @inline(always) @overflow(wrap)
-fn Symbols.narrow(mut s: Symbols, cur: u32, size: u32) {
+fn Place.narrow(mut s: Place, data: [u8], cur: u32, size: u32) {
     let d = size.leading_zeros() - 16
     s.range = size << d
     s.value = (s.value - (cur.to_u64() << 48)) << d
     s.have -= d.to_i32()
-    if s.have < 16 { s.fill() }
+    s.fill(data)
+}
+/// A symbol with 4 values that has its probabilities in one number, see `Symbols.fours`. There are no branches, as nobody can guess these
+@inline(always) @overflow(wrap)
+fn Place.four(mut s: Place, data: [u8], mut p: u64, adapt: bool) -> u32 {
+    let old = p
+    let v = (s.value >> 48).to_u32()
+    let r = (s.range >> 8).to_u64()
+    // the first and the third at once
+    let two_ = ((old >> 6) & 0x3ff000003ff) * r
+    let a = ((two_ & 0xffffffff) >> 1).to_u32() + 12
+    let b = ((((old >> 22) & 1023) * r) >> 1).to_u32() + 8
+    let c = (two_ >> 33).to_u32() + 4
+    let (under_a, under_b, under_c) = (v < a, v < b, v < c)
+    let prev = if under_a { a } else { s.range }
+    prev = if under_b { b } else { prev }
+    prev = if under_c { c } else { prev }
+    let cur = if under_b { c } else { b }
+    cur = if under_a { cur } else { a }
+    cur = if under_c { 0 } else { cur }
+    s.narrow(data, cur, prev - cur)
+    let k = (if under_a { 1u32 } else { 0u32 }) + (if under_b { 1u32 } else { 0u32 }) + (if under_c { 1u32 } else { 0u32 })
+    if adapt {
+        let count = old >> 48
+        let rate = 5 + (count >> 4).to_u32()
+        let few = (0xffffu64 >> rate) * 0x100010001
+        // the numbers before the symbol go up, the others down
+        let before = (1u64 << (k * 16)) - 1
+        let up = ((0x800080008000 - (old & 0xffffffffffff)) >> rate) & few & before
+        let down = (old >> rate) & few & ~before
+        p = old + up - down + ((1 - (count >> 5)) << 48)
+    }
+    k
+}
+/// A bit that is as likely 0 as 1
+@inline(always) @overflow(wrap)
+fn Place.bit(mut s: Place, data: [u8]) -> u32 {
+    let cur = ((s.range >> 8) << 7) + 4
+    let one = (s.value >> 48).to_u32() < cur
+    s.narrow(data, if one { 0 } else { cur }, if one { cur } else { s.range - cur })
+    if one { 1 } else { 0 }
+}
+/// A number that is written with as many zeros in front as it has bits
+@inline(never) @overflow(wrap)
+fn Place.long(mut c: Place, data: [u8]) -> u32 {
+    let s = c
+    let n = 0u32
+    while s.bit(data) == 0 { n += 1; if n == 20 { c = s; return 0 } }
+    let v = 1u32
+    for _ in 0..n { v = v << 1 | s.bit(data) }
+    c = s
+    v
 }
 @inline(always) @overflow(wrap)
 fn Symbols.read(mut s: Symbols, at: u64, n: u32) -> u32 {
-    let v = (s.value >> 48).to_u32()
-    let r = s.range >> 8
-    let prev = s.range
+    let now = s.now
+    let v = (now.value >> 48).to_u32()
+    let r = now.range >> 8
+    let prev = now.range
     let k = 0u32
     let cur = 0u32
     while true {
@@ -69,7 +130,8 @@ fn Symbols.read(mut s: Symbols, at: u64, n: u32) -> u32 {
         prev = cur
         k += 1
     }
-    s.narrow(cur, prev - cur)
+    now.narrow(s.data, cur, prev - cur)
+    s.now = now
     k
 }
 /// Makes the symbol that was just read more likely
@@ -107,32 +169,18 @@ fn learn(mut p: [i16; 8192], at: u64, n: u32, k: u32) {
 fn Symbols.get(mut s: Symbols, at: u64, n: u32) -> u32 { let k = s.read(at, n); if s.adapt { learn(mut s.p, at, n, k) }; k }
 @inline(always) @overflow(wrap)
 fn Symbols.flag(mut s: Symbols, at: u64) -> bool { let k = s.read(at, 2); if s.adapt { learn(mut s.p, at, 2, k) }; k == 1 }
-@inline(always) @overflow(wrap)
-fn Symbols.four(mut s: Symbols, at: u64) -> u32 {
-    // without branches, as nobody can guess these
-    let v = (s.value >> 48).to_u32()
-    let r = s.range >> 8
-    let a = ((r * (s.p[at & 8191].to_u32() >> 6)) >> 1) + 12
-    let b = ((r * (s.p[(at + 1) & 8191].to_u32() >> 6)) >> 1) + 8
-    let c = ((r * (s.p[(at + 2) & 8191].to_u32() >> 6)) >> 1) + 4
-    let cur = if v >= a { a } else if v >= b { b } else if v >= c { c } else { 0u32 }
-    let prev = if v >= a { s.range } else if v >= b { a } else if v >= c { b } else { c }
-    let k = (if v < a { 1u32 } else { 0u32 }) + (if v < b { 1u32 } else { 0u32 }) + (if v < c { 1u32 } else { 0u32 })
-    s.narrow(cur, prev - cur)
-    if s.adapt { learn(mut s.p, at, 4, k) }; k }
+/// A symbol with 4 values, but not one of `fours`
+fn Symbols.four(mut s: Symbols, at: u64) -> u32 { s.get(at, 4) }
 /// A bit that is as likely 0 as 1
-@inline(always) @overflow(wrap)
-fn Symbols.bit(mut s: Symbols) -> u32 {
-    let cur = ((s.range >> 8) << 7) + 4
-    if (s.value >> 48).to_u32() >= cur { s.narrow(cur, s.range - cur); 0 } else { s.narrow(0, cur); 1 }
-}
+@inline(always)
+fn Symbols.bit(mut s: Symbols) -> u32 { s.now.bit(s.data) }
 @overflow(wrap)
 fn Symbols.bits(mut s: Symbols, n: u32) -> u32 { let v = 0u32; for _ in 0..n { v = v << 1 | s.bit() }; v }
 /// A symbol for which 1 has the chance `p` of 32768
 @overflow(wrap)
 fn Symbols.chance(mut s: Symbols, p: u32) -> bool {
-    let cur = (((s.range >> 8) * (p >> 6)) >> 1) + 4
-    if (s.value >> 48).to_u32() >= cur { s.narrow(cur, s.range - cur); false } else { s.narrow(0, cur); true }
+    let cur = (((s.now.range >> 8) * (p >> 6)) >> 1) + 4
+    if (s.now.value >> 48).to_u32() >= cur { s.now.narrow(s.data, cur, s.now.range - cur); false } else { s.now.narrow(s.data, 0, cur); true }
 }
 /// A number below `n`, all about equally likely
 @overflow(wrap)

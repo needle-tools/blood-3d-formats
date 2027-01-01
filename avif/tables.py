@@ -36,7 +36,7 @@ def lines(v, width=150):
     r.append(line); return '\n'.join(r)
 def put(name, v, type_, note=None):
     if note: out.append('/// ' + note)
-    out.append('pub const %s: [%s; %d] = [\n%s\n]' % (name, type_, len(v), lines(v)))
+    out.append('const %s: [%s; %d] = [\n%s\n]' % (name, type_, len(v), lines(v)))
 def give(source, name, type_, note=None): put(name, flat(table(source)), type_, note)
 
 # Probabilities. One list has all of them. Each has 2, 4, 8 or 16 places: what is left above each symbol (32768 - the table's number), zeros, and in the last place a count
@@ -69,8 +69,8 @@ for a in '''Txb_Skip ALL_ZERO; Eob_Pt_16 END_16; Eob_Pt_32 END_32; Eob_Pt_64 END
     at.append((b, len(first) + len(coef[0])))
     for q in range(4): coef[q].extend(cdf(t[q]))
 out.append('/// Where each kind of probability starts in the list of a tile. From COEFS on they are for coefficients')
-for b, o in at: out.append('pub const AT_%s: u64 = %d' % (b, o))
-out.append('pub const AT_END: u64 = %d' % (len(first) + len(coef[0])))
+for b, o in at: out.append('const AT_%s: u64 = %d' % (b, o))
+out.append('const AT_END: u64 = %d' % (len(first) + len(coef[0])))
 put('START', first, 'i16', 'What a frame starts with: 32768 minus the numbers of the specification')
 put('START_COEFS', sum(coef, []), 'i16', 'The same for coefficients, for four ranges of the quantizer')
 
@@ -183,13 +183,18 @@ def adst(n):
         + [H(4 * j + i, 2 + 4 * j + i, 0) for i in R(2) for j in R(4)] + [B(2 + 4 * i, 3 + 4 * i, 32, 1) for i in R(4)])
 steps = ['namespace blood_avif', '', '// Made by tables.py from the AV1 specification, see NOTICE.md. Not edited by hand', '']
 def write(name, note, ops, before=None):
+    write_as(name, note, ops, before, '(mut t: [simd<i32, 8>; 64], top: i32)', ', top', '')
+    # 64 values at once are rare, and their steps take much room
+    if name != 'dct64': write_as('short_' + name, note + ', with 16 bits for each', ops, 'short_' + before if before else None, '(mut t: [simd<i16, 8>; 64])', '', 'short_')
+def write_as(name, note, ops, before, takes, top, kind):
     steps.append('/// ' + note)
-    steps.append('@inline(always)\nfn %s(mut t: [simd<i32, 8>; 64], top: i32) {' % name)
-    if before: steps.append('    %s(mut t, top)' % before)
+    # larger ones call those of half the size, so that the code isn't there several times
+    steps.append('@inline(%s)\nfn %s%s {' % ('never' if re.search('dct(16|32)$', name) else 'always', name, takes))
+    if before: steps.append('    %s(mut t%s)' % (before, top))
     line = '   '
     for o in ops:
-        if o[0] == 'B': s = ' %s(mut t, %d, %d, %d, %d);' % ('rot_swap' if o[5] else 'rot', o[1], o[2], o[3], o[4])
-        else: s = ' both(mut t, %d, %d, top);' % (o[1], o[2])
+        if o[0] == 'B': s = ' %s(mut t, %d, %d, %d, %d);' % (kind + ('rot_swap' if o[5] else 'rot'), o[1], o[2], o[3], o[4])
+        else: s = ' %sboth(mut t, %d, %d%s);' % (kind, o[1], o[2], top)
         if len(line) + len(s) > 170: steps.append(line); line = '   '
         line += s
     steps.extend([line.rstrip(';'), '}'])

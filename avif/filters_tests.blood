@@ -1,0 +1,91 @@
+namespace blood_avif.filters_tests
+
+// The quick ways of the filters and transforms, against the ones for all pictures and against the words of the specification.
+
+@overflow(wrap)
+priv fn next(mut r: u32) -> u32 { r = r * 1103515245 + 12345; (r >> 16) & 0x7fff }
+/// 96x96 pixels: noise on slopes and an edge, up to the darkest and the brightest
+priv fn picture(mut r: u32, rough: u32, depth: u32) -> Vec<i16> {
+    let v: Vec<i16> = Vec.filled(96 * 96, 0i16)
+    let top = (1u32 << depth) - 1
+    for y in 0..96u64 { for x in 0..96u64 {
+        let k = (x * 2 + y).to_u32() * (top + 1) / 400 + next(mut r) % rough + (if x > y { top / 3 } else { 0 })
+        v[y * 96 + x] = (if k > top { top } else { k }).to_i16()
+    } }
+    v
+}
+test "blood_avif: ringing is filtered the same with bytes" {
+    let r = 7u32
+    for round in 0..40u64 {
+        let px = picture(mut r, [2u32, 9, 60, 256][round & 3], 8)
+        let near = blood_avif.Near8 { v: [0u8; 8208] }
+        near.load(px[..], 16 * 96 + 16, 96, 64, 64)
+        for dir in 0..8u64 { for strong in [0i32, 1, 2, 7, 15] { for weak in [0i32, 1, 2, 4] {
+            let damping = 3 + (next(mut r) % 4).to_i32()
+            let (row, col) = ((next(mut r) % 8).to_u64(), (next(mut r) % 8).to_u64())
+            for slim in [false, true] { for high in [4u64, 8] {
+                let w = if slim { 4u64 } else { 8u64 }
+                let at = (16 + row * high) * 96 + 16 + col * w
+                let (a, b) = (px.clone(), px.clone())
+                blood_avif.dering_block(px[..], at, 96, mut a[..], at, w, high, strong, weak, damping, dir, 0)
+                let from = blood_avif.BYTES + row * high * blood_avif.LINE + col * w
+                if slim { near.slim_block(from, mut b[..], at, 96, high, strong, weak, damping, dir) } else { near.wide_block(from, mut b[..], at, 96, high, strong, weak, damping, dir) }
+                assert a == b
+            } }
+        } } }
+    }
+}
+/// The direction as section 7.15.2 describes it, one pixel after the other
+priv fn direction_of(px: [i16], at: u64, up: u32) -> (u64, i32) {
+    let part = [[0i32; 15]; 8]
+    for i in 0..8u64 { for j in 0..8u64 {
+        let x = (px[at + i * 96 + j].to_i32() >> up.to_i32()) - 128
+        part[0][i + j] += x
+        part[1][i + j / 2] += x
+        part[2][i] += x
+        part[3][3 + i - j / 2] += x
+        part[4][7 + i - j] += x
+        part[5][3 - i / 2 + j] += x
+        part[6][j] += x
+        part[7][i / 2 + j] += x
+    } }
+    let cost = [0i32; 8]
+    let by = [0i32, 840, 420, 280, 210, 168, 140, 120, 105]
+    for i in 0..8u64 { cost[2] += part[2][i] * part[2][i] * 105; cost[6] += part[6][i] * part[6][i] * 105 }
+    for k in [0u64, 4] { for i in 0..15u64 { cost[k] += part[k][i] * part[k][i] * by[if i < 8 { i + 1 } else { 15 - i }] } }
+    for k in [1u64, 3, 5, 7] { for i in 0..11u64 { cost[k] += part[k][i] * part[k][i] * by[if i < 3 { i * 2 + 2 } else if i > 7 { 22 - i * 2 } else { 8 }] } }
+    let best: u64 = 0
+    for d in 1..8u64 { if cost[d] > cost[best] { best = d } }
+    (best, (cost[best] - cost[(best + 4) & 7]) >> 10)
+}
+test "blood_avif: the direction of a block" {
+    let r = 3u32
+    for depth in [8u32, 10, 12] { for round in 0..30u64 {
+        let px = picture(mut r, ([1u32, 5, 40, 256][round & 3]) << (depth - 8), depth)
+        for _ in 0..20 {
+            let at = (8 + (next(mut r) % 80).to_u64()) * 96 + 8 + (next(mut r) % 72).to_u64()
+            let (a, b) = (blood_avif.direction(px[..], at, 96, depth - 8), direction_of(px[..], at, depth - 8))
+            assert a.0 == b.0 && a.1 == b.1
+        }
+    } }
+}
+test "blood_avif: transforms with 16 bits give the same as those with 32" {
+    let r = 11u32
+    let room = blood_avif.Work.new()
+    for round in 0..6u64 { for tx in 0..19u64 { for kind in 0..16u64 {
+        if kind > 0 && !blood_avif.in_set(blood_avif.type_set(tx, true, false), kind) { continue }
+        let (w, h) = (1u64 << blood_avif.TX_W_LOG2[tx].to_u32(), 1u64 << blood_avif.TX_H_LOG2[tx].to_u32())
+        // from a few low frequencies to all of them, and up to what a block of 8 bits can have
+        let (cols, rows) = (blood_avif.least(w, [2u64, 5, 32][round % 3]), blood_avif.least(h, [3u64, 9, 32][round % 3]))
+        let c = [0i32; 1304]
+        for _ in 0..if round < 3 { 3u32 } else { 12u32 } { c[(next(mut r).to_u64() % cols) * blood_avif.COLUMN + next(mut r).to_u64() % rows] = (next(mut r) % 1200).to_i32() - 600 }
+        c[0] = (next(mut r) % 2000).to_i32() - 1000
+        let d = c
+        let (a, b): ([i16; 4096], [i16; 4096]) = ([128i16; 4096], [512i16; 4096])
+        blood_avif.inverse(mut a[..], 0, 64, mut c, mut room, tx, kind, 8, cols, rows)
+        blood_avif.inverse(mut b[..], 0, 64, mut d, mut room, tx, kind, 10, cols, rows)
+        for y in 0..h { for x in 0..w { assert a[y * 64 + x].to_i32() == blood_avif.within(b[y * 64 + x].to_i32() - 384, 0, 255) } }
+        // all coefficients are cleared for the next block
+        for i in 0..1304u64 { assert c[i] == 0 && d[i] == 0 }
+    } } }
+}
