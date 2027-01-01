@@ -92,3 +92,4 @@
 > DELIVERABLE OR ITS GOVERNING AGREEMENT, WHETHER BASED ON BREACH OF CONTRACT,
 > TORT (INCLUDING NEGLIGENCE), OR OTHERWISE, AND WHETHER OR NOT THE OTHER MEMBER
 > HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+- **Gain maps**: `gain-map/` reads and writes the metadata of Adobe's gain map specification. No code comes from Adobe. This product includes Gain Map technology under license by Adobe.
