@@ -26,7 +26,7 @@ namespace app
 fn make_rough(file: [u8]) -> Vec<u8> fails { gltf.Error, gltf.UnknownExtensions } {
     let g = gltf.open(file, [])?
     for i in 0..g.materials.len() {
-        let pbr = g.materials[i].pbr_metallic_roughness ?? gltf.PbrMetallicRoughness {}
+        let pbr = g.materials[i].pbr_metallic_roughness.clone() ?? gltf.PbrMetallicRoughness {}
         g.materials[i].pbr_metallic_roughness = .Some(gltf.PbrMetallicRoughness { roughness_factor: 1.0, ..pbr })
     }
     g.prune(gltf.KINDS, [])?
