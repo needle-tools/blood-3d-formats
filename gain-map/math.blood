@@ -1,0 +1,102 @@
+namespace blood_gain_map
+
+// Eight numbers at once: half floats, powers and logarithms. WebAssembly has no instruction for half floats, and not every linker comes with a function in its place.
+
+@inline(always) fn all8(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+@inline(always) fn int8(v: i32) -> simd<i32, 8> { std.simd.i32x8.splat(v) }
+@inline(always) fn bits_of(v: simd<f32, 8>) -> simd<i32, 8> { let t = [0u8; 32]; std.simd.f32x8.store(v, mut t[..], 0); std.simd.i32x8.load(t[..], 0) }
+@inline(always) fn float_of(v: simd<i32, 8>) -> simd<f32, 8> { let t = [0u8; 32]; std.simd.i32x8.store(v, mut t[..], 0); std.simd.f32x8.load(t[..], 0) }
+
+/// The values of eight half floats
+@inline(always) @overflow(wrap)
+fn from_half8(x: [u16], at: u64) -> simd<f32, 8> {
+    let h = std.simd.i32x8.from_array([x[at].to_i32(), x[at + 1].to_i32(), x[at + 2].to_i32(), x[at + 3].to_i32(), x[at + 4].to_i32(), x[at + 5].to_i32(), x[at + 6].to_i32(), x[at + 7].to_i32()])
+    let f = (h & int8(0x7fff)) << int8(13)
+    let e = f & int8(0x0f800000)
+    let small = bits_of(float_of(f + int8(0x38800000)) - float_of(int8(0x38800000)))
+    let v = std.simd.i32x8.select(e == int8(0x0f800000), f + int8(0x70000000), std.simd.i32x8.select(e == int8(0), small, f + int8(0x38000000)))
+    float_of(v | ((h & int8(0x8000)) << int8(16)))
+}
+/// Writes the closest half floats, in the middle between two the even one. What is too large becomes the largest one, and what is no number becomes 0
+@inline(always) @overflow(wrap)
+fn to_half8(v: simd<f32, 8>, mut out: [u16], at: u64) {
+    let v = std.simd.f32x8.select(v == v, std.simd.f32x8.min(std.simd.f32x8.max(v, all8(-65504.0)), all8(65504.0)), all8(0.0))
+    let b = bits_of(v)
+    let f = b & int8(0x7fffffff)
+    let small = bits_of(float_of(f) + all8(0.5)) - int8(0x3f000000)
+    let large = (f - int8(0x38000000) + int8(0xfff) + ((f >> int8(13)) & int8(1))) >> int8(13)
+    let h = std.simd.i32x8.to_array(std.simd.i32x8.select(f < int8(0x38800000), small, large) | ((b >> int8(16)) & int8(0x8000)))
+    for i in 0..8u64 { out[at + i] = h[i].cast_unsigned().to_u16() }
+}
+/// Whole numbers between -4194304 and 4194304 are the lowest bits of a number that this is added to. It stands in for conversions between floats and integers, some of which LLVM can't compile to WebAssembly
+const WHOLE: f32 = 12582912.0
+/// 2 to the power of v, between the smallest and the largest normal number
+@inline(always) @overflow(wrap)
+fn exp2_8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let v = std.simd.f32x8.min(std.simd.f32x8.max(v, all8(-126.0)), all8(127.0))
+    // the closest whole number, and the rest between -0.5 and 0.5 with the series of the exponential function
+    let n = v + all8(WHOLE)
+    let x = v - (n - all8(WHOLE))
+    let y = all8(0.00015403531) * x + all8(0.0013333558)
+    let y = y * x + all8(0.009618129)
+    let y = y * x + all8(0.05550411)
+    let y = y * x + all8(0.24022651)
+    let y = y * x + all8(0.6931472)
+    (y * x + all8(1.0)) * float_of((bits_of(n) - int8(0x4b400000 - 127)) << int8(23))
+}
+/// Logarithm to the base 2 of positive normal numbers
+@inline(always) @overflow(wrap)
+fn log2_8(v: simd<f32, 8>) -> simd<f32, 8> {
+    // v is 2 to the power of n times m, with m close to 1
+    let b = bits_of(v) - int8(0x3f3504f3)
+    let m = float_of((b & int8(0x7fffff)) + int8(0x3f3504f3))
+    let z = (m - all8(1.0)) / (m + all8(1.0))
+    let s = z * z
+    let y = all8(0.32059890) * s + all8(0.41219859)
+    let y = y * s + all8(0.57707802)
+    let y = y * s + all8(0.96179669)
+    let y = y * s + all8(2.8853901)
+    float_of((b >> int8(23)) + int8(0x4b400000)) - all8(WHOLE) + y * z
+}
+/// v to the power of p, for v of 0 and more
+@inline(always)
+fn pow_8(v: simd<f32, 8>, p: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(v > all8(0.0000000001), exp2_8(log2_8(std.simd.f32x8.max(v, all8(0.0000000001))) * p), all8(0.0)) }
+
+test "powers and logarithms are close to the ones of std" {
+    let out = [0.0f32; 8]
+    for i in 0..4000u32 {
+        let x = (i.to_f32() - 2000.0) * 0.0603
+        std.simd.f32x8.store_slice(exp2_8(all8(x)), mut out[..], 0)
+        assert std.f32.abs(out[0] / std.f32.exp2(x) - 1.0) < 0.0000005
+        let y = std.f32.exp2(x)
+        std.simd.f32x8.store_slice(log2_8(all8(y)), mut out[..], 0)
+        assert std.f32.abs(out[0] - x) < 0.00002
+        let v = (i.to_f32() + 1.0) / 4000.0
+        std.simd.f32x8.store_slice(pow_8(all8(v), all8(1.0 / 0.45)), mut out[..], 0)
+        assert std.f32.abs(out[0] - std.f32.pow(v, 1.0 / 0.45)) < 0.000001
+    }
+}
+test "half floats keep their value" {
+    let all: Vec<u16> = []
+    for i in 0..65536u32 { all.push(i.to_u16()) }
+    let out: Vec<u16> = Vec.filled(65536, 0u16)
+    for i in 0..8192u64 {
+        let v = from_half8(all[..], i * 8)
+        to_half8(v, mut out[..], i * 8)
+        let a = std.simd.f32x8.to_array(v)
+        for k in 0..8u64 {
+            let h = all[i * 8 + k]
+            let (want, e) = (f16.to_f32(f16.from_bits(h)), h & 0x7c00)
+            if e != 0x7c00 { assert a[k] == want && out[i * 8 + k] == h }
+            else if want == want { assert out[i * 8 + k] == h - 1 }
+            else { assert out[i * 8 + k] == 0 }
+        }
+    }
+    // in the middle between two
+    for i in 0..30000u32 {
+        let x = f32.from_bits(0x33000000 + i * 4096)
+        let r = [0u16; 8]
+        to_half8(all8(x), mut r[..], 0)
+        assert r[3] == f16.to_bits(f32.to_f16(x))
+    }
+}

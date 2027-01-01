@@ -1,0 +1,9 @@
+/// `blood_gain_map.cabi`: `blood_gain_map` for C and JavaScript. `gain-map.wasm` is made from it.
+Package {
+    name: "blood_gain_map.cabi"
+    version: "0.2.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "blood_gain_map" }]
+    ffi: Ffi { symbols: ["gain_map_find_in_jpeg", "gain_map_parse_iso", "gain_map_weights", "gain_map_apply"] }
+}

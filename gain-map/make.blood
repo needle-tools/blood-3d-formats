@@ -1,0 +1,94 @@
+namespace blood_gain_map
+
+// Makes a gain map from an SDR and an HDR image.
+
+pub struct MakeOptions {
+    /// A pixel of the gain map is for this many pixels of the images in both directions
+    scale: u32 = 4
+    /// Gain for R, G and B on their own, for images whose colors differ. Otherwise it's for the brightness
+    colored: bool = false
+    /// Added to both images, so that dark pixels don't have an extreme gain
+    offset: f32 = 0.015625
+    /// Above 1 for finer steps where there's little gain, below 1 where there's much
+    gamma: f32 = 1.0
+    /// The HDR image is meant for displays with the headroom of its brightest channel, but at most with this, in stops
+    max_headroom: f32 = 5.622786
+    /// The file will have the HDR image as its base
+    hdr_base: bool = false
+    /// The space that the gain is for, as in `Options.to_srgb`. It needs to hold the colors of both images, what is outside of it is clipped
+    to_srgb: Option<[f32; 9]> = .None
+    /// Whether that's the space of the base image, not that of the alternate image
+    in_base_space: bool = true
+}
+/// A gain map that is ready to be encoded
+pub struct Made {
+    /// R, G, B and A for each pixel, the top row first. A is always 255. It has no transfer curve and no primaries
+    pixels: Vec<u8>, width: u32, height: u32
+    metadata: Metadata
+}
+/// Makes a gain map. Both images are half floats as for `apply`
+pub fn make_gain_map(sdr: [u16], hdr: [u16], width: u32, height: u32, options: MakeOptions) -> Made fails { Error } {
+    let (w, h) = (width.to_u64(), height.to_u64())
+    if w == 0 || h == 0 || w * h > MAX_PIXELS || sdr.len() != w * h * 4 || hdr.len() != w * h * 4 { fail Error { why: "the images have another size than they say" } }
+    if options.scale == 0 || !(options.gamma > 0.0) || !std.f32.is_finite(options.gamma) || !(options.offset > 0.0) || !std.f32.is_finite(options.offset) { fail Error { why: "a gain map can't be made with these options" } }
+    let from_srgb: Option<[f32; 9]> = if options.to_srgb is .Some(m) { .Some(invert(m)?) } else { .None }
+    let by = options.scale.to_u64()
+    let (mw, mh) = ((w + by - 1) / by, (h + by - 1) / by)
+    // stops for each pixel of the gain map, the mean of those of the pixels that it covers
+    let sums: Vec<f32> = Vec.filled(mw * mh * 4, 0.0f32)
+    let whole = (w * 4 + 7) & ~7u64
+    let (a, b): (Vec<u16>, Vec<u16>) = (Vec.filled(whole, 0u16), Vec.filled(whole, 0u16))
+    let stops: Vec<f32> = Vec.filled(whole, 0.0f32)
+    let most: f32 = 0.0
+    for my in 0..mh {
+        let (y0, y1) = (my * h / mh, std.num.max((my + 1) * h / mh, my * h / mh + 1))
+        for y in y0..y1 {
+            let _ = std.slice.copy_from(mut a[..w * 4], sdr[y * w * 4..(y + 1) * w * 4])
+            let _ = std.slice.copy_from(mut b[..w * 4], hdr[y * w * 4..(y + 1) * w * 4])
+            most = std.f32.max(most, find_stops(a[..], b[..], options, from_srgb, mut stops[..]))
+            for mx in 0..mw {
+                let (x0, x1) = (mx * w / mw, std.num.max((mx + 1) * w / mw, mx * w / mw + 1))
+                let part = 1.0 / ((x1 - x0) * (y1 - y0)).to_f32()
+                for x in x0..x1 { for c in 0..3u64 { sums[(my * mw + mx) * 4 + c] += stops[x * 4 + c] * part } }
+            }
+        }
+    }
+    if !(most > 1.0) { fail Error { why: "the HDR image has nothing that is brighter than SDR white" } }
+    let m = Metadata.new()
+    let headroom = std.f32.min(std.f32.log2(most), options.max_headroom)
+    if !(headroom > 0.0) { fail Error { why: "a gain map can't be made with these options" } }
+    if options.hdr_base { m.base_headroom = headroom } else { m.alternate_headroom = headroom }
+    m.in_base_space = options.in_base_space
+    m.min = [sums[0], sums[1], sums[2]]
+    m.max = m.min
+    for i in 0..mw * mh { for c in 0..3u64 { m.min[c] = std.f32.min(m.min[c], sums[i * 4 + c]); m.max[c] = std.f32.max(m.max[c], sums[i * 4 + c]) } }
+    m.gamma = [options.gamma, options.gamma, options.gamma]
+    m.base_offset = [options.offset, options.offset, options.offset]
+    m.alternate_offset = m.base_offset
+    let px: Vec<u8> = Vec.filled(mw * mh * 4, 255u8)
+    for i in 0..mw * mh { for c in 0..3u64 {
+        let size = m.max[c] - m.min[c]
+        let v = if size > 0.0 { (sums[i * 4 + c] - m.min[c]) / size } else { 0.0 }
+        px[i * 4 + c] = (std.f32.pow(std.f32.clamp(v, 0.0, 1.0), options.gamma) * 255.0 + 0.5).to_u8()
+    } }
+    Made { pixels: px, width: mw.to_u32(), height: mh.to_u32(), metadata: m }
+}
+/// The gain of a row in stops, and the brightest channel of the HDR image
+fn find_stops(sdr: [u16], hdr: [u16], options: MakeOptions, from_srgb: Option<[f32; 9]>, mut out: [f32]) -> f32 {
+    let (most, offset, zero) = (all8(0.0), all8(options.offset), all8(0.0))
+    let brightness = [0.2126f32, 0.7152, 0.0722, 0.2126, 0.7152, 0.0722, 0.2126, 0.7152, 0.0722]
+    let i: u64 = 0
+    while i < out.len() {
+        let (a, b) = (from_half8(sdr, i), from_half8(hdr, i))
+        if from_srgb is .Some(m) { a = turn(m, a); b = turn(m, b) }
+        // alpha doesn't count
+        most = std.simd.f32x8.max(most, b * twice([1.0, 1.0, 1.0]))
+        if !options.colored { if from_srgb is .None { a = turn(brightness, a); b = turn(brightness, b) } else { a = turn(brightness, from_half8(sdr, i)); b = turn(brightness, from_half8(hdr, i)) } }
+        // also turns what is no number into 0
+        a = std.simd.f32x8.select(a > zero, a, zero)
+        b = std.simd.f32x8.select(b > zero, std.simd.f32x8.min(b, all8(65504.0)), zero)
+        std.simd.f32x8.store_slice(log2_8((b + offset) / (a + offset)), mut out, i)
+        i += 8
+    }
+    std.simd.f32x8.reduce_max(most)
+}

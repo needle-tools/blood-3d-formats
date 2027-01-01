@@ -1,0 +1,314 @@
+namespace blood_gain_map
+
+fn half_of(v: f32) -> u16 { f16.to_bits(f32.to_f16(v)) }
+fn float_from(h: u16) -> f32 { f16.to_f32(f16.from_bits(h)) }
+fn is_near(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) <= by }
+fn example() -> Metadata {
+    let m = Metadata.new()
+    m.alternate_headroom = 2.5
+    m.min = [-0.25, -0.5, 0.0]
+    m.max = [3.0, 2.0, 1.5]
+    m.gamma = [1.0, 0.75, 1.25]
+    m.alternate_offset = [0.03125, 0.015625, 0.0]
+    m
+}
+fn is_same_metadata(a: Metadata, b: Metadata, by: f32) -> bool {
+    for i in 0..3u64 { if !is_near(a.min[i], b.min[i], by) || !is_near(a.max[i], b.max[i], by) || !is_near(a.gamma[i], b.gamma[i], by) || !is_near(a.base_offset[i], b.base_offset[i], by) || !is_near(a.alternate_offset[i], b.alternate_offset[i], by) { return false } }
+    is_near(a.base_headroom, b.base_headroom, by) && is_near(a.alternate_headroom, b.alternate_headroom, by) && a.in_base_space == b.in_base_space && a.kind == b.kind
+}
+/// A JPEG as far as this package looks at it: segments, and data with a marker that isn't one
+fn fake_jpeg(more: [u8]) -> Vec<u8> {
+    let o: Vec<u8> = [255, 0xd8, 255, 0xe0, 0, 7, 74, 70, 73, 70, 0]
+    o.push_bytes(more)
+    o.push_bytes([255u8, 0xdb, 0, 4, 1, 2, 255, 0xda, 0, 3, 9, 1, 2, 255, 0, 3, 255, 0xd0, 4, 255, 255, 0xd9][..])
+    o
+}
+fn with_xmp(packet: str) -> Vec<u8> fails { Error } { let o: Vec<u8> = []; push_segment(mut o, 0xe1, XMP_NAME, std.bytes.of_str(packet)[..])?; fake_jpeg(o) }
+fn fails_with(x: [u8]) -> bool { try { find_in_jpeg(x)?; false } catch { _ => true } }
+
+test "ISO 21496-1 as avifgainmaputil and macOS write it" {
+    // an SDR base with values for each channel, without the version byte of the image item
+    let b = std.enc.hex_decode_vec("0000000080000000000000000100b31d9900400000ff7de78702000000002c790900100000000000010000000100000001000000400000000100000040fff0e10b0040000000ad5aa300400000000000010000000100000001000000400000000100000040ffb51ec90100000000276c2700100000000000010000000100000001000000400000000100000040")?
+    let m = parse_iso(b)?
+    assert !m.in_base_space && !m.has_hdr_base() && m.kind == .Logarithmic && is_near(m.alternate_headroom, 2.7986815, 0.000001)
+    for (i, min, max) in [(0u64, -0.254093f32, 2.77955f32), (1, -0.236264, 2.708657), (2, -0.292499, 2.463904)] {
+        assert is_near(m.min[i], min, 0.000001) && is_near(m.max[i], max, 0.000001) && m.gamma[i] == 1.0 && m.base_offset[i] == 0.015625 && m.alternate_offset[i] == 0.015625
+    }
+    // one channel, from a JPEG of CoreImage
+    let m = parse_iso(std.enc.hex_decode_vec("00000000400000000000000001 0024cea300100000ff79e73b0200000000b3914f004000000000000100000001000029f140000000000029f140000000".replace(" ", ""))?)?
+    assert m.in_base_space && is_near(m.alternate_headroom, 2.300448, 0.000001) && is_near(m.min[2], -0.261908, 0.000001) && is_near(m.max[1], 2.805744, 0.000001) && is_near(m.base_offset[0], 0.00001, 0.000001)
+}
+
+test "metadata stays the same when it's written and read" {
+    let m = example()
+    for hdr in [false, true] { for base in [false, true] {
+        m.in_base_space = base
+        m.base_headroom = if hdr { 2.5 } else { 0.0 }
+        m.alternate_headroom = if hdr { 0.0 } else { 2.5 }
+        assert is_same_metadata(parse_iso(m.to_iso()?)?, m, 0.0)
+        if !base { continue }
+        let packet = std.bytes.of_str(m.to_xmp()?)
+        let .Some(n) = parse_xmp(packet)? else { assert false; return }
+        assert is_same_metadata(n, m, 0.000001)
+    } }
+    // one channel is enough if all are the same, and values that aren't a fraction with a power of two stay close
+    let m = Metadata.new()
+    m.alternate_headroom = 1.1
+    m.max = [0.3333333, 0.3333333, 0.3333333]
+    m.min = [-20000.3, -20000.3, -20000.3]
+    assert m.to_iso()?.len() == 61
+    assert is_same_metadata(parse_iso(m.to_iso()?)?, m, 0.0)
+}
+
+test "XMP as in the specification of Ultra HDR" {
+    let m = parse_xmp(b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF><rdf:Description rdf:about=\"\"\n xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\"\n hdrgm:Version=\"1.0\"\n hdrgm:GainMapMin=\"-0.57609993\"\n hdrgm:GainMapMax=\"4.7090998\"\n hdrgm:Gamma=\"1\"\n hdrgm:OffsetSDR=\"0.015625\"\n hdrgm:OffsetHDR=\"0.015625\"\n hdrgm:HDRCapacityMin=\"0\"\n hdrgm:HDRCapacityMax=\"4.7090998\"\n hdrgm:BaseRenditionIsHDR=\"False\"/></rdf:RDF></x:xmpmeta>")?
+    let .Some(m) = m else { assert false; return }
+    assert m.in_base_space && m.min == [-0.57609993f32, -0.57609993, -0.57609993] && m.max[1] == 4.7090998 && m.alternate_headroom == 4.7090998 && m.base_headroom == 0.0
+    // elements, lists, another prefix, and defaults
+    let m = parse_xmp(b"<rdf:Description xmlns:g = 'http://ns.adobe.com/hdr-gain-map/1.0/'><g:Version>1.0</g:Version><g:BaseRenditionIsHDR>True</g:BaseRenditionIsHDR><g:GainMapMax><rdf:Seq><rdf:li>1</rdf:li>\n<rdf:li>2.5e0</rdf:li><rdf:li>25E-1</rdf:li></rdf:Seq></g:GainMapMax><g:OffsetHDR>0.5</g:OffsetHDR><g:HDRCapacityMax> 3 </g:HDRCapacityMax></rdf:Description>")?
+    let .Some(m) = m else { assert false; return }
+    assert m.max == [1.0f32, 2.5, 2.5] && m.min == [0.0f32, 0.0, 0.0] && m.has_hdr_base() && m.base_headroom == 3.0 && m.alternate_headroom == 0.0
+    assert m.base_offset[0] == 0.5 && m.alternate_offset[0] == 0.015625
+    assert parse_xmp(b"<x:xmpmeta/>")?.is_none()
+    // the first image of a file only has the version
+    assert parse_xmp(b"<a xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\" hdrgm:Version=\"1.0\"/>")?.is_none()
+    for bad in ["hdrgm:GainMapMax=\"1\"", "hdrgm:HDRCapacityMax=\"1\"", "hdrgm:GainMapMax=\"x\" hdrgm:HDRCapacityMax=\"1\"", "hdrgm:GainMapMax=\"1\" hdrgm:HDRCapacityMax=\"0\"", "hdrgm:GainMapMax=\"1\" hdrgm:HDRCapacityMax=\"1\" hdrgm:Gamma=\"0\"", "hdrgm:GainMapMax=\"1\" hdrgm:GainMapMin=\"2\" hdrgm:HDRCapacityMax=\"1\"", "hdrgm:GainMapMax=\"1e9\" hdrgm:HDRCapacityMax=\"1\"", "hdrgm:GainMapMax=\"1\" hdrgm:HDRCapacityMax=\"1\" hdrgm:OffsetSDR=\"-1\""] {
+        let x = std.bytes.of_str("<a xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\" hdrgm:Version=\"1.0\" $bad/>")
+        assert (try { parse_xmp(x)?; false } catch { _ => true })
+    }
+}
+
+test "numbers in XMP" {
+    for (s, v) in [("0", 0.0f32), ("-1.5", -1.5), ("+.25", 0.25), ("2.", 2.0), ("1e3", 1000.0), ("12.5E-1", 1.25), ("0.000000000000000000000001", 0.000000000000000000000001), ("0e99", 0.0)] { let b = std.bytes.of_str(s); assert number_of(b)? == v }
+    for s in ["", "-", ".", "1e", "1e+", "1 2", "nan", "inf", "0x10", "1e99", "9999999", "--1", "1.2.3"] { let b = std.bytes.of_str(s); assert (try { number_of(b)?; false } catch { _ => true }) }
+}
+
+test "a JPEG file with a gain map is found in each way" {
+    let m = example()
+    let file = write_jpeg(fake_jpeg([]), fake_jpeg([]), m)?
+    let .Some(g) = find_in_jpeg(file)? else { assert false; return }
+    assert g.form == .Iso && g.end == file.len() && is_jpeg(file, g.start) && is_same_metadata(g.metadata, m, 0.0)
+    let start = g.start
+    // without ISO 21496-1, without MPF, and without the directory in XMP
+    let b = file.clone()
+    for name in [ISO_NAME, "MPF", "GainMap\""] {
+        let n = std.bytes.of_str(name)
+        let at = index_of(b, n[..], 0)
+        while at < b.len() { b[at] = 65; at = index_of(b, n[..], at) }
+        let .Some(g) = find_in_jpeg(b)? else { assert false; return }
+        assert g.form == .Xmp && g.start == start && g.end == file.len() && is_same_metadata(g.metadata, m, 0.000001)
+    }
+    // bytes in front of the second image move it away from where MPF and XMP say
+    let b = file[..start].to_vec()
+    b.push_bytes([0u8, 255, 0xd8, 0, 7][..])
+    b.push_bytes(file[start..])
+    let .Some(g) = find_in_jpeg(b)? else { assert false; return }
+    assert g.form == .Iso && g.start == start + 5 && g.end == b.len()
+    // the gain is for the alternate image: no XMP
+    m.in_base_space = false
+    let file = write_jpeg(fake_jpeg([]), fake_jpeg([]), m)?
+    let name = std.bytes.of_str(XMP_NAME)
+    assert index_of(file, name[..], 0) == file.len()
+    let .Some(g) = find_in_jpeg(file)? else { assert false; return }
+    assert !g.metadata.in_base_space
+    // nothing there
+    assert find_in_jpeg(fake_jpeg([]))?.is_none() && find_in_jpeg([])?.is_none() && find_in_jpeg(b"not a JPEG")?.is_none()
+}
+
+fn base_image() -> Vec<u8> { fake_jpeg([]) }
+
+test "writing keeps the other segments and XMP of an image" {
+    let base = with_xmp("<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description xmlns:dc='d' dc:title='Hi'/></rdf:RDF></x:xmpmeta>")?
+    // what follows the image isn't a part of it
+    base.push_bytes([1u8, 2, 3][..])
+    let file = write_jpeg(base, fake_jpeg([]), example())?
+    let title = std.bytes.of_str("dc:title='Hi'")
+    assert index_of(file, title[..], 0) < file.len()
+    let .Some(g) = find_in_jpeg(file)? else { assert false; return }
+    let .Some(h) = read_head(file, 0) else { assert false; return }
+    assert (find_end(file, h.scan) ?? 0) == g.start
+    // a gain map from a file goes into another one, with new metadata in place of its own
+    let n = example()
+    n.max = [1.0, 1.25, 1.5]
+    for base in [true, false] {
+        n.in_base_space = base
+        let again = write_jpeg(base_image(), file[g.start..g.end], n)?
+        let .Some(k) = find_in_jpeg(again)? else { assert false; return }
+        assert k.form == .Iso && is_same_metadata(k.metadata, n, 0.0)
+        let .Some(h) = read_head(again, k.start) else { assert false; return }
+        // the old XMP is gone, also if there is no new one
+        let old = std.bytes.of_str("hdrgm:HDRCapacityMax")
+        let first = index_of(again, old[..], 0)
+        assert h.scan > k.start && (first < again.len()) == base && index_of(again, old[..], std.num.min(first + 1, again.len())) == again.len()
+    }
+    // it already has one
+    assert (try { write_jpeg(file[..g.start], fake_jpeg([]), example())?; false } catch { _ => true })
+    assert (try { write_jpeg([1u8, 2][..], fake_jpeg([]), example())?; false } catch { _ => true })
+}
+
+fn apple_xmp(more: str) -> str { "<rdf:Description xmlns:HDRGainMap=\"http://ns.apple.com/HDRGainMap/1.0/\"><apdi:AuxiliaryImageType>$APPLE_NAME</apdi:AuxiliaryImageType><HDRGainMap:HDRGainMapVersion>131072</HDRGainMap:HDRGainMapVersion>$more</rdf:Description>" }
+/// Exif with a maker note that has 33 and 48, as thousandths
+fn apple_exif(a: u32, b: u32) -> Vec<u8> fails { Error } {
+    let t: Vec<u8> = [0, 77, 77, 0, 42]
+    push_be(mut t, 8, 4)
+    // a directory with one entry each: where Exif is, and in it the maker note
+    for e in [[0x8769u32, 4, 1, 26], [0x927cu32, 7, 60, 44]] { push_be(mut t, 1, 2); push_be(mut t, e[0], 2); push_be(mut t, e[1], 2); push_be(mut t, e[2], 4); push_be(mut t, e[3], 4); push_be(mut t, 0, 4) }
+    t.push_bytes(b"Apple iOS\0\0\x01MM")
+    push_be(mut t, 2, 2)
+    for e in [[33u32, 44], [48u32, 52]] { push_be(mut t, e[0], 2); push_be(mut t, 10, 2); push_be(mut t, 1, 4); push_be(mut t, e[1], 4) }
+    push_be(mut t, 0, 4)
+    for v in [a, 1000, b, 1000] { push_be(mut t, v, 4) }
+    let o: Vec<u8> = []
+    push_segment(mut o, 0xe1, "Exif", t[..])?
+    fake_jpeg(o)
+}
+test "Apple's older gain maps" {
+    let second = with_xmp(apple_xmp("<HDRGainMap:HDRGainMapHeadroom>4.0</HDRGainMap:HDRGainMapHeadroom>"))?
+    let file = fake_jpeg([])
+    file.push_bytes(second)
+    let .Some(g) = find_in_jpeg(file)? else { assert false; return }
+    assert g.form == .Apple && g.metadata.kind == .Apple && is_near(g.metadata.alternate_headroom, 2.0, 0.000001)
+    // a gray image that gets up to four times as bright
+    let px = [half_of(0.5), half_of(0.5), half_of(0.5), half_of(1.0), half_of(0.5), half_of(0.5), half_of(0.5), half_of(1.0)]
+    let out = apply(px[..], 2, 1, Map.from_bytes([255u8, 128][..], 2, 1, 1), g.metadata, Options {})?
+    assert out[0] == half_of(2.0) && out[3] == half_of(1.0) && is_near(float_from(out[4]), 0.5 * (1.0 + 3.0 * std.f32.pow(128.0 / 255.0, 2.2)), 0.0005)
+    let out = apply(px[..], 2, 1, Map.from_bytes([255u8, 128][..], 2, 1, 1), g.metadata, Options { headroom: 1.0 })?
+    assert is_near(float_from(out[0]), 1.0, 0.0005)
+    assert (try { g.metadata.to_iso()?; false } catch { _ => true })
+    // the four cases of Apple's text, if only the maker note has the headroom
+    for (a, b, stops) in [(800u32, 9u32, 1.62f32), (800, 100, 1.5909), (1000, 9, 2.37), (1000, 100, 2.2727)] {
+        let file = apple_exif(a, b)?
+        file.push_bytes(with_xmp(apple_xmp(""))?)
+        let .Some(g) = find_in_jpeg(file)? else { assert false; return }
+        assert is_near(g.metadata.alternate_headroom, stops, 0.00001)
+    }
+    let file = fake_jpeg([])
+    file.push_bytes(with_xmp(apple_xmp(""))?)
+    assert fails_with(file)
+}
+
+test "without a difference in size, gain follows the formula" {
+    let m = example()
+    let (px, map): (Vec<u16>, Vec<u8>) = ([], [])
+    for i in 0..13u32 * 7 { for c in 0..3u32 { px.push(half_of((i * 7 % 91 + c).to_f32() / 80.0 - 0.1)); map.push((i * 5 % 256).to_u8()) }; px.push(half_of(0.5)) }
+    for (base, alternate) in [(0.0f32, 2.5f32), (2.5, 0.0)] {
+        m.base_headroom = base
+        m.alternate_headroom = alternate
+        for headroom in [0.0f32, 1.0, 2.5, 9.0] {
+            let out = apply(px, 13, 7, Map.from_bytes(map, 13, 7, 3), m, Options { headroom })?
+            let n = m.weights(headroom)
+            for i in 0..px.len() {
+                let (v, c) = (float_from(px[i]), i % 4)
+                if c == 3 || n.weight == 0.0 { assert out[i] == px[i]; continue }
+                let g = std.f32.pow(map[i / 4 * 3 + c].to_f32() / 255.0, 1.0 / m.gamma[c])
+                let want = (v + m.base_offset[c]) * std.f32.exp2((m.min[c] + (m.max[c] - m.min[c]) * g) * n.weight) - m.alternate_offset[c]
+                assert is_near(float_from(out[i]), want, std.f32.abs(want) * 0.0006 + 0.00002)
+            }
+        }
+    }
+    // the full HDR image by default, and no gain for a display without headroom
+    m.base_headroom = 0.0
+    m.alternate_headroom = 2.5
+    assert m.weights(Options {}.headroom).weight == 1.0 && m.weights(0.0).weight == 0.0 && m.weights(1.25).weight == 0.5 && m.weights(0.0 / 0.0).weight == 0.0
+    m.base_headroom = 2.5
+    m.alternate_headroom = 0.5
+    assert m.weights(Options {}.headroom).weight == 0.0 && m.weights(0.0).weight == -1.0 && m.weights(1.5).weight == -0.5
+    m.alternate_headroom = 2.5
+    assert m.weights(3.0).weight == 0.0
+}
+
+test "a smaller gain map has the same edges as the image" {
+    let m = Metadata.new()
+    m.alternate_headroom = 1.0
+    m.max = [1.0, 1.0, 1.0]
+    m.base_offset = [0.0, 0.0, 0.0]
+    m.alternate_offset = [0.0, 0.0, 0.0]
+    let px: Vec<u16> = Vec.filled(8 * 8 * 4, half_of(1.0))
+    let out = apply(px, 8, 8, Map.from_bytes([0u8, 255, 0, 255][..], 2, 2, 1), m, Options {})?
+    // the middles of the pixels are at 1/4 and 3/4 of the width
+    for y in 0..8u64 { for x in 0..8u64 {
+        let g = std.f32.clamp((x.to_f32() + 0.5) / 4.0 - 0.5, 0.0, 1.0)
+        assert is_near(float_from(out[(y * 8 + x) * 4]), std.f32.exp2(g), 0.0006)
+    } }
+    // one row after the other gives the same, and so do half floats with four channels
+    let halves: Vec<u16> = []
+    for v in [0.0f32, 1.0, 0.0, 1.0] { for _ in 0..3 { halves.push(half_of(v)) }; halves.push(77) }
+    let rows = px.clone()
+    for y in 0..8u64 { apply_to_rows(mut rows[y * 32..(y + 1) * 32], y.to_u32(), 8, 8, Map.from_f16(halves, 2, 2, 4), m, Options {})? }
+    assert rows == out
+}
+
+test "the gain can be for other primaries" {
+    // BT.2020 to sRGB
+    let m = example()
+    let to = [1.660491f32, -0.587641, -0.072850, -0.124550, 1.132900, -0.008349, -0.018151, -0.100579, 1.118730]
+    let px = [half_of(0.8), half_of(0.3), half_of(0.1), half_of(1.0)]
+    let out = apply(px[..], 1, 1, Map.from_bytes([200u8, 120, 60][..], 1, 1, 3), m, Options { to_srgb: .Some(to) })?
+    let from = invert(to)?
+    let (a, b) = ([0.0f32; 3], [0.0f32; 3])
+    for i in 0..3u64 { for k in 0..3u64 { a[i] += from[i * 3 + k] * float_from(px[k]) } }
+    for i in 0..3u64 { a[i] = (a[i] + m.base_offset[i]) * std.f32.exp2(m.min[i] + (m.max[i] - m.min[i]) * std.f32.pow([200.0f32, 120.0, 60.0][i] / 255.0, 1.0 / m.gamma[i])) - m.alternate_offset[i] }
+    for i in 0..3u64 { for k in 0..3u64 { b[i] += to[i * 3 + k] * a[k] } }
+    for i in 0..3u64 { assert is_near(float_from(out[i]), b[i], 0.004) }
+    assert out[3] == half_of(1.0)
+    assert (try { apply(px[..], 1, 1, Map.from_bytes([200u8][..], 1, 1, 1), m, Options { to_srgb: .Some([0.0; 9]) })?; false } catch { _ => true })
+}
+
+test "sizes that don't fit give an error" {
+    let (m, px) = (example(), Vec.filled(64, 0u16))
+    for (w, h, mw, mh, c) in [(4u32, 5u32, 2u32, 2u32, 1u32), (0, 4, 2, 2, 1), (4, 4, 2, 3, 1), (4, 4, 0, 0, 1), (4, 4, 2, 2, 2), (4, 4, 2, 2, 0), (4294967295, 4294967295, 2, 2, 1), (4, 4, 4294967295, 4294967295, 4)] {
+        assert (try { apply(px, w, h, Map.from_bytes([0u8, 1, 2, 3][..], mw, mh, c), m, Options {})?; false } catch { _ => true })
+    }
+}
+
+test "a gain map that is made leads to the HDR image" {
+    let (sdr, hdr): (Vec<u16>, Vec<u16>) = ([], [])
+    for y in 0..37u64 { for x in 0..50u64 {
+        let light = 0.02 + x.to_f32() / 12.0 + y.to_f32() / 40.0
+        for c in [1.0f32, 0.8, 0.5] { hdr.push(half_of(light * c)); sdr.push(half_of(std.f32.min(light / (1.0 + light) * 1.2 * c, 1.0))) }
+        sdr.push(half_of(1.0))
+        hdr.push(half_of(1.0))
+    } }
+    for colored in [false, true] { for hdr_base in [false, true] { for scale in [1u32, 3] {
+        let g = make_gain_map(sdr, hdr, 50, 37, MakeOptions { scale, colored, hdr_base, gamma: 0.8 })?
+        assert (g.width, g.height) == ((50 + scale - 1) / scale, (37 + scale - 1) / scale) && g.metadata.has_hdr_base() == hdr_base
+        assert is_same(g.metadata.max) != colored || !colored
+        let (from, to) = if hdr_base { (hdr.clone(), sdr.clone()) } else { (sdr.clone(), hdr.clone()) }
+        let out = apply(from, 50, 37, Map.from_bytes(g.pixels, g.width, g.height, 4), g.metadata, Options { headroom: if hdr_base { 0.0 } else { 100.0 } })?
+        let worst: f32 = 0.0
+        for i in 0..out.len() { worst = std.f32.max(worst, std.f32.abs(float_from(out[i]) - float_from(to[i])) / (float_from(to[i]) + 0.1)) }
+        assert worst < if scale == 1 { 0.02 } else { 0.08 }
+    } } }
+    assert (try { make_gain_map(sdr, sdr, 50, 37, MakeOptions {})?; false } catch { _ => true })
+}
+
+test "damaged files give an error or no gain map" {
+    let m = example()
+    let whole = write_jpeg(fake_jpeg([]), fake_jpeg([]), m)?
+    let x: u64 = 3
+    let (found, none, failed) = (0u64, 0u64, 0u64)
+    for round in 0..4000u64 {
+        let b = whole.clone()
+        for _ in 0..1 + round % 8 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            b[(x >> 33) % b.len()] = ((x >> 20) & 255).to_u8()
+        }
+        if round % 9 == 8 { b.truncate((x >> 33) % b.len()) }
+        try {
+            if find_in_jpeg(b)? is .Some(g) {
+                found += 1
+                assert g.start < g.end && g.end <= b.len()
+                let px: Vec<u16> = Vec.filled(64, 0x3c00u16)
+                apply(px, 4, 4, Map.from_bytes([0u8, 90, 180, 255][..], 2, 2, 1), g.metadata, Options { headroom: 1.0 })?;
+                ()
+            } else { none += 1 }
+        } catch { _ => { failed += 1 } }
+    }
+    assert found > 500 && none > 50 && failed > 10
+    // every part that is cut short
+    for n in 0..whole.len() { try { find_in_jpeg(whole[..n])? } catch { _ => .None } }
+    // many starts of images after each other
+    let b = fake_jpeg([])
+    for _ in 0..50000 { b.push_bytes([255u8, 0xd8, 255, 0xe0, 0, 2][..]) }
+    assert !fails_with(b)
+}

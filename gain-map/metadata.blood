@@ -1,0 +1,317 @@
+namespace blood_gain_map
+
+// What a gain map says about itself: ISO 21496-1 as bytes, and the older XMP properties of Adobe and Android.
+
+/// Why a gain map can't be used
+pub struct Error { why: str }
+
+/// How the numbers of a gain map turn into a gain
+@derive(Copy, Eq)
+pub enum Kind {
+    /// ISO 21496-1, Adobe and Android: the numbers are on a logarithmic scale between `min` and `max`
+    Logarithmic
+    /// Apple's older form: the numbers are on a linear scale up to `alternate_headroom` once `gamma` is undone. It doesn't use `min`, `max` and the offsets
+    Apple
+}
+
+/// What belongs to a gain map. Values for R, G and B; with a gain map of one channel they can differ, too.
+///
+/// A file has a base image, the one that every program shows, and an alternate image, which is the base image with the gain map applied. Headrooms are in stops,
+/// so 0 is for an SDR display and 2 for a display that gets four times as bright as SDR white.
+@derive(Copy)
+pub struct Metadata {
+    /// Displays that the two images are made for. The base image is the HDR one if its headroom is higher
+    base_headroom: f32, alternate_headroom: f32
+    /// Gain in stops for the numbers 0 and 1. It always goes from the SDR to the HDR image, also if the HDR image is the base
+    min: [f32; 3], max: [f32; 3]
+    gamma: [f32; 3]
+    /// Added to linear colors of the base image before the gain, and taken away after it
+    base_offset: [f32; 3], alternate_offset: [f32; 3]
+    /// The gain is for linear colors with the primaries of the base image. Otherwise with those of the alternate image
+    in_base_space: bool
+    kind: Kind
+}
+/// No gain. Fill in the rest
+pub fn Metadata.new() -> Metadata { Metadata { base_headroom: 0.0, alternate_headroom: 0.0, min: [0.0, 0.0, 0.0], max: [0.0, 0.0, 0.0], gamma: [1.0, 1.0, 1.0], base_offset: [0.015625, 0.015625, 0.015625], alternate_offset: [0.015625, 0.015625, 0.015625], in_base_space: true, kind: .Logarithmic } }
+/// Whether the base image is the HDR one
+pub fn Metadata.has_hdr_base(m: Metadata) -> bool { m.base_headroom > m.alternate_headroom }
+fn is_same(v: [f32; 3]) -> bool { v[0] == v[1] && v[1] == v[2] }
+/// Whether one set of values is enough for all channels
+fn Metadata.is_gray(m: Metadata) -> bool { is_same(m.min) && is_same(m.max) && is_same(m.gamma) && is_same(m.base_offset) && is_same(m.alternate_offset) }
+
+/// Fails if the values can't be used
+pub fn Metadata.check(m: Metadata) -> () fails { Error } {
+    if !(m.base_headroom >= 0.0) || !(m.alternate_headroom >= 0.0) || !std.f32.is_finite(m.base_headroom) || !std.f32.is_finite(m.alternate_headroom) { fail Error { why: "the gain map has a headroom that isn't possible" } }
+    for i in 0..3u64 {
+        // the comparisons are also false for what is no number
+        if !(m.min[i] <= m.max[i]) || !std.f32.is_finite(m.min[i]) || !std.f32.is_finite(m.max[i]) { fail Error { why: "the gain map has a smallest gain above its largest one" } }
+        if !(m.gamma[i] > 0.0) || !std.f32.is_finite(m.gamma[i]) { fail Error { why: "the gain map has a gamma that isn't possible" } }
+        if !std.f32.is_finite(m.base_offset[i]) || !std.f32.is_finite(m.alternate_offset[i]) { fail Error { why: "the gain map has an offset that isn't possible" } }
+    }
+}
+
+/// Reads bytes with the high one first
+struct Source { x: view [u8], at: u64, end: u64 }
+fn Source.get(mut b: Source, n: u64) -> u32 fails { Error } {
+    if b.end - b.at < n { fail Error { why: "the metadata of the gain map is cut short" } }
+    let v: u32 = 0
+    for i in 0..n { v = v << 8 | b.x[b.at + i].to_u32() }
+    b.at += n
+    v
+}
+/// A fraction of two numbers, the upper one with a sign if `signed`
+fn Source.fraction(mut b: Source, signed: bool) -> f32 fails { Error } {
+    let n = b.get(4)?
+    let d = b.get(4)?
+    if d == 0 { fail Error { why: "the metadata of the gain map divides by zero" } }
+    ((if signed { n.cast_signed().to_f64() } else { n.to_f64() }) / d.to_f64()).to_f32()
+}
+/// Reads ISO 21496-1 metadata, as `blood_avif.GainMap.metadata` and JPEG files have it: two version numbers, flags and fractions
+pub fn parse_iso(x: [u8]) -> Metadata fails { Error } {
+    let b = Source { x, at: 0, end: x.len() }
+    // the version that a reader needs to know, and the one of the writer, which only adds things that can be skipped
+    if b.get(2)? != 0 { fail Error { why: "the gain map has a version that isn't known here" } }
+    b.get(2)?
+    let flags = b.get(1)?
+    let m = Metadata.new()
+    m.in_base_space = flags & 0x40 != 0
+    m.base_headroom = b.fraction(false)?
+    m.alternate_headroom = b.fraction(false)?
+    let channels = if flags & 0x80 != 0 { 3u64 } else { 1u64 }
+    for i in 0..channels {
+        m.min[i] = b.fraction(true)?
+        m.max[i] = b.fraction(true)?
+        m.gamma[i] = b.fraction(false)?
+        m.base_offset[i] = b.fraction(true)?
+        m.alternate_offset[i] = b.fraction(true)?
+    }
+    for i in channels..3 { m.min[i] = m.min[0]; m.max[i] = m.max[0]; m.gamma[i] = m.gamma[0]; m.base_offset[i] = m.base_offset[0]; m.alternate_offset[i] = m.alternate_offset[0] }
+    m.check()?
+    m
+}
+fn push_be(mut o: Vec<u8>, v: u32, n: u32) { for i in 0..n { o.push(((v >> ((n - 1 - i) * 8)) & 255).to_u8()) } }
+/// The fraction with the smallest power of two below it that holds the value, or the closest one
+fn push_fraction(mut o: Vec<u8>, v: f32) {
+    let d: u32 = 1
+    let x = std.f64.clamp(v.to_f64(), -2147483647.0, 2147483647.0)
+    while d < 0x40000000 && std.f64.floor(x) != x && std.f64.abs(x) < 1073741823.0 { x = x * 2.0; d = d * 2 }
+    push_be(mut o, std.f64.floor(x + 0.5).to_i32().cast_unsigned(), 4)
+    push_be(mut o, d, 4)
+}
+/// Writes ISO 21496-1 metadata, the way back of `parse_iso`
+@inline(never)
+pub fn Metadata.to_iso(m: Metadata) -> Vec<u8> fails { Error } {
+    m.check()?
+    if m.kind != .Logarithmic { fail Error { why: "a gain map in Apple's older form can't be written as ISO 21496-1" } }
+    let o: Vec<u8> = [0, 0, 0, 0]
+    let gray = m.is_gray()
+    o.push((if gray { 0u8 } else { 0x80u8 }) | (if m.in_base_space { 0x40u8 } else { 0u8 }))
+    push_fraction(mut o, m.base_headroom)
+    push_fraction(mut o, m.alternate_headroom)
+    for i in 0..if gray { 1u64 } else { 3u64 } { for v in [m.min[i], m.max[i], m.gamma[i], m.base_offset[i], m.alternate_offset[i]] { push_fraction(mut o, v) } }
+    o
+}
+
+/// Namespace of the gain map properties in XMP
+const HDRGM: str = "http://ns.adobe.com/hdr-gain-map/1.0/"
+fn is_space(c: u8) -> bool { c == 32u8 || (c >= 9u8 && c <= 13u8) }
+fn is_name(c: u8) -> bool { (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 46u8 || c == 95u8 || c == 58u8 || c >= 128u8 }
+/// Where `what` is in `x` from `at` on, or the end
+@inline(never)
+fn index_of(x: [u8], what: [u8], at: u64) -> u64 {
+    if what.len() == 0 || x.len() < what.len() { return x.len() }
+    let i = at
+    while i <= x.len() - what.len() {
+        if x[i] == what[0] && x[i..i + what.len()] == what { return i }
+        i += 1
+    }
+    x.len()
+}
+/// The same for one byte
+@inline(never)
+fn index_of_byte(x: [u8], what: u8, at: u64) -> u64 { let i = at; while i < x.len() && x[i] != what { i += 1 }; i }
+/// The prefix that a packet has for a namespace, with its colon. Nothing if it doesn't use it
+@inline(never)
+fn prefix_of(x: [u8], space: str) -> Option<Vec<u8>> {
+    let name = std.bytes.of_str(space)
+    let at = index_of(x, name[..], 0)
+    while at < x.len() {
+        let end = at + name.len()
+        // xmlns:prefix="name"
+        if at > 1 && end < x.len() && (x[at - 1] == 34u8 || x[at - 1] == 39u8) && x[end] == x[at - 1] {
+            let i = at - 1
+            while i > 0 && is_space(x[i - 1]) { i -= 1 }
+            if i > 0 && x[i - 1] == 61u8 {
+                i -= 1
+                while i > 0 && is_space(x[i - 1]) { i -= 1 }
+                let to = i
+                while i > 0 && is_name(x[i - 1]) { i -= 1 }
+                let n = x[i..to]
+                let xmlns = std.bytes.of_str("xmlns:")
+                if n.len() > 6 && n[..6] == xmlns[..] { let p = n[6..].to_vec(); p.push(58u8); return .Some(p) }
+            }
+        }
+        at = index_of(x, name[..], end)
+    }
+    .None
+}
+/// The values of a property: an attribute, an element with text, or an element with a list
+@inline(never)
+fn property(x: [u8], prefix: [u8], name: str) -> Vec<Vec<u8>> {
+    let full = prefix.to_vec()
+    full.push_bytes(std.bytes.of_str(name)[..])
+    let at = index_of(x, full[..], 0)
+    while at < x.len() {
+        let end = at + full.len()
+        if at > 0 && end < x.len() && !is_name(x[end]) {
+            if x[at - 1] == 60u8 {
+                let from = index_of_byte(x, 62, end)
+                if from == x.len() || x[from - 1] == 47u8 { return [] }
+                let close: Vec<u8> = [60, 47]
+                close.push_bytes(full[..])
+                let to = index_of(x, close[..], from)
+                if to == x.len() { return [] }
+                return texts(x[from + 1..to])
+            }
+            if is_space(x[at - 1]) {
+                let i = end
+                while i < x.len() && is_space(x[i]) { i += 1 }
+                if i < x.len() && x[i] == 61u8 {
+                    i += 1
+                    while i < x.len() && is_space(x[i]) { i += 1 }
+                    if i < x.len() && (x[i] == 34u8 || x[i] == 39u8) {
+                        let to = index_of_byte(x, x[i], i + 1)
+                        if to < x.len() { return [trimmed(x[i + 1..to]).to_vec()] }
+                    }
+                }
+            }
+        }
+        at = index_of(x, full[..], end)
+    }
+    []
+}
+fn is_text(x: [u8], s: str) -> bool { let b = std.bytes.of_str(s); x == b[..] }
+fn trimmed(x: [u8]) -> [u8] from { x } {
+    let (a, b) = (0u64, x.len())
+    while a < b && is_space(x[a]) { a += 1 }
+    while b > a && is_space(x[b - 1]) { b -= 1 }
+    x[a..b]
+}
+/// What is between the tags of a piece of XML
+fn texts(x: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < x.len() && out.len() < 16 {
+        let end = index_of_byte(x, 60, at)
+        let t = trimmed(x[at..end])
+        if t.len() > 0 { out.push(t.to_vec()) }
+        if end == x.len() { break }
+        at = index_of_byte(x, 62, end) + 1
+    }
+    out
+}
+/// A decimal number, which can have a sign and an exponent. The one of std takes more room than the rest of this package
+@inline(never)
+fn number_of(x: [u8]) -> f32 fails { Error } {
+    let (at, below, digits, v, place) = (0u64, false, 0u64, 0.0f64, 0i64)
+    if x.len() > 0 && (x[0] == 45u8 || x[0] == 43u8) { at = 1 }
+    while at < x.len() && digits < 64 {
+        let c = x[at]
+        if c >= 48u8 && c <= 57u8 { v = v * 10.0 + (c - 48u8).to_f64(); digits += 1; if below { place -= 1 } } else if c == 46u8 && !below { below = true } else { break }
+        at += 1
+    }
+    if digits > 0 && at < x.len() && (x[at] == 101u8 || x[at] == 69u8) {
+        at += 1
+        let down = at < x.len() && x[at] == 45u8
+        if at < x.len() && (x[at] == 45u8 || x[at] == 43u8) { at += 1 }
+        let (e, from) = (0i64, at)
+        while at < x.len() && x[at] >= 48u8 && x[at] <= 57u8 && e < 100 { e = e * 10 + (x[at] - 48u8).to_i64(); at += 1 }
+        if at == from { digits = 0 }
+        place += if down { 0 - e } else { e }
+    }
+    while place > 0 && v < 1000000.0 && v > 0.0 { v = v * 10.0; place -= 1 }
+    let by: f64 = 1.0
+    while place < 0 && by < 1e100 { by = by * 10.0; place += 1 }
+    v = v / by
+    if digits == 0 || at != x.len() || place > 0 && v > 0.0 || v >= 1000000.0 { fail Error { why: "the gain map has a value that isn't a number" } }
+    (if x[0] == 45u8 { 0.0 - v } else { v }).to_f32()
+}
+/// One number for all channels or one for each, or `other` if the property isn't there
+@inline(never)
+fn numbers_of(x: [u8], p: [u8], name: str, other: Option<f32>) -> [f32; 3] fails { Error } {
+    let v = property(x, p, name)
+    if v.len() == 0 { if other is .Some(o) { return [o, o, o] }; fail Error { why: "the XMP of the gain map lacks a value that it needs" } }
+    if v.len() == 1 { let n = number_of(v[0][..])?; return [n, n, n] }
+    if v.len() != 3 { fail Error { why: "the XMP of the gain map has a damaged value" } }
+    [number_of(v[0][..])?, number_of(v[1][..])?, number_of(v[2][..])?]
+}
+/// Reads the properties of Adobe's gain map specification 1.0 and Android's Ultra HDR from an XMP packet. Nothing if it has none
+pub fn parse_xmp(x: [u8]) -> Option<Metadata> fails { Error } {
+    let .Some(p) = prefix_of(x, HDRGM) else { return .None }
+    let version = property(x, p[..], "Version")
+    if version.len() == 0 { fail Error { why: "the XMP of the gain map has no Version" } }
+    if !is_text(version[0][..], "1.0") { fail Error { why: "the gain map has a version that isn't known here" } }
+    // the first image of a file only has the version
+    if property(x, p[..], "GainMapMax").len() == 0 && property(x, p[..], "HDRCapacityMax").len() == 0 { return .None }
+    let m = Metadata.new()
+    m.min = numbers_of(x, p[..], "GainMapMin", .Some(0.0))?
+    m.max = numbers_of(x, p[..], "GainMapMax", .None)?
+    m.gamma = numbers_of(x, p[..], "Gamma", .Some(1.0))?
+    let sdr = numbers_of(x, p[..], "OffsetSDR", .Some(0.015625))?
+    let hdr = numbers_of(x, p[..], "OffsetHDR", .Some(0.015625))?
+    for i in 0..3u64 { if sdr[i] < 0.0 || hdr[i] < 0.0 { fail Error { why: "the gain map has an offset that isn't possible" } } }
+    let low = numbers_of(x, p[..], "HDRCapacityMin", .Some(0.0))?[0]
+    let high = numbers_of(x, p[..], "HDRCapacityMax", .None)?[0]
+    if !(high > low) { fail Error { why: "the gain map has a headroom that isn't possible" } }
+    let base = property(x, p[..], "BaseRenditionIsHDR")
+    let from_hdr = base.len() > 0 && (is_text(base[0][..], "True") || is_text(base[0][..], "true"))
+    if base.len() > 0 && !from_hdr && !is_text(base[0][..], "False") && !is_text(base[0][..], "false") { fail Error { why: "the XMP of the gain map has a damaged BaseRenditionIsHDR" } }
+    m.base_headroom = if from_hdr { high } else { low }
+    m.alternate_headroom = if from_hdr { low } else { high }
+    m.base_offset = if from_hdr { hdr } else { sdr }
+    m.alternate_offset = if from_hdr { sdr } else { hdr }
+    m.check()?
+    .Some(m)
+}
+/// A number as XMP wants it, without an exponent
+@inline(never)
+fn push_decimal(mut o: str, v: f32) {
+    let n = std.f64.floor(std.f64.abs(v.to_f64()) * 10000000.0 + 0.5).to_u64()
+    if v < 0.0 && n > 0 { o.push("-") }
+    std.text.push_u64(mut o, n / 10000000)
+    let rest = n % 10000000
+    if rest == 0 { return }
+    o.push(".")
+    let by: u64 = 1000000
+    while rest > 0 { std.text.push_u64(mut o, rest / by); rest = rest % by; by = by / 10 }
+}
+/// The `rdf:Description` for the XMP of the gain map's image. It can only say that the gain is for the primaries of the base image
+@inline(never)
+fn Metadata.to_xmp(m: Metadata) -> str fails { Error } {
+    m.check()?
+    let hdr = m.has_hdr_base()
+    let (low, high) = if hdr { (m.alternate_headroom, m.base_headroom) } else { (m.base_headroom, m.alternate_headroom) }
+    if m.kind != .Logarithmic || !m.in_base_space || !(high > low) { fail Error { why: "XMP can't hold this metadata" } }
+    let o = "<rdf:Description rdf:about=\"\" xmlns:hdrgm=\"$HDRGM\" hdrgm:Version=\"1.0\" hdrgm:BaseRenditionIsHDR=\"${if hdr { "True" } else { "False" }}\" hdrgm:HDRCapacityMin=\""
+    push_decimal(mut o, low)
+    o.push("\" hdrgm:HDRCapacityMax=\"")
+    push_decimal(mut o, high)
+    o.push("\"")
+    let names = ["GainMapMin", "GainMapMax", "Gamma", "OffsetSDR", "OffsetHDR"]
+    let values = [m.min, m.max, m.gamma, if hdr { m.alternate_offset } else { m.base_offset }, if hdr { m.base_offset } else { m.alternate_offset }]
+    for i in 0..5u64 { for v in values[i] { if i > 2 && v < 0.0 { fail Error { why: "XMP can't hold this metadata" } } } }
+    for i in 0..5u64 { if is_same(values[i]) { o.push(" hdrgm:"); o.push(names[i]); o.push("=\""); push_decimal(mut o, values[i][0]); o.push("\"") } }
+    o.push(">")
+    for i in 0..5u64 {
+        if is_same(values[i]) { continue }
+        o.push("<hdrgm:")
+        o.push(names[i])
+        o.push("><rdf:Seq>")
+        for v in values[i] { o.push("<rdf:li>"); push_decimal(mut o, v); o.push("</rdf:li>") }
+        o.push("</rdf:Seq></hdrgm:")
+        o.push(names[i])
+        o.push(">")
+    }
+    o.push("</rdf:Description>")
+    o
+}

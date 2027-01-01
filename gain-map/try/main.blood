@@ -1,0 +1,113 @@
+/// Gain maps of JPEG and AVIF files: blood run blood_gain_map.try.main -- info|split|join|apply|hdr|make ...
+namespace blood_gain_map.try
+
+const HELP: str = """
+info <file>                                          what the gain map says
+split <file.jpg> <gain map.jpg>                      the JPEG with the gain map
+join <base.jpg> <gain map.jpg> <file with one> <out.jpg>   joins two images, with the metadata of a third file
+apply <file.avif> <out> [headroom]                   the HDR image as raw half floats
+hdr <file.jpg> <base> <width> <height> <map> <width> <height> <out> [headroom]   the same for a JPEG, whose images are already decoded: linear half floats, and bytes, both R G B A
+make <sdr> <hdr> <width> <height> <out.avif> [scale] [color] [hdrbase]   an AVIF file from raw half floats
+makejpeg <sdr> <hdr> <width> <height> <map> <metadata> [color] [hdrbase]   a quarter of the size as bytes, R G B A, and its metadata
+time <width> <height> <rounds>                       how long applying takes
+joiniso <base.jpg> <gain map.jpg> <metadata> <out.jpg>   joins two images
+"""
+fn main() -> u8 needs { std.sys.Host } {
+    let a = std.os.args()
+    if a.len() < 2 { std.sys.Stdio.eprintln(HELP); return 2 }
+    provide { std.tasks.PoolTasks } {
+        try { run(a)?; 0u8 } catch {
+            blood_gain_map.Error { why } => { std.sys.Stdio.eprintln("${a[1]}: $why"); 1u8 }
+            blood_avif.Error { why } => { std.sys.Stdio.eprintln("${a[1]}: $why"); 1u8 }
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("${a[1]}: can't be read or written"); 2u8 }
+        }
+    }
+}
+fn number(a: Vec<str>, i: u64) -> u32 { if i < a.len() { (std.num.parse_u64(a[i]) ?? 0).to_u32() } else { 0 } }
+fn headroom(a: Vec<str>, i: u64) -> f32 { if i < a.len() { (std.num.parse_f64(a[i]) ?? 0.0).to_f32() } else { 1000000.0 } }
+fn halves(x: [u8]) -> Vec<u16> { let o = Vec.with_capacity(x.len() / 2); for i in 0..x.len() / 2 { o.push(std.bytes.load_u16_le(x, i * 2)) }; o }
+fn bytes(x: [u16]) -> Vec<u8> { let o = Vec.with_capacity(x.len() * 2); for v in x { o.push((v & 255).to_u8()); o.push((v >> 8).to_u8()) }; o }
+fn list(v: [f32; 3]) -> str { "${v[0]} ${v[1]} ${v[2]}" }
+fn show(m: blood_gain_map.Metadata) -> str {
+    "headroom ${m.base_headroom} to ${m.alternate_headroom}, min ${list(m.min)}, max ${list(m.max)}, gamma ${list(m.gamma)}, offsets ${list(m.base_offset)} and ${list(m.alternate_offset)}, in the space of the ${if m.in_base_space { "base" } else { "alternate" }} image"
+}
+fn metadata_of(b: [u8]) -> blood_gain_map.Metadata needs { std.tasks.Tasks } fails { blood_gain_map.Error, blood_avif.Error } {
+    if blood_avif.is_avif(b) { let f = blood_avif.File.open(b)?; if f.gain_map()? is .Some(g) { return blood_gain_map.parse_iso(g.metadata)? } }
+    if blood_gain_map.find_in_jpeg(b)? is .Some(g) { return g.metadata }
+    fail blood_gain_map.Error { why: "no gain map" }
+}
+fn run(a: Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { blood_gain_map.Error, blood_avif.Error, std.sys.IoError } {
+    if a[0] == "time" {
+        // fastest of several, in microseconds: the same primaries, others, and with a gamma
+        let (w, h) = (number(a, 1), number(a, 2))
+        let (px, map): (Vec<u16>, Vec<u8>) = (Vec.with_capacity(w.to_u64() * h.to_u64() * 4), [])
+        for i in 0..w.to_u64() * h.to_u64() * 4 { px.push((0x3000 + i * 7 % 3000).to_u16()) }
+        for i in 0..(w / 4 * (h / 4)).to_u64() * 3 { map.push((i * 11 % 256).to_u8()) }
+        let m = blood_gain_map.Metadata.new()
+        m.alternate_headroom = 2.0
+        m.max = [2.0, 2.0, 2.0]
+        for kind in 0..3u64 {
+            if kind == 2 { m.gamma = [1.5, 1.5, 1.5] }
+            let best: u64 = 1000000000000
+            for _ in 0..number(a, 3) {
+                let t = std.perf.now_ns()
+                blood_gain_map.apply_to_rows(mut px[..], 0, w, h, blood_gain_map.Map.from_bytes(map, w / 4, h / 4, 3), m, blood_gain_map.Options { to_srgb: if kind == 1 { blood_avif.matrix_to_srgb(9) } else { .None } })?
+                best = std.num.min(best, std.perf.now_ns() - t)
+            }
+            std.sys.Stdio.eprintln("${best / 1000} us")
+        }
+        return
+    }
+    let b = std.sys.Fs.read(a[1])?
+    if a[0] == "info" {
+        if blood_avif.is_avif(b) {
+            let f = blood_avif.File.open(b)?
+            let .Some(g) = f.gain_map()? else { std.sys.Stdio.eprintln("no gain map"); return }
+            let (most, mean) = g.light ?? (0u32, 0u32)
+            std.sys.Stdio.eprintln("${g.image.width}x${g.image.height}, ${g.image.depth} bits, other rendition ${g.primaries}/${g.transfer}/${g.matrix}, ${g.depth} bits, light $most $mean, preferred ${g.preferred}\n${show(blood_gain_map.parse_iso(g.metadata)?)}")
+        } else {
+            let .Some(g) = blood_gain_map.find_in_jpeg(b)? else { std.sys.Stdio.eprintln("no gain map"); return }
+            std.sys.Stdio.eprintln("${match g.form { .Iso => "ISO", .Xmp => "XMP", .Apple => "Apple" }}, bytes ${g.start} to ${g.end}\n${show(g.metadata)}")
+        }
+    } else if a[0] == "split" && a.len() > 2 {
+        let .Some(g) = blood_gain_map.find_in_jpeg(b)? else { fail blood_gain_map.Error { why: "no gain map" } }
+        std.sys.Fs.write(a[2], b[g.start..g.end].to_vec())?
+    } else if a[0] == "join" && a.len() > 4 {
+        let (map, other) = (std.sys.Fs.read(a[2])?, std.sys.Fs.read(a[3])?)
+        std.sys.Fs.write(a[4], blood_gain_map.write_jpeg(b, map, metadata_of(other)?)?)?
+    } else if a[0] == "apply" && a.len() > 2 {
+        let f = blood_avif.File.open(b)?
+        let .Some(g) = f.gain_map()? else { fail blood_gain_map.Error { why: "no gain map" } }
+        let m = blood_gain_map.parse_iso(g.metadata)?
+        let (px, map) = (f.decode_f16()?, g.image.decode_f16()?)
+        let t = std.perf.now_ns()
+        let o = blood_gain_map.apply(px, f.width.to_u32(), f.height.to_u32(), blood_gain_map.Map.from_f16(map, g.image.width.to_u32(), g.image.height.to_u32(), 4), m, blood_gain_map.Options { headroom: headroom(a, 3), to_srgb: blood_avif.matrix_to_srgb(if m.in_base_space { f.primaries } else { g.primaries }) })?
+        std.sys.Stdio.eprintln("${(std.perf.now_ns() - t) / 1000} us")
+        std.sys.Fs.write(a[2], bytes(o))?
+    } else if a[0] == "hdr" && a.len() > 8 {
+        let .Some(g) = blood_gain_map.find_in_jpeg(b)? else { fail blood_gain_map.Error { why: "no gain map" } }
+        let (px, map) = (halves(std.sys.Fs.read(a[2])?), std.sys.Fs.read(a[5])?)
+        std.sys.Fs.write(a[8], bytes(blood_gain_map.apply(px, number(a, 3), number(a, 4), blood_gain_map.Map.from_bytes(map, number(a, 6), number(a, 7), 4), g.metadata, blood_gain_map.Options { headroom: headroom(a, 9) })?))?
+    } else if a[0] == "make" && a.len() > 5 {
+        let (sdr, hdr, w, h) = (halves(b), halves(std.sys.Fs.read(a[2])?), number(a, 3), number(a, 4))
+        let (wide, color) = (a.contains("hdrbase"), a.contains("color"))
+        let g = blood_gain_map.make_gain_map(sdr, hdr, w, h, blood_gain_map.MakeOptions { scale: if a.len() > 6 { number(a, 6) } else { 4 }, colored: color, hdr_base: wide, to_srgb: blood_avif.matrix_to_srgb(9), in_base_space: wide })?
+        let how = blood_avif.Options.new()
+        how.quality = 90; how.full_chroma = true; how.primaries = 2; how.transfer = 2
+        let map = blood_avif.encode_rgba8(g.pixels, g.width, g.height, how)?
+        let plain = blood_avif.Options.new()
+        plain.quality = 95; plain.full_chroma = true
+        let bright = blood_avif.Options.hdr()
+        bright.quality = 95; bright.full_chroma = true
+        let base = if wide { blood_avif.encode_f16(hdr, w, h, bright)? } else { blood_avif.encode_f16(sdr, w, h, plain)? }
+        let other = if wide { blood_avif.Rendition { primaries: 1, transfer: 13, matrix: 6, depth: 8, light: .None } } else { blood_avif.Rendition.hdr() }
+        std.sys.Fs.write(a[5], blood_avif.add_gain_map(base, map, g.metadata.to_iso()?, other)?)?
+    } else if a[0] == "makejpeg" && a.len() > 6 {
+        // the gain map's pixels and the metadata as ISO 21496-1, to encode them elsewhere
+        let g = blood_gain_map.make_gain_map(halves(b), halves(std.sys.Fs.read(a[2])?), number(a, 3), number(a, 4), blood_gain_map.MakeOptions { colored: a.contains("color"), hdr_base: a.contains("hdrbase") })?
+        std.sys.Fs.write(a[5], g.pixels)?
+        std.sys.Fs.write(a[6], g.metadata.to_iso()?)?
+    } else if a[0] == "joiniso" && a.len() > 4 {
+        std.sys.Fs.write(a[4], blood_gain_map.write_jpeg(b, std.sys.Fs.read(a[2])?, blood_gain_map.parse_iso(std.sys.Fs.read(a[3])?)?)?)?
+    } else { std.sys.Stdio.eprintln(HELP) }
+}

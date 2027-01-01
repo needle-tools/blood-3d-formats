@@ -1,0 +1,65 @@
+namespace blood_gain_map.cabi
+
+// Metadata is 19 numbers here: the headroom of the base and of the alternate image; min, max, gamma, offset of the base and offset of the alternate image, each for R, G and B;
+// 1 if the gain is for the primaries of the base image; 1 for Apple's older form. See `blood_gain_map.Metadata`.
+
+fn put(mut out: [f32], at: u64, v: [f32; 3]) { for i in 0..3u64 { out[at + i] = v[i] } }
+fn take(v: [f32], at: u64) -> [f32; 3] { [v[at], v[at + 1], v[at + 2]] }
+fn give(m: blood_gain_map.Metadata, mut out: [f32]) -> bool {
+    if out.len() < 19 { return false }
+    out[0] = m.base_headroom
+    out[1] = m.alternate_headroom
+    put(mut out, 2, m.min); put(mut out, 5, m.max); put(mut out, 8, m.gamma); put(mut out, 11, m.base_offset); put(mut out, 14, m.alternate_offset)
+    out[17] = if m.in_base_space { 1.0 } else { 0.0 }
+    out[18] = if m.kind == .Apple { 1.0 } else { 0.0 }
+    true
+}
+fn metadata_of(v: [f32]) -> blood_gain_map.Metadata fails { blood_gain_map.Error } {
+    if v.len() < 19 { fail blood_gain_map.Error { why: "the metadata is cut short" } }
+    blood_gain_map.Metadata { base_headroom: v[0], alternate_headroom: v[1], min: take(v, 2), max: take(v, 5), gamma: take(v, 8), base_offset: take(v, 11), alternate_offset: take(v, 14), in_base_space: v[17] != 0.0, kind: if v[18] != 0.0 { .Apple } else { .Logarithmic } }
+}
+/// Nine numbers, or nothing if there are fewer
+fn matrix_of(v: [f32]) -> Option<[f32; 9]> { if v.len() < 9 { return .None }; let m = [0.0f32; 9]; for i in 0..9u64 { m[i] = v[i] }; .Some(m) }
+
+/// Finds the gain map of a JPEG file. `place` gets where its JPEG starts and ends, and where the metadata came from: 0 ISO 21496-1, 1 XMP, 2 Apple. 1 if there is one that can be used, else 0
+@export("gain_map_find_in_jpeg")
+pub fn find(src: [u8], used_bytes: u32, mut place: [u32], mut metadata: [f32]) -> u32 {
+    try {
+        let .Some(g) = blood_gain_map.find_in_jpeg(src[..std.num.min(used_bytes.to_u64(), src.len())])? else { return 0 }
+        if place.len() < 3 || g.end > 0xffffffff || !give(g.metadata, mut metadata) { return 0 }
+        place[0] = g.start.to_u32()
+        place[1] = g.end.to_u32()
+        place[2] = match g.form { .Iso => 0, .Xmp => 1, .Apple => 2 }
+        1
+    } catch { _ => 0 }
+}
+/// Reads ISO 21496-1 metadata, like that of `avif_gain_map`. 1 if it worked
+@export("gain_map_parse_iso")
+pub fn parse(src: [u8], used_bytes: u32, mut metadata: [f32]) -> u32 {
+    try { if give(blood_gain_map.parse_iso(src[..std.num.min(used_bytes.to_u64(), src.len())])?, mut metadata) { 1 } else { 0 } } catch { _ => 0 }
+}
+/// The numbers for a shader, for a display with this headroom in stops: weight; min, max, 1 / gamma, offset of the base and of the alternate image, each for R, G and B; 1 for Apple's older form.
+/// The formula is in gain-map/apply.blood. 1 if it worked
+@export("gain_map_weights")
+pub fn weights(metadata: [f32], headroom: f32, mut out: [f32]) -> u32 {
+    try {
+        let m = metadata_of(metadata)?
+        m.check()?
+        if out.len() < 17 { return 0 }
+        let n = m.weights(headroom)
+        out[0] = n.weight
+        put(mut out, 1, n.min); put(mut out, 4, n.max); put(mut out, 7, n.one_over_gamma); put(mut out, 10, n.base_offset); put(mut out, 13, n.alternate_offset)
+        out[16] = if n.kind == .Apple { 1.0 } else { 0.0 }
+        1
+    } catch { _ => 0 }
+}
+/// Applies a gain map to `pixels` in place: linear half floats with the primaries of sRGB, R G B A. They are whole rows of the image from `first` on, so that workers can share them.
+/// The gain map has `channels` for each pixel, in `bytes`, or in `halves` if there are no bytes. `to_srgb` is empty or has 9 numbers. 1 if it worked
+@export("gain_map_apply")
+pub fn apply(mut pixels: [u16], first: u32, width: u32, height: u32, bytes: [u8], halves: [u16], map_width: u32, map_height: u32, channels: u32, metadata: [f32], headroom: f32, to_srgb: [f32]) -> u32 {
+    try {
+        let map = if bytes.len() > 0 { blood_gain_map.Map.from_bytes(bytes, map_width, map_height, channels) } else { blood_gain_map.Map.from_f16(halves, map_width, map_height, channels) }
+        blood_gain_map.apply_to_rows(mut pixels, first, width, height, map, metadata_of(metadata)?, blood_gain_map.Options { headroom, to_srgb: matrix_of(to_srgb) })?
+        1
+    } catch { _ => 0 }
+}

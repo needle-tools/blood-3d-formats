@@ -1,0 +1,170 @@
+namespace blood_gain_map
+
+// Applies a gain map. For each pixel, with the numbers of `Weights` and g between 0 and 1 from the gain map, interpolated between its pixels:
+//
+//   stops  = min + (max - min) * pow(g, one_over_gamma)
+//   result = (base + base_offset) * exp2(stops * weight) - alternate_offset
+//
+// and in Apple's older form:
+//
+//   result = base * (1 + pow(g, one_over_gamma) * weight)
+//
+// Colors are linear, and have the primaries of the base or the alternate image, as `in_base_space` says. The middle of the first pixel of the gain map is
+// not that of the image, but both images have the same edges. That is what a GPU does with a texture that is filtered linearly and clamped to its edge.
+
+/// The pixels of a gain map, the top row first. It borrows them
+pub struct Map { priv bytes: Option<view [u8]>, priv halves: Option<view [u16]>, priv size: u64, priv width: u64, priv height: u64, priv channels: u64 }
+/// Bytes with `channels` for each pixel: 1, 3, or 4, whose last one isn't used
+pub fn Map.from_bytes(px: [u8], width: u32, height: u32, channels: u32) -> Map from { px } { Map { bytes: .Some(px), halves: .None, size: px.len(), width: width.to_u64(), height: height.to_u64(), channels: channels.to_u64() } }
+/// The same with half floats from 0 to 1, like those of `blood_avif.GainMap.image.decode_f16()`
+pub fn Map.from_f16(px: [u16], width: u32, height: u32, channels: u32) -> Map from { px } { Map { bytes: .None, halves: .Some(px), size: px.len(), width: width.to_u64(), height: height.to_u64(), channels: channels.to_u64() } }
+
+pub struct Options {
+    /// Headroom of the display in stops: 0 for an SDR display, 2 if it gets four times as bright as SDR white. By default, the image is as bright as it can be
+    headroom: f32 = 1000000.0
+    /// From linear colors in the space that the gain is for to linear sRGB, a row after the other. That space has the primaries of the base image if `in_base_space` is set,
+    /// and of the alternate image otherwise. Nothing if they are those of sRGB
+    to_srgb: Option<[f32; 9]> = .None
+}
+
+/// The numbers in the formula, for a shader
+@derive(Copy)
+pub struct Weights {
+    /// How much of the gain is used. 0 if the base image is right as it is: then it doesn't even get the offsets. Below 0 if the gain map leads from HDR to SDR
+    weight: f32
+    min: [f32; 3], max: [f32; 3], one_over_gamma: [f32; 3], base_offset: [f32; 3], alternate_offset: [f32; 3]
+    kind: Kind
+}
+/// What a display with this headroom in stops needs
+pub fn Metadata.weights(m: Metadata, headroom: f32) -> Weights {
+    // this also turns what is no number into 0
+    let h = if headroom > 0.0 { headroom } else { 0.0 }
+    let (low, high) = (std.f32.min(m.base_headroom, m.alternate_headroom), std.f32.max(m.base_headroom, m.alternate_headroom))
+    let part = if h >= high { 1.0 } else if h <= low { 0.0 } else { (h - low) / (high - low) }
+    let weight = if high == low { 0.0 } else if m.kind == .Apple { std.f32.exp2(std.f32.min(h, m.alternate_headroom)) - 1.0 } else if m.has_hdr_base() { part - 1.0 } else { part }
+    Weights { weight, min: m.min, max: m.max, one_over_gamma: [1.0 / m.gamma[0], 1.0 / m.gamma[1], 1.0 / m.gamma[2]], base_offset: m.base_offset, alternate_offset: m.alternate_offset, kind: m.kind }
+}
+
+/// Larger images are refused
+pub const MAX_PIXELS: u64 = 0x10000000
+
+/// Makes the image that a gain map leads to. `base` is the base image as half floats, R G B A, the top row first: linear with the primaries of sRGB, 1 is SDR white, and values outside
+/// of 0 to 1 are fine. So is the result
+pub fn apply(base: [u16], width: u32, height: u32, map: Map, metadata: Metadata, options: Options) -> Vec<u16> fails { Error } {
+    if width.to_u64() * height.to_u64() > MAX_PIXELS || base.len() != width.to_u64() * height.to_u64() * 4 { fail Error { why: "the base image has another size than it says" } }
+    let out = base.to_vec()
+    apply_to_rows(mut out[..], 0, width, height, map, metadata, options)?
+    out
+}
+/// Like `apply`, but it changes the pixels in place, and only needs the rows from `first` on that are in `rows`. So several threads can share the work
+pub fn apply_to_rows(mut rows: [u16], first: u32, width: u32, height: u32, map: Map, metadata: Metadata, options: Options) -> () fails { Error } {
+    let (w, h, y0) = (width.to_u64(), height.to_u64(), first.to_u64())
+    let line = w * 4
+    if w == 0 || h == 0 || w * h > MAX_PIXELS || rows.len() % line != 0 || y0 + rows.len() / line > h { fail Error { why: "the base image has another size than it says" } }
+    if map.width == 0 || map.height == 0 || map.width * map.height > MAX_PIXELS || (map.channels != 1 && map.channels != 3 && map.channels != 4) || map.size != map.width * map.height * map.channels { fail Error { why: "the gain map has another size than it says" } }
+    metadata.check()?
+    let there: Option<([f32; 9], [f32; 9])> = if options.to_srgb is .Some(m) { .Some((invert(m)?, m)) } else { .None }
+    let n = metadata.weights(options.headroom)
+    if n.weight == 0.0 { return }
+    let c = Calc.new(n, there)
+    // where a pixel of the image is in the gain map: the pixel to its left, and how far it is on the way to the next one
+    let (left, part): (Vec<u32>, Vec<f32>) = (Vec.with_capacity(w), Vec.with_capacity(w))
+    for x in 0..w { let (a, t) = place(x, w, map.width); left.push(a.to_u32()); part.push(t) }
+    // two rows of the gain map with the width of the image
+    let whole = (line + 7) & ~7u64
+    let (near, far_): (Vec<f32>, Vec<f32>) = (Vec.filled(whole, 0.0f32), Vec.filled(whole, 0.0f32))
+    let (has_near, has_far) = (map.height, map.height)
+    let source: Vec<f32> = Vec.filled(map.width * 4, 0.0f32)
+    let px: Vec<u16> = Vec.filled(whole, 0u16)
+    for k in 0..rows.len() / line {
+        let (a, t) = place(y0 + k, h, map.height)
+        let b = std.num.min(a + 1, map.height - 1)
+        if a != has_near {
+            if a == has_far { let old = move near; near = move far_; far_ = move old; has_far = has_near } else { map.stretch(a, left[..], part[..], mut source, mut near[..]) }
+            has_near = a
+        }
+        if t > 0.0 && b != has_far { map.stretch(b, left[..], part[..], mut source, mut far_[..]); has_far = b }
+        let _ = std.slice.copy_from(mut px[..line], rows[k * line..(k + 1) * line])
+        if t > 0.0 { c.row(mut px[..], near[..], far_[..], t) } else { c.row(mut px[..], near[..], near[..], 0.0) }
+        let _ = std.slice.copy_from(mut rows[k * line..(k + 1) * line], px[..line])
+    }
+}
+/// The pixel before the middle of pixel `i` of `n`, in an image of `size`, and how far it is to the next one. Beyond the middle of the outer pixels, these go on
+fn place(i: u64, n: u64, size: u64) -> (u64, f32) {
+    // in units of half a pixel of the larger image, so that it's exact
+    let twice = (2 * i + 1) * size
+    if twice <= n { return (0, 0.0) }
+    let (a, rest) = ((twice - n) / (2 * n), (twice - n) % (2 * n))
+    if a >= size - 1 { return (size - 1, 0.0) }
+    (a, rest.to_f32() / (2 * n).to_f32())
+}
+/// A row of the gain map as R G B 0, as wide as the image
+@overflow(wrap)
+fn Map.stretch(m: Map, y: u64, left: [u32], part: [f32], mut source: Vec<f32>, mut out: [f32]) {
+    let (start, n) = (y * m.width * m.channels, m.channels)
+    let more = if n == 1 { 0u64 } else { 1u64 }
+    if m.bytes is .Some(px) { for x in 0..m.width { for c in 0..3u64 { source[x * 4 + c] = px[start + x * n + c * more].to_f32() / 255.0 } } }
+    if m.halves is .Some(px) { for x in 0..m.width { for c in 0..3u64 { source[x * 4 + c] = unit_of(px[start + x * n + c * more]) } } }
+    let last = (m.width - 1) * 4
+    for x in 0..left.len() {
+        let a = left[x].to_u64() * 4
+        let p = std.simd.f32x4.load_slice(source[..], a)
+        let q = std.simd.f32x4.load_slice(source[..], std.num.min(a + 4, last))
+        std.simd.f32x4.store_slice(p + (q - p) * std.simd.f32x4.splat(part[x]), mut out, x * 4)
+    }
+}
+/// A half float, kept between 0 and 1
+fn unit_of(h: u16) -> f32 {
+    if h >= 0x3c00 { return if h <= 0x7c00 { 1.0 } else { 0.0 } }
+    let f = h.to_u32() << 13
+    if h < 0x400 { f32.from_bits(f + 0x38800000) - f32.from_bits(0x38800000) } else { f32.from_bits(f + 0x38000000) }
+}
+fn invert(m: [f32; 9]) -> [f32; 9] fails { Error } {
+    let r = [0.0f32; 9]
+    let v = [0.0f64; 9]
+    for i in 0..9u64 { v[i] = m[i].to_f64() }
+    let d = v[0] * (v[4] * v[8] - v[5] * v[7]) - v[1] * (v[3] * v[8] - v[5] * v[6]) + v[2] * (v[3] * v[7] - v[4] * v[6])
+    if !(std.f64.abs(d) > 0.000000001) || !(std.f64.abs(d) < 1000000000.0) { fail Error { why: "the matrix has no inverse" } }
+    for i in 0..3u64 { for j in 0..3u64 {
+        let (a, b, c, e) = ((j + 1) % 3, (j + 2) % 3, (i + 1) % 3, (i + 2) % 3)
+        r[i * 3 + j] = ((v[a * 3 + c] * v[b * 3 + e] - v[a * 3 + e] * v[b * 3 + c]) / d).to_f32()
+    } }
+    r
+}
+
+/// The formula with its numbers for two pixels at a time. Alpha has no gain and no offset
+struct Calc { weight: simd<f32, 8>, min: simd<f32, 8>, by: simd<f32, 8>, power: simd<f32, 8>, curved: bool, apple: bool, before: simd<f32, 8>, after: simd<f32, 8>, there: Option<([f32; 9], [f32; 9])> }
+fn twice(v: [f32; 3]) -> simd<f32, 8> { std.simd.f32x8.from_array([v[0], v[1], v[2], 0.0, v[0], v[1], v[2], 0.0]) }
+fn Calc.new(n: Weights, there: Option<([f32; 9], [f32; 9])>) -> Calc {
+    Calc { weight: all8(n.weight), min: twice(n.min), by: twice([n.max[0] - n.min[0], n.max[1] - n.min[1], n.max[2] - n.min[2]]), power: twice(n.one_over_gamma), curved: !(n.one_over_gamma[0] == 1.0 && is_same(n.one_over_gamma)), apple: n.kind == .Apple, before: twice(n.base_offset), after: twice(n.alternate_offset), there }
+}
+/// Two pixels times a matrix. Alpha stays
+@inline(always)
+fn turn(m: [f32; 9], v: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(v)
+    let r = std.simd.f32x8.from_array([a[0], a[0], a[0], a[3], a[4], a[4], a[4], a[7]])
+    let g = std.simd.f32x8.from_array([a[1], a[1], a[1], 0.0, a[5], a[5], a[5], 0.0])
+    let b = std.simd.f32x8.from_array([a[2], a[2], a[2], 0.0, a[6], a[6], a[6], 0.0])
+    let (p, q, s) = (std.simd.f32x8.from_array([m[0], m[3], m[6], 1.0, m[0], m[3], m[6], 1.0]), twice([m[1], m[4], m[7]]), twice([m[2], m[5], m[8]]))
+    r * p + g * q + b * s
+}
+/// One row: the gain map is `t` on the way from `near` to `far_`
+@overflow(wrap)
+fn Calc.row(c: Calc, mut px: [u16], near: [f32], far_: [f32], t: f32) {
+    let i: u64 = 0
+    while i < px.len() {
+        let a = std.simd.f32x8.load_slice(near, i)
+        let g = a + (std.simd.f32x8.load_slice(far_, i) - a) * all8(t)
+        let v = from_half8(px, i)
+        if c.there is .Some(m) { v = turn(m.0, v) }
+        if c.apple {
+            v = v * (all8(1.0) + pow_8(g, c.power) * c.weight * twice([1.0, 1.0, 1.0]))
+        } else {
+            if c.curved { g = pow_8(g, c.power) }
+            v = (v + c.before) * exp2_8((c.min + c.by * g) * c.weight) - c.after
+        }
+        if c.there is .Some(m) { v = turn(m.1, std.simd.f32x8.min(std.simd.f32x8.max(v, all8(-1000000000.0)), all8(1000000000.0))) }
+        to_half8(v, mut px, i)
+        i += 8
+    }
+}

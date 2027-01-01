@@ -1,0 +1,40 @@
+namespace blood_gain_map.cabi_write
+
+// Metadata is 19 numbers here, as in gain-map/cabi/cabi.blood
+
+fn put(mut out: [f32], at: u64, v: [f32; 3]) { for i in 0..3u64 { out[at + i] = v[i] } }
+fn take(v: [f32], at: u64) -> [f32; 3] { [v[at], v[at + 1], v[at + 2]] }
+fn give(m: blood_gain_map.Metadata, mut out: [f32]) -> bool {
+    if out.len() < 19 { return false }
+    out[0] = m.base_headroom
+    out[1] = m.alternate_headroom
+    put(mut out, 2, m.min); put(mut out, 5, m.max); put(mut out, 8, m.gamma); put(mut out, 11, m.base_offset); put(mut out, 14, m.alternate_offset)
+    out[17] = if m.in_base_space { 1.0 } else { 0.0 }
+    out[18] = if m.kind == .Apple { 1.0 } else { 0.0 }
+    true
+}
+fn metadata_of(v: [f32]) -> blood_gain_map.Metadata fails { blood_gain_map.Error } {
+    if v.len() < 19 { fail blood_gain_map.Error { why: "the metadata is cut short" } }
+    blood_gain_map.Metadata { base_headroom: v[0], alternate_headroom: v[1], min: take(v, 2), max: take(v, 5), gamma: take(v, 8), base_offset: take(v, 11), alternate_offset: take(v, 14), in_base_space: v[17] != 0.0, kind: if v[18] != 0.0 { .Apple } else { .Logarithmic } }
+}
+
+/// Makes a gain map from linear half floats. Each pixel of it is for `scale` pixels in both directions, so `out` needs room for the width and height divided by that and rounded up, times 4:
+/// R, G, B and 255. `flags`: 1 for a gain of each channel, 2 if the HDR image will be the base. 1 if it worked
+@export("gain_map_make")
+pub fn make(sdr: [u16], hdr: [u16], width: u32, height: u32, scale: u32, flags: u32, mut out: [u8], mut metadata: [f32]) -> u32 {
+    try {
+        let g = blood_gain_map.make_gain_map(sdr, hdr, width, height, blood_gain_map.MakeOptions { scale, colored: flags & 1 != 0, hdr_base: flags & 2 != 0 })?
+        if g.pixels.len() > out.len() || !give(g.metadata, mut metadata) { return 0 }
+        let _ = std.slice.copy_from(mut out[..g.pixels.len()], g.pixels[..])
+        1
+    } catch { _ => 0 }
+}
+/// Joins the JPEG of the base image and that of its gain map. Returns the size of the file, and writes nothing if it doesn't fit. 0 if it can't be made
+@export("gain_map_write_jpeg")
+pub fn write(base: [u8], map: [u8], metadata: [f32], mut out: [u8]) -> u32 {
+    try {
+        let v = blood_gain_map.write_jpeg(base, map, metadata_of(metadata)?)?
+        if v.len() <= out.len() { let _ = std.slice.copy_from(mut out[..v.len()], v[..]) }
+        v.len().to_u32()
+    } catch { _ => 0 }
+}

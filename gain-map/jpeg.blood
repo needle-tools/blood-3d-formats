@@ -1,0 +1,300 @@
+namespace blood_gain_map
+
+// JPEG files with a gain map. It's a second JPEG behind the first one. Three things say where: the Multi-Picture Format (MPF), a directory in XMP, or just that it follows.
+
+/// Where the metadata of a gain map came from
+@derive(Copy, Eq)
+pub enum Form { Iso, Xmp, Apple }
+/// The gain map of a JPEG file
+pub struct JpegGainMap {
+    /// The bytes `start..end` of the file are a JPEG of their own with the gain map in it
+    start: u64, end: u64
+    metadata: Metadata
+    form: Form
+}
+
+const ISO_NAME: str = "urn:iso:std:iso:ts:21496:-1"
+const XMP_NAME: str = "http://ns.adobe.com/xap/1.0/"
+const APPLE_NAME: str = "urn:com:apple:photo:2020:aux:hdrgainmap"
+/// Images that are looked at
+const MOST: u64 = 16
+
+/// The parts of a JPEG in front of its data that matter here, without their names
+struct Head { iso: Option<(u64, u64)>, xmp: Option<(u64, u64)>, mpf: Option<(u64, u64)>, exif: Option<(u64, u64)>, scan: u64 }
+@inline(never)
+fn starts(x: [u8], at: u64, end: u64, name: str) -> bool { let n = std.bytes.of_str(name); end - at > n.len() && x[at..at + n.len()] == n[..] && x[at + n.len()] == 0u8 }
+fn is_jpeg(x: [u8], at: u64) -> bool { at < x.len() && x.len() - at > 4 && x[at] == 255u8 && x[at + 1] == 0xd8u8 && x[at + 2] == 255u8 }
+/// The next segment: its marker, and where its content starts and ends. Nothing at the end, or if it's damaged
+@inline(never)
+fn segment(x: [u8], at: u64) -> Option<(u8, u64, u64)> {
+    let i = at
+    if i >= x.len() || x[i] != 255u8 { return .None }
+    while i < x.len() && x[i] == 255u8 { i += 1 }
+    if x.len() - i < 3 { return .None }
+    let size = std.bytes.load_u16_be(x, i + 1).to_u64()
+    if size < 2 || size > x.len() - i - 1 { return .None }
+    .Some((x[i], i + 3, i + 1 + size))
+}
+/// Reads the segments of the JPEG at `at` up to its first scan
+@inline(never)
+fn read_head(x: [u8], at: u64) -> Option<Head> {
+    if !is_jpeg(x, at) { return .None }
+    let h = Head { iso: .None, xmp: .None, mpf: .None, exif: .None, scan: 0 }
+    let i = at + 2
+    loop {
+        let .Some((mark, from, end)) = segment(x, i) else { return .None }
+        if mark == 0xdau8 { h.scan = i; return .Some(h) }
+        if mark == 0xd8u8 || mark == 0xd9u8 { return .None }
+        if mark == 0xe1u8 && h.xmp is .None && starts(x, from, end, XMP_NAME) { h.xmp = .Some((from + XMP_NAME.len() + 1, end)) }
+        else if mark == 0xe1u8 && h.exif is .None && starts(x, from, end, "Exif") && end - from > 6 { h.exif = .Some((from + 6, end)) }
+        else if mark == 0xe2u8 && h.mpf is .None && starts(x, from, end, "MPF") { h.mpf = .Some((from + 4, end)) }
+        else if mark == 0xe2u8 && h.iso is .None && starts(x, from, end, ISO_NAME) { h.iso = .Some((from + ISO_NAME.len() + 1, end)) }
+        i = end
+    }
+}
+/// Where the JPEG ends whose first scan is at `scan`
+fn find_end(x: [u8], scan: u64) -> Option<u64> {
+    let i = scan
+    loop {
+        if x.len() - i >= 2 && x[i] == 255u8 && x[i + 1] == 0xd9u8 { return .Some(i + 2) }
+        let .Some((mark, _, end)) = segment(x, i) else { return .None }
+        i = end
+        if mark != 0xdau8 { continue }
+        // the data of a scan goes on to the next marker that isn't a zero or a restart
+        loop {
+            while i < x.len() && x[i] != 255u8 { i += 1 }
+            if x.len() - i < 2 { return .None }
+            let m = x[i + 1]
+            if m == 255u8 { i += 1 } else if m == 0u8 || (m >= 0xd0u8 && m <= 0xd7u8) { i += 2 } else { break }
+        }
+    }
+}
+
+/// Numbers of a TIFF structure, which Exif and MPF use. Everything outside of it is nothing
+struct Tiff { x: view [u8], size: u64, low_first: bool }
+fn Tiff.open(x: [u8]) -> Option<Tiff> from { x } {
+    if x.len() < 8 { return .None }
+    if x[0] == 73u8 && x[1] == 73u8 { .Some(Tiff { x, size: x.len(), low_first: true }) } else if x[0] == 77u8 && x[1] == 77u8 { .Some(Tiff { x, size: x.len(), low_first: false }) } else { .None }
+}
+fn Tiff.half(t: Tiff, at: u64) -> Option<u64> { if at > t.size || t.size - at < 2 { .None } else { .Some((if t.low_first { std.bytes.load_u16_le(t.x, at) } else { std.bytes.load_u16_be(t.x, at) }).to_u64()) } }
+fn Tiff.word(t: Tiff, at: u64) -> Option<u64> { if at > t.size || t.size - at < 4 { .None } else { .Some((if t.low_first { std.bytes.load_u32_le(t.x, at) } else { std.bytes.load_u32_be(t.x, at) }).to_u64()) } }
+/// An entry of the directory at `at`: how many values it has, and where its value or the place of it is
+fn Tiff.find(t: Tiff, at: u64, tag: u64) -> Option<(u64, u64)> {
+    for i in 0..t.half(at) ?? 0 {
+        let e = at + 2 + i * 12
+        let k = t.half(e) ?? 0x10000
+        if k == 0x10000 { return .None }
+        if k == tag { if t.word(e + 8) is .None { return .None }; return .Some((t.word(e + 4) ?? 0, e + 8)) }
+    }
+    .None
+}
+/// Places and sizes of the other images that MPF lists. Places count from the start of its TIFF structure
+fn read_mpf(x: [u8], from: u64, end: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let .Some(t) = Tiff.open(x[from..end]) else { return out }
+    let .Some((bytes, at)) = t.find(t.word(4) ?? 0, 0xb002) else { return out }
+    let list = t.word(at) ?? 0
+    for i in 1..std.num.min(bytes / 16, MOST) {
+        let size = t.word(list + i * 16 + 4) ?? 0
+        let place = t.word(list + i * 16 + 8) ?? 0
+        if size > 4 && place > 0 && from + place < x.len() && size <= x.len() - from - place { out.push((from + place, from + place + size)) }
+    }
+    out
+}
+/// A rational number with a sign
+fn Tiff.fraction(t: Tiff, at: u64) -> Option<f32> {
+    let n = t.word(at) ?? 0
+    let d = t.word(at + 4) ?? 0
+    if d == 0 { return .None }
+    .Some((n.to_u32().cast_signed().to_f64() / d.to_u32().cast_signed().to_f64()).to_f32())
+}
+/// The headroom in stops that Apple's maker note gives, as in "Applying Apple HDR effect to your photos"
+fn read_maker_note(x: [u8]) -> Option<f32> {
+    let .Some(t) = Tiff.open(x) else { return .None }
+    let .Some((_, exif)) = t.find(t.word(4) ?? 0, 0x8769) else { return .None }
+    let .Some((size, note)) = t.find(t.word(exif) ?? 0, 0x927c) else { return .None }
+    let at = t.word(note) ?? 0
+    if at > x.len() || size > x.len() - at || size < 16 || !starts(x, at, at + size, "Apple iOS") { return .None }
+    // its places count from its own start
+    let n = Tiff { x: x[at..at + size], size, low_first: x[at + 12] == 73u8 }
+    let .Some((_, a)) = n.find(14, 33) else { return .None }
+    let .Some((_, b)) = n.find(14, 48) else { return .None }
+    let .Some(a) = n.fraction(n.word(a) ?? 0) else { return .None }
+    let .Some(b) = n.fraction(n.word(b) ?? 0) else { return .None }
+    let stops = if a < 1.0 { if b <= 0.01 { 1.8 - 20.0 * b } else { 1.601 - 0.101 * b } } else if b <= 0.01 { 3.0 - 70.0 * b } else { 2.303 - 0.303 * b }
+    .Some(std.f32.max(stops, 0.0))
+}
+fn read_apple(x: [u8], packet: [u8], first: Head) -> Metadata fails { Error } {
+    let m = Metadata.new()
+    m.kind = .Apple
+    // Apple's text names the curve of Rec. 709, but macOS decodes the gain map with a gamma of 2.2
+    m.gamma = [0.45454547, 0.45454547, 0.45454547]
+    m.base_offset = [0.0, 0.0, 0.0]
+    m.alternate_offset = [0.0, 0.0, 0.0]
+    let .Some(p) = prefix_of(packet, "http://ns.apple.com/HDRGainMap/1.0/") else { fail Error { why: "the gain map has no metadata" } }
+    if property(packet, p[..], "HDRGainMapVersion").len() == 0 { fail Error { why: "the gain map has no metadata" } }
+    let v = property(packet, p[..], "HDRGainMapHeadroom")
+    if v.len() > 0 { m.alternate_headroom = std.f32.log2(std.f32.max(number_of(v[0][..])?, 1.0)) }
+    else {
+        let note: Option<f32> = if first.exif is .Some(e) { read_maker_note(x[e.0..e.1]) } else { .None }
+        let .Some(stops) = note else { fail Error { why: "the gain map has no headroom" } }
+        m.alternate_headroom = stops
+    }
+    m.max = [m.alternate_headroom, m.alternate_headroom, m.alternate_headroom]
+    m.check()?
+    m
+}
+/// What the JPEG at `start` says about being a gain map for the first image. Nothing if it's something else
+@inline(never)
+fn read_second(x: [u8], start: u64, first: Head, listed: bool) -> Option<(Metadata, Form)> fails { Error } {
+    let .Some(h) = read_head(x, start) else { return .None }
+    let why: Option<Error> = .None
+    // four bytes are only the version
+    if h.iso is .Some(p) { if p.1 - p.0 > 4 { try { return .Some((parse_iso(x[p.0..p.1])?, .Iso)) } catch { e => { why = .Some(e) } } } }
+    if h.xmp is .Some(p) {
+        let packet = x[p.0..p.1]
+        if parse_xmp(packet)? is .Some(m) { return .Some((m, .Xmp)) }
+        let name = std.bytes.of_str(APPLE_NAME)
+        if index_of(packet, name[..], 0) < packet.len() { return .Some((read_apple(x, packet, first)?, .Apple)) }
+    }
+    if why is .Some(e) { fail Error { why: e.why.clone() } }
+    // early files have the metadata in the first image
+    if listed { if first.xmp is .Some(p) { if parse_xmp(x[p.0..p.1])? is .Some(m) { return .Some((m, .Xmp)) } } }
+    .None
+}
+/// A whole number. What is none or too large is far behind every file
+fn whole_of(x: [u8]) -> u64 { let v: u64 = 0; for c in x { if c < 48u8 || c > 57u8 || v > 0xffffffff { return 0x100000000 }; v = v * 10 + (c - 48u8).to_u64() }; v }
+/// Where the directory in the XMP of the first image says that the gain map is, counted from the end of that image
+fn read_directory(packet: [u8]) -> Option<(u64, u64)> {
+    let .Some(p) = prefix_of(packet, "http://ns.google.com/photos/1.0/container/item/") else { return .None }
+    let li = std.bytes.of_str(":li")
+    let at = index_of(packet, li[..], 0)
+    let (place, first) = (0u64, true)
+    for _ in 0..MOST * 2 {
+        if at >= packet.len() { return .None }
+        let next = index_of(packet, li[..], at + 3)
+        let item = packet[at..next]
+        at = next
+        // also the closing tags are found
+        let kind = property(item, p[..], "Semantic")
+        if kind.len() == 0 { continue }
+        let (size, space) = (property(item, p[..], "Length"), property(item, p[..], "Padding"))
+        let size = if size.len() > 0 { whole_of(size[0][..]) } else { 0 }
+        let space = if space.len() > 0 { whole_of(space[0][..]) } else { 0 }
+        if size > 0xffffffff || space > 0xffffffff { return .None }
+        if is_text(kind[0][..], "GainMap") { return if size > 4 { .Some((place, size)) } else { .None } }
+        place += if first { space } else { size + space }
+        first = false
+    }
+    .None
+}
+/// Finds the gain map of a JPEG file. Nothing if it has none, and an error if its metadata is damaged or of an unknown version: then show the image without it.
+/// If a file has both ISO 21496-1 metadata and XMP, the first one is used
+pub fn find_in_jpeg(x: [u8]) -> Option<JpegGainMap> fails { Error } {
+    let .Some(first) = read_head(x, 0) else { return .None }
+    let why: Option<Error> = .None
+    if first.mpf is .Some(p) {
+        for e in read_mpf(x, p.0, p.1) {
+            try { if read_second(x, e.0, first, false)? is .Some(m) { return .Some(JpegGainMap { start: e.0, end: e.1, metadata: m.0, form: m.1 }) } } catch { e => { why = .Some(e) } }
+        }
+    }
+    // programs that change a file often break the places in it, so the other images are also looked for
+    let .Some(end) = find_end(x, first.scan) else { if why is .Some(e) { fail Error { why: e.why.clone() } }; return .None }
+    if first.xmp is .Some(p) { if read_directory(x[p.0..p.1]) is .Some((place, size)) {
+        let at = end + place
+        if at < x.len() && size <= x.len() - at {
+            try { if read_second(x, at, first, true)? is .Some(m) { return .Some(JpegGainMap { start: at, end: at + size, metadata: m.0, form: m.1 }) } } catch { e => { why = .Some(e) } }
+        }
+    } }
+    let at = end
+    for _ in 0..MOST {
+        while at < x.len() && !is_jpeg(x, at) { at += 1 }
+        if at >= x.len() { break }
+        let .Some(h) = read_head(x, at) else { at += 2; continue }
+        let to = find_end(x, h.scan) ?? x.len()
+        try { if read_second(x, at, first, false)? is .Some(m) { return .Some(JpegGainMap { start: at, end: to, metadata: m.0, form: m.1 }) } } catch { e => { why = .Some(e) } }
+        at = to
+    }
+    if why is .Some(e) { fail Error { why: e.why.clone() } }
+    .None
+}
+
+fn push_segment(mut o: Vec<u8>, mark: u8, name: str, content: [u8]) fails { Error } {
+    let n = content.len() + name.len() + 3
+    if n > 65535 { fail Error { why: "the XMP of the image is too large to add a gain map" } }
+    o.push(255)
+    o.push(mark)
+    push_be(mut o, n.to_u32(), 2)
+    o.push_bytes(std.bytes.of_str(name)[..])
+    o.push(0)
+    o.push_bytes(content)
+}
+/// Adds descriptions to an XMP packet, or makes one
+fn add_to_xmp(old: [u8], what: str) -> Vec<u8> fails { Error } {
+    let more = std.bytes.of_str(what)
+    let end = std.bytes.of_str("</rdf:RDF>")
+    if old.len() == 0 { return std.bytes.of_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">$what</rdf:RDF></x:xmpmeta>") }
+    let at = index_of(old, end[..], 0)
+    if at == old.len() { fail Error { why: "the XMP of the image has a form that a gain map can't be added to" } }
+    for space in [HDRGM, "http://ns.google.com/photos/1.0/container/"] { if prefix_of(old, space) is .Some(_) { fail Error { why: "the image already has a gain map in its XMP" } } }
+    let o = old[..at].to_vec()
+    o.push_bytes(more[..])
+    o.push_bytes(old[at..])
+    o
+}
+/// An image without its XMP, MPF and ISO 21496-1 segments. New ones go between `front`, which ends behind JFIF and Exif, and `back`
+struct Parts { front: Vec<u8>, xmp: Vec<u8>, back: Vec<u8> }
+fn take_apart(x: [u8]) -> Parts fails { Error } {
+    let head = read_head(x, 0)
+    let .Some(h) = head else { fail Error { why: "this is not a JPEG image" } }
+    let .Some(end) = find_end(x, h.scan) else { fail Error { why: "the JPEG image is cut short" } }
+    let p = Parts { front: x[..2].to_vec(), xmp: [], back: [] }
+    if h.xmp is .Some(e) { p.xmp = x[e.0..e.1].to_vec() }
+    let (i, still) = (2u64, true)
+    while i < h.scan {
+        let .Some((mark, from, to)) = segment(x, i) else { break }
+        let ours = (mark == 0xe1u8 && starts(x, from, to, XMP_NAME)) || (mark == 0xe2u8 && (starts(x, from, to, "MPF") || starts(x, from, to, ISO_NAME)))
+        if still && mark != 0xe0u8 && !(mark == 0xe1u8 && starts(x, from, to, "Exif")) && !ours { still = false }
+        if !ours { if still { p.front.push_bytes(x[i..to]) } else { p.back.push_bytes(x[i..to]) } }
+        i = to
+    }
+    p.back.push_bytes(x[h.scan..end])
+    p
+}
+/// Joins two JPEG images to one file: the base image, and its gain map with the metadata. It gets MPF, ISO 21496-1 metadata and XMP as in Ultra HDR. XMP is left out if it can't hold
+/// the metadata: if the gain is for the primaries of the alternate image, whose ICC profile then has to be in the image of the gain map. XMP of the gain map's image that
+/// has other metadata for it is replaced
+pub fn write_jpeg(base: [u8], map: [u8], metadata: Metadata) -> Vec<u8> fails { Error } {
+    let iso = metadata.to_iso()?
+    let about: Option<str> = try { .Some(metadata.to_xmp()?) } catch { _ => .None }
+    let (a, b) = (take_apart(base)?, take_apart(map)?)
+    // a gain map from another file has metadata already, and this is used in its place
+    let known = std.bytes.of_str(HDRGM)
+    if index_of(b.xmp[..], known[..], 0) < b.xmp.len() { b.xmp = [] }
+    let second = move b.front
+    if about is .Some(s) { push_segment(mut second, 0xe1, XMP_NAME, add_to_xmp(b.xmp[..], s)?[..])? } else if b.xmp.len() > 0 { push_segment(mut second, 0xe1, XMP_NAME, b.xmp[..])? }
+    push_segment(mut second, 0xe2, ISO_NAME, iso[..])?
+    second.push_bytes(b.back[..])
+    let o = move a.front
+    if about is .Some(_) {
+        let list = "<rdf:Description rdf:about=\"\" xmlns:hdrgm=\"$HDRGM\" xmlns:Container=\"http://ns.google.com/photos/1.0/container/\" xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\" hdrgm:Version=\"1.0\"><Container:Directory><rdf:Seq><rdf:li rdf:parseType=\"Resource\"><Container:Item Item:Semantic=\"Primary\" Item:Mime=\"image/jpeg\"/></rdf:li><rdf:li rdf:parseType=\"Resource\"><Container:Item Item:Semantic=\"GainMap\" Item:Mime=\"image/jpeg\" Item:Length=\"${second.len()}\"/></rdf:li></rdf:Seq></Container:Directory></rdf:Description>"
+        push_segment(mut o, 0xe1, XMP_NAME, add_to_xmp(a.xmp[..], list)?[..])?
+    } else if a.xmp.len() > 0 { push_segment(mut o, 0xe1, XMP_NAME, a.xmp[..])? }
+    // the first image only says which version it is
+    push_segment(mut o, 0xe2, ISO_NAME, [0u8, 0, 0, 0][..])?
+    // the first image ends behind MPF, which has 82 bytes after its name, and the rest
+    let from = o.len() + 8
+    let size = from + 82 + a.back.len()
+    if size > 0xffffffff || second.len() > 0xffffffff { fail Error { why: "the images are too large" } }
+    let m: Vec<u8> = [77, 77, 0, 42]
+    push_be(mut m, 8, 4)
+    push_be(mut m, 3, 2)
+    // version, number of images, and the list of them
+    for e in [[0xb000u32, 7, 4, 0x30313030], [0xb001u32, 4, 1, 2], [0xb002u32, 7, 32, 50]] { push_be(mut m, e[0], 2); push_be(mut m, e[1], 2); push_be(mut m, e[2], 4); push_be(mut m, e[3], 4) }
+    push_be(mut m, 0, 4)
+    for v in [0x30000u32, size.to_u32(), 0, 0, 0, second.len().to_u32(), (size - from).to_u32(), 0] { push_be(mut m, v, 4) }
+    push_segment(mut o, 0xe2, "MPF", m[..])?
+    o.push_bytes(a.back[..])
+    o.push_bytes(second[..])
+    o
+}
