@@ -2477,36 +2477,142 @@ priv fn Decoding.find_values(mut x: Decoding, d: [u8]) -> bool {
     x.step = .Values
     true
 }
-/// Where the mesh starts. Names and values that a file may have for itself and its attributes are left out.
-@overflow(wrap)
+/// Where the mesh starts, after the metadata
 priv fn start_of(d: [u8]) -> Feed {
     let f = Feed { at: 11, bad: false }
-    if d[10] & 128u8 == 0u8 { return f }
+    if d[10] & 128u8 != 0u8 { let none: Vec<MetadataGroup> = []; read_metadata(d, mut f, false, mut none) }
+    f
+}
+
+/// A name with its value. Draco doesn't store what kind of value it is: whoever wrote it knows whether it's text or numbers
+pub struct MetadataEntry { name: Vec<u8>, value: Vec<u8> }
+/// Metadata of the whole file or of one attribute. A group can have groups in it, which come after it and have its index as their `parent`
+pub struct MetadataGroup {
+    /// The attribute's id as in `DecodedAttribute.id`, or NO_ATTRIBUTE for the file
+    attribute: u64
+    /// The index of the group that this one is in, or NO_PARENT
+    parent: u64
+    /// Empty for groups without a parent
+    name: Vec<u8>
+    entries: Vec<MetadataEntry>
+}
+/// The `attribute` of metadata for the whole file
+pub const NO_ATTRIBUTE: u64 = 0xffffffffffffffff
+/// The `parent` of a group that isn't in another one
+pub const NO_PARENT: u64 = 0xffffffffffffffff
+
+/// The metadata of a Draco file: first that of its attributes, then that of the file itself. Empty if it has none, and None if it's damaged
+pub fn metadata(d: [u8]) -> Option<Vec<MetadataGroup>> {
+    if !is_draco(d) { return .None }
+    let groups: Vec<MetadataGroup> = []
+    if d[10] & 128u8 == 0u8 { return .Some(groups) }
+    let f = Feed { at: 11, bad: false }
+    read_metadata(d, mut f, true, mut groups)
+    if f.bad { .None } else { .Some(groups) }
+}
+
+/// Copies a Draco file with this metadata in place of its own, in the order that `metadata` returns. The mesh stays as it is.
+/// None if the file is damaged, a name has more than 255 bytes, or the groups aren't in that order
+pub fn with_metadata(d: [u8], groups: Vec<MetadataGroup>) -> Option<Vec<u8>> {
+    if !is_draco(d) { return .None }
+    let f = start_of(d)
+    if f.bad { return .None }
+    let out = std.bytes.Bytes.with_capacity(d.len() + 64)
+    out.push_bytes(d[0..10])
+    out.push_byte(if groups.len() > 0 { d[10] | 128u8 } else { d[10] & 127u8 })
+    if groups.len() > 0 {
+        let inside: Vec<u64> = Vec.filled(groups.len(), 0u64)
+        let attributes: u64 = 0
+        let files: u64 = 0
+        // the groups that the next one can be in
+        let open: Vec<u64> = []
+        for i in 0..groups.len() {
+            let g = groups[i]
+            if g.name.len() > 255 { return .None }
+            for e in g.entries { if e.name.len() > 255 { return .None } }
+            if g.parent == NO_PARENT {
+                open.clear()
+                if files > 0 || g.name.len() > 0 { return .None }
+                if g.attribute == NO_ATTRIBUTE { files += 1 } else if g.attribute > 0xffffffff { return .None } else { attributes += 1 }
+            } else {
+                while open.len() > 0 && open[open.len() - 1] != g.parent { open.truncate(open.len() - 1) }
+                if open.len() == 0 || groups[g.parent].attribute != g.attribute { return .None }
+                inside[g.parent] += 1
+            }
+            open.push(i)
+        }
+        put_varint(mut out, attributes)
+        for i in 0..groups.len() {
+            let g = groups[i]
+            if g.parent != NO_PARENT { out.push_byte(g.name.len().to_u8()); out.push_bytes(g.name) }
+            else if g.attribute != NO_ATTRIBUTE { put_varint(mut out, g.attribute) }
+            put_varint(mut out, g.entries.len())
+            for e in g.entries {
+                out.push_byte(e.name.len().to_u8())
+                out.push_bytes(e.name)
+                put_varint(mut out, e.value.len())
+                out.push_bytes(e.value)
+            }
+            put_varint(mut out, inside[i])
+        }
+        // the file's own group is always there
+        if files == 0 { out.push_byte(0u8); out.push_byte(0u8) }
+    }
+    out.push_bytes(d[f.at..])
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Goes through the metadata from `f` on, and adds its groups to `to` if `keep`
+@overflow(wrap)
+priv fn read_metadata(d: [u8], mut f: Feed, keep: bool, mut to: Vec<MetadataGroup>) {
     let attributes = take_varint(d, mut f)
-    if f.bad || attributes > d.len() { f.bad = true; return f }
+    if f.bad || attributes > d.len() { f.bad = true; return }
+    // the groups that still have groups to come, and how many
+    let open: Vec<(u64, u64)> = []
     for i in 0..attributes + 1 {
-        if i < attributes { let _ = take_varint(d, mut f) }
+        let attribute = if i < attributes { take_varint(d, mut f) } else { NO_ATTRIBUTE }
         // Groups have groups in them, each after its name
         let groups: u64 = 1
         let named = false
         while groups > 0 {
-            if named { let n = take_byte(d, mut f); skip(d, mut f, n.to_u64()) }
+            let g = MetadataGroup { attribute, parent: NO_PARENT, name: [], entries: [] }
+            if named {
+                let (at, end) = take_bytes(d, mut f)
+                if keep && !f.bad {
+                    g.name = d[at..end].to_vec()
+                    let last = open.len() - 1
+                    g.parent = open[last].0
+                    open[last].1 -= 1
+                    if open[last].1 == 0 { open.truncate(last) }
+                }
+            }
             named = true
             let values = take_varint(d, mut f)
-            if f.bad || values > d.len() { f.bad = true; return f }
+            if f.bad || values > d.len() { f.bad = true; return }
             for _ in 0..values {
-                let n = take_byte(d, mut f)
-                skip(d, mut f, n.to_u64())
+                let (at, end) = take_bytes(d, mut f)
                 let size = take_varint(d, mut f)
+                let from = f.at
                 skip(d, mut f, size)
-                if f.bad { return f }
+                if f.bad { return }
+                if keep { g.entries.push(MetadataEntry { name: d[at..end].to_vec(), value: d[from..f.at].to_vec() }) }
             }
             let more = take_varint(d, mut f)
-            if f.bad || more > d.len() { f.bad = true; return f }
+            if f.bad || more > d.len() { f.bad = true; return }
+            if keep {
+                to.push(move g)
+                if more > 0 { open.push((to.len() - 1, more)) }
+            }
             groups += more - 1
         }
     }
-    f
+}
+/// Where a name starts and ends, after the byte with its length
+priv fn take_bytes(d: [u8], mut f: Feed) -> (u64, u64) {
+    let n = take_byte(d, mut f).to_u64()
+    let at = f.at
+    skip(d, mut f, n)
+    (at, f.at)
 }
 priv fn skip(d: [u8], mut f: Feed, n: u64) { if f.bad || n > d.len() - f.at { f.bad = true } else { f.at += n } }
 priv fn room_for(d: [u8], most_bytes: u64) -> u64 { if most_bytes > 0 { most_bytes } else { (1 << 28) + d.len() * 1024 } }

@@ -4,7 +4,7 @@
 
 ### Added
 
-- `blood_draco` reads files with metadata. The metadata itself is left out.
+- `blood_draco` decodes files with metadata. `metadata()` reads the names and values of the file and its attributes, and `with_metadata()` writes them.
 - `blood_draco.decode()` takes `most_bytes`, a limit for the memory that a file may use. Without it the limit depends on the size of the file.
 
 ### Changed

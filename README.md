@@ -95,7 +95,7 @@ grants: [Grant {
 
 | Package | Folder | What it does |
 | --- | --- | --- |
-| `blood_draco` | [`draco/`](draco) | Draco meshes. Decoder with the same values as Google's, and encoder |
+| `blood_draco` | [`draco/`](draco) | Draco meshes and their metadata. Decoder with the same values as Google's, and encoder |
 | `blood_meshopt` | [`meshopt/`](meshopt) | meshopt geometry and animations. Decoder and encoder |
 | `blood_ktx2` ⚡ | [`ktx2/`](ktx2) | KTX2 textures and environments. Transcodes to BC7, ASTC, ETC2 and BC6H, and writes KTX2 files |
 | `blood_etc2` ⚡ | [`etc2/`](etc2) | ETC2 and EAC blocks. Encoder and decoder |
@@ -258,7 +258,7 @@ fn to_hdr(file: [u8]) -> Vec<u16> needs { std.tasks.Tasks } fails { blood_avif.E
 | `avif_write.wasm`, encoder | 411 KB | 161 KB |
 | `gltf-load.wasm` | 239 KB | 96 KB |
 | `ktx2.wasm` | 276 KB | 95 KB |
-| `draco.wasm` | 147 KB | 59 KB |
+| `draco.wasm` | 148 KB | 60 KB |
 | `webp.wasm` | 136 KB | 51 KB |
 | `icc.wasm` | 76 KB | 35 KB |
 | `gain-map_write.wasm`, making and writing | 58 KB | 26 KB |

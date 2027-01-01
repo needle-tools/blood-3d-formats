@@ -43,7 +43,7 @@ priv fn repeated(first: [u8], again: [u8], times: u64) -> Vec<u8> {
 priv const TWO: [u8; 79] = [68, 82, 65, 67, 79, 2, 2, 1, 1, 0, 0, 0, 4, 2, 0, 2, 0, 0, 1, 31, 255, 1, 17, 1, 255, 0, 0, 1, 0, 9, 3, 0, 0, 2, 1, 1, 1, 0, 9, 3, 1, 48, 23, 1, 16, 3, 0, 36, 130, 250, 23, 0, 16, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 8]
 
 /// TWO with names and values for itself and its attribute, and with groups in groups
-priv fn with_metadata(deep: u64) -> Vec<u8> {
+priv fn with_metadata_by_hand(deep: u64) -> Vec<u8> {
     let d = TWO[0..11].to_vec()
     d[10] = 128u8
     let one: [u8; 7] = [1, 2, 97, 98, 2, 9, 9]
@@ -59,18 +59,71 @@ priv fn with_metadata(deep: u64) -> Vec<u8> {
     d
 }
 
-test "names and values in a file are left out" {
+test "a mesh is the same with metadata" {
     let .Some(a) = decode(TWO, 2) else { assert false; return }
     for deep in [0u64, 1, 3, 100000] {
-        let .Some(b) = decode(with_metadata(deep), 2) else { assert false; return }
+        let .Some(b) = decode(with_metadata_by_hand(deep), 2) else { assert false; return }
         assert a.indices == b.indices && a.points == b.points && a.fields[0].values == b.fields[0].values
     }
-    let d = with_metadata(2)
+    let d = with_metadata_by_hand(2)
     for n in 0..d.len() { assert decode(d[0..n], 2) is .None }
     // a value that is longer than the file
-    let d = with_metadata(1)
+    let d = with_metadata_by_hand(1)
     d[17] = 127u8
     assert decode(d, 2) is .None
+}
+
+test "metadata is read and written" {
+    assert metadata(TWO) is .Some(g) && g.len() == 0
+    for deep in [0u64, 1, 3, 20000] {
+        let d = with_metadata_by_hand(deep)
+        let .Some(g) = metadata(d) else { assert false; return }
+        assert g.len() == deep + 2
+        assert g[0].attribute == 0 && g[0].parent == NO_PARENT && g[0].entries[0].name == [97u8, 98] && g[0].entries[0].value == [9u8, 9]
+        assert g[1].attribute == NO_ATTRIBUTE && g[1].parent == NO_PARENT && g[1].name.len() == 0
+        for i in 2..g.len() { assert g[i].parent == i - 1 && g[i].name == [103u8] && g[i].attribute == NO_ATTRIBUTE }
+        let .Some(same) = with_metadata(d, g) else { assert false; return }
+        assert same == d
+        let .Some(added) = with_metadata(TWO, g) else { assert false; return }
+        assert added == d
+        let .Some(removed) = with_metadata(d, []) else { assert false; return }
+        assert removed == TWO
+    }
+    let d = with_metadata_by_hand(2)
+    for n in 0..d.len() - 68 { assert metadata(d[0..n]) is .None }
+}
+
+/// Two triangles from Google's encoder, with metadata for the position: a text, a number and a fraction
+priv const NAMED: [u8; 128] = [68u8, 82, 65, 67, 79, 2, 2, 1, 1, 0, 128, 1, 0, 3, 4, 110, 97, 109, 101, 8, 112, 111, 115, 105, 116, 105, 111, 110, 6, 110, 117, 109, 98, 101, 114, 4, 42, 0, 0, 0, 4, 115, 105, 122, 101, 8, 0, 0, 0, 0, 0, 0, 248, 63, 0, 0, 0, 0, 4, 2, 0, 2, 0, 0, 1, 31, 255, 1, 17, 1, 255, 0, 0, 1, 0, 9, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+test "metadata that Google's encoder wrote" {
+    let .Some(g) = metadata(NAMED) else { assert false; return }
+    assert g.len() == 2 && g[0].attribute == 0 && g[0].entries.len() == 3 && g[1].attribute == NO_ATTRIBUTE && g[1].entries.len() == 0
+    assert str.from_utf8_lossy(g[0].entries[0].name) == "name" && str.from_utf8_lossy(g[0].entries[0].value) == "position"
+    assert str.from_utf8_lossy(g[0].entries[1].name) == "number" && g[0].entries[1].value == [42u8, 0, 0, 0]
+    assert str.from_utf8_lossy(g[0].entries[2].name) == "size" && g[0].entries[2].value.len() == 8
+    assert with_metadata(NAMED, g) is .Some(same) && same == NAMED
+    assert decode(NAMED, 2) is .Some(m) && m.indices.len() == 6
+}
+
+priv fn group(attribute: u64, parent: u64, move name: Vec<u8>) -> MetadataGroup { MetadataGroup { attribute, parent, name: move name, entries: [] } }
+test "groups next to each other, and groups in the wrong order" {
+    let none = NO_ATTRIBUTE
+    // a file with two groups, the first with two more in it, and an attribute
+    let g: Vec<MetadataGroup> = [group(7, NO_PARENT, []), group(7, 0, [1]), group(none, NO_PARENT, []), group(none, 2, [2]), group(none, 3, [3]), group(none, 3, []), group(none, 2, [4])]
+    let .Some(d) = with_metadata(TWO, g) else { assert false; return }
+    assert decode(d, 2) is .Some(_)
+    let .Some(r) = metadata(d) else { assert false; return }
+    assert r.len() == g.len()
+    for i in 0..g.len() { assert r[i].attribute == g[i].attribute && r[i].parent == g[i].parent && r[i].name == g[i].name }
+    // only an attribute: the file gets an empty group
+    let .Some(e) = with_metadata(TWO, [group(7, NO_PARENT, [])]) else { assert false; return }
+    assert decode(e, 2) is .Some(_)
+    assert metadata(e) is .Some(m) && m.len() == 2
+    assert with_metadata(TWO, [group(none, NO_PARENT, []), group(7, NO_PARENT, [])]) is .None
+    assert with_metadata(TWO, [group(none, 0, [])]) is .None
+    assert with_metadata(TWO, [group(none, NO_PARENT, []), group(none, 5, [1])]) is .None
+    assert with_metadata(TWO, [group(none, NO_PARENT, []), group(7, 0, [1])]) is .None
+    assert with_metadata(TWO, [group(none, NO_PARENT, []), group(none, 0, Vec.filled(256, 1u8))]) is .None
 }
 
 test "vertices that merge again and again" {
