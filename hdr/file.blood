@@ -54,7 +54,7 @@ pub fn File.open(x: [u8]) -> File from { x } fails { Error } {
 pub fn File.decode_f32(f: File) -> Vec<f32> needs { std.tasks.Tasks } fails { Error } {
     let starts = starts_of(f.bytes, f.at, if f.columns { f.height } else { f.width }, if f.columns { f.width } else { f.height })?
     let out: Vec<f32> = Vec.filled(f.width * f.height * 4, 0.0f32)
-    f.paint_all(starts, mut out, 0.0f32)
+    f.paint_all(starts, mut out)
     out
 }
 
@@ -62,7 +62,7 @@ pub fn File.decode_f32(f: File) -> Vec<f32> needs { std.tasks.Tasks } fails { Er
 pub fn File.decode_f16(f: File) -> Vec<u16> needs { std.tasks.Tasks } fails { Error } {
     let starts = starts_of(f.bytes, f.at, if f.columns { f.height } else { f.width }, if f.columns { f.width } else { f.height })?
     let out: Vec<u16> = Vec.filled(f.width * f.height * 4, 0u16)
-    f.paint_all(starts, mut out, 0u16)
+    f.paint_all(starts, mut out)
     out
 }
 
@@ -120,16 +120,17 @@ priv fn after(x: [u8], p: u64, w: u64) -> u64 fails { Error } {
     at
 }
 
-/// What pixels are made of. `zero` only says which type.
-priv trait Texel { fn eight(zero: Self, v: simd<f32, 8>) -> [Self; 8] }
-impl Texel for f32 { @inline(always) fn eight(_zero: f32, v: simd<f32, 8>) -> [f32; 8] { std.simd.f32x8.to_array(v) } }
+/// What pixels are made of. `put` writes the first `many` numbers, `step` apart
+priv trait Texel { fn put(mut to: [Self], at: u64, step: u64, many: u64, v: simd<f32, 8>) }
+impl Texel for f32 {
+    @inline(always) @overflow(wrap)
+    fn put(mut to: [f32], at: u64, step: u64, many: u64, v: simd<f32, 8>) { let a = std.simd.f32x8.to_array(v); for i in 0..many { to[at + i * step] = a[i] } }
+}
 impl Texel for u16 {
-    @inline(always)
-    fn eight(_zero: u16, v: simd<f32, 8>) -> [u16; 8] {
+    @inline(always) @overflow(wrap)
+    fn put(mut to: [u16], at: u64, step: u64, many: u64, v: simd<f32, 8>) {
         let a = std.simd.f16x8.to_array(std.simd.f32x8.to_f16(std.simd.f32x8.clamp(v, 0.0, 65504.0)))
-        let out = [0u16; 8]
-        for i in 0..8u64 { out[i] = f16.to_bits(a[i]) }
-        out
+        for i in 0..many { to[at + i * step] = f16.to_bits(a[i]) }
     }
 }
 
@@ -142,32 +143,32 @@ priv fn scales() -> [f32; 256] {
 }
 
 @overflow(wrap)
-priv fn File.paint_all<T: Texel + std.Copy + std.Portable>(f: File, starts: [u64], mut out: [T], zero: T) needs { std.tasks.Tasks } {
+priv fn File.paint_all<T: Texel + std.Copy + std.Portable + std.Storable>(f: File, starts: [u64], mut out: [T]) needs { std.tasks.Tasks } {
     let scale = scales()
     let w = f.width
     if f.columns {
         let line = std.Vec.zeroed_u8(f.height * 4 + 64)
         let rgbe_ = std.Vec.zeroed_u8(f.height * 4 + 16)
         let first = if f.up { (f.height - 1) * w } else { 0 }
-        for x in 0..w { scan(f.bytes, starts, x, f.height, scale, mut line, mut rgbe_, mut out, first + (if f.left { w - 1 - x } else { x }), if f.up { 0 - w } else { w }, zero) }
-    } else { std.tasks.par_for_chunks_mut(mut out, w * 4 * 16) { band, mut to => f.paint_band(starts, band * 16, scale, mut to, zero) } }
+        for x in 0..w { scan(f.bytes, starts, x, f.height, scale, mut line, mut rgbe_, mut out, first + (if f.left { w - 1 - x } else { x }), if f.up { 0 - w } else { w }) }
+    } else { std.tasks.par_for_chunks_mut(mut out, w * 4 * 16) { band, mut to => f.paint_band(starts, band * 16, scale, mut to) } }
 }
 
 /// Rows of the picture, from row `first` on
 @overflow(wrap)
-priv fn File.paint_band<T: Texel + std.Copy>(f: File, starts: [u64], first: u64, scale: [f32; 256], mut to: [T], zero: T) {
+priv fn File.paint_band<T: Texel + std.Copy>(f: File, starts: [u64], first: u64, scale: [f32; 256], mut to: [T]) {
     let w = f.width
     let line = std.Vec.zeroed_u8(w * 4 + 64)
     let rgbe_ = std.Vec.zeroed_u8(w * 4 + 16)
     for y in 0..to.len() / (w * 4) {
         let i = if f.up { f.height - 1 - first - y } else { first + y }
-        scan(f.bytes, starts, i, w, scale, mut line, mut rgbe_, mut to, if f.left { y * w + w - 1 } else { y * w }, if f.left { 0 - 1 } else { 1 }, zero)
+        scan(f.bytes, starts, i, w, scale, mut line, mut rgbe_, mut to, if f.left { y * w + w - 1 } else { y * w }, if f.left { 0 - 1 } else { 1 })
     }
 }
 
 /// Scan line `i` of `w` pixels, which `starts` has checked, to pixel `at` of `to` and on, `step` apart
 @overflow(wrap)
-priv fn scan<T: Texel + std.Copy>(x: [u8], starts: [u64], i: u64, w: u64, scale: [f32; 256], mut line: [u8], mut rgbe_: [u8], mut to: [T], at: u64, step: u64, zero: T) {
+priv fn scan<T: Texel + std.Copy>(x: [u8], starts: [u64], i: u64, w: u64, scale: [f32; 256], mut line: [u8], mut rgbe_: [u8], mut to: [T], at: u64, step: u64) {
     let size = starts[i + 1] - starts[i]
     if x.len() - starts[i + 1] >= 16 { let _ = decode_rows(x[starts[i]..starts[i + 1] + 16], 0, size.to_u32(), w.to_u32(), 1, mut line, mut rgbe_) }
     else {
@@ -177,12 +178,9 @@ priv fn scan<T: Texel + std.Copy>(x: [u8], starts: [u64], i: u64, w: u64, scale:
         let _ = decode_rows(end, 0, size.to_u32(), w.to_u32(), 1, mut line, mut rgbe_)
     }
     let k: u64 = 0
-    if step == 1 { while k + 2 <= w { let v = Texel.eight(zero, two(rgbe_, k * 4, scale)); store_two(v, mut to[(at + k) * 4..(at + k) * 4 + 8]); k += 2 } }
-    while k < w { let v = Texel.eight(zero, two(rgbe_, k * 4, scale)); let o = (at + k * step) * 4; for c in 0..4u64 { to[o + c] = v[c] }; k += 1 }
+    if step == 1 { while k + 2 <= w { Texel.put(mut to, (at + k) * 4, 1, 8, two(rgbe_, k * 4, scale)); k += 2 } }
+    while k < w { Texel.put(mut to, (at + k * step) * 4, 1, 4, two(rgbe_, k * 4, scale)); k += 1 }
 }
-
-@inline(always)
-priv fn store_two<T: std.Copy>(v: [T; 8], mut to: [T]) { for c in 0..8u64 { to[c] = v[c] } }
 
 /// Two pixels from byte `o` on
 @inline(always)

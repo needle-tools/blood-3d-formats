@@ -18,8 +18,7 @@ pub fn decompress(mut g: gltf.Gltf) needs { std.tasks.Tasks } fails { Error } {
     let wanted: Vec<Wanted> = []
     for m in g.meshes { for prim in m.primitives {
         let .Some(x) = prim.khr_draco_mesh_compression else { continue }
-        let .Some(at) = known.get_view(x.buffer_view.at) else { continue }
-        let j = at.to_owned()
+        let .Some(j) = known.lookup(x.buffer_view.at) else { continue }
         let .Some(o) = opened[place[j]] else { continue }
         let single = true
         for (n, _) in prim.attributes { if n == "WEIGHTS_1" { single = false } }
@@ -49,17 +48,17 @@ pub fn decompress(mut g: gltf.Gltf) needs { std.tasks.Tasks } fails { Error } {
     for a in 0..g.meshes.len() { for b in 0..g.meshes[a].primitives.len() {
         let prim = g.meshes[a].primitives[b].clone()
         let .Some(x) = prim.khr_draco_mesh_compression else { continue }
-        let j = match known.get_view(x.buffer_view.at) { .Some(j) => j.to_owned(), .None => { continue } }
+        let j = match known.lookup(x.buffer_view.at) { .Some(j) => j, .None => { continue } }
         let .Some(o) = opened[place[j]] else { fail Error { why: "mesh $a, part $b has damaged Draco data" } }
         if prim.indices is .Some(old) {
-            let .Some(w) = made.get_view((old.at, j, GONE)) else { fail Error { why: "mesh $a, part $b names an accessor that isn't there" } }
-            g.meshes[a].primitives[b].indices = .Some(add_once(mut g, mut ids, columns, lane, w.to_owned(), .Indices) ?? old)
+            let .Some(w) = made.lookup((old.at, j, GONE)) else { fail Error { why: "mesh $a, part $b names an accessor that isn't there" } }
+            g.meshes[a].primitives[b].indices = .Some(add_once(mut g, mut ids, columns, lane, w, .Indices) ?? old)
         }
         for (n, id) in x.attributes {
             let (f, k) = (field_of(o, id), named_in(prim.attributes, n))
             if f == o.fields.len() || k == prim.attributes.len() { fail Error { why: "the Draco data of mesh $a, part $b doesn't have what the model says" } }
-            let .Some(w) = made.get_view((prim.attributes[k].1.at, j, f)) else { fail Error { why: "mesh $a, part $b names an accessor that isn't there" } }
-            let .Some(now) = add_once(mut g, mut ids, columns, lane, w.to_owned(), .Vertices) else { fail Error { why: "the Draco data of mesh $a, part $b doesn't have what the model says" } }
+            let .Some(w) = made.lookup((prim.attributes[k].1.at, j, f)) else { fail Error { why: "mesh $a, part $b names an accessor that isn't there" } }
+            let .Some(now) = add_once(mut g, mut ids, columns, lane, w, .Vertices) else { fail Error { why: "the Draco data of mesh $a, part $b doesn't have what the model says" } }
             g.meshes[a].primitives[b].attributes[k].1 = now
         }
         g.meshes[a].primitives[b].khr_draco_mesh_compression = .None
@@ -73,7 +72,7 @@ priv struct Decoded { about: gltf.Accessor, data: Vec<u8>, stride: u64 }
 /// Lists an accessor to make, unless it's in the list or its old one doesn't exist
 priv fn want(g: gltf.Gltf, mut list: Vec<Wanted>, mut made: std.Map<(u64, u64, u64), u64>, move w: Wanted) {
     let key = (w.old, w.stream, w.field)
-    if w.old < g.accessors.len() && made.get_view(key) is .None { made.insert(key, list.len()); list.push(move w) }
+    if w.old < g.accessors.len() && made.lookup(key) is .None { made.insert(key, list.len()); list.push(move w) }
 }
 priv fn field_of(o: blood_draco.DecodedMesh, id: u64) -> u64 { let f: u64 = 0; while f < o.fields.len() && o.fields[f].id != id { f += 1 }; f }
 priv fn named_in(list: Vec<(str, gltf.AccessorId)>, name: str) -> u64 { let k: u64 = 0; while k < list.len() && list[k].0 != name { k += 1 }; k }
@@ -141,7 +140,7 @@ priv fn parts_of(g: gltf.Gltf) -> Vec<Wrapped> {
     for m in g.meshes { for p in m.primitives {
         let .Some(x) = p.khr_draco_mesh_compression else { continue }
         let most = match p.indices { .Some(i) => if i.at < g.accessors.len() { g.accessors[i.at].count / 3 } else { 0 }, .None => 0 }
-        if seen.get_view(x.buffer_view.at) is .Some(k) { let i = k.to_owned(); r[i].most = std.num.max(r[i].most, most) } else { seen.insert(x.buffer_view.at, r.len()); r.push(Wrapped { at: x.buffer_view.at, most }) }
+        if seen.lookup(x.buffer_view.at) is .Some(i) { r[i].most = std.num.max(r[i].most, most) } else { seen.insert(x.buffer_view.at, r.len()); r.push(Wrapped { at: x.buffer_view.at, most }) }
     } }
     r
 }

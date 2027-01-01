@@ -18,7 +18,7 @@ pub fn info(src: [u8], used_bytes: u32, mut out: [u32]) -> u32 {
 /// of U and V, and of A, and the bits of a number. Returns the bytes, and writes nothing if they don't fit. 0 if it can't be read
 @export("avif_decode_planes")
 pub fn planes(src: [u8], used_bytes: u32, mut out: [u8], mut sizes: [u32]) -> u32 {
-    provide { blood_avif.Alone } {
+    provide { std.tasks.PoolTasks } {
         try {
             let f = blood_avif.File.open(src[..std.num.min(used_bytes.to_u64(), src.len())])?
             let p = f.decode_planes()?
@@ -38,7 +38,7 @@ fn put(v: [u8], mut out: [u8], at: u64) -> u64 { let end = at + v.len(); let _ =
 /// The picture as it is shown, R G B A in bytes with its own curve and primaries. `out` has room for width * height * 4. 1 if it worked
 @export("avif_decode_rgba8")
 pub fn pixels(src: [u8], used_bytes: u32, mut out: [u8]) -> u32 {
-    provide { blood_avif.Alone } {
+    provide { std.tasks.PoolTasks } {
         try {
             let f = blood_avif.File.open(src[..std.num.min(used_bytes.to_u64(), src.len())])?
             if f.width * f.height * 4 > out.len() { return 0 }
@@ -52,7 +52,7 @@ pub fn pixels(src: [u8], used_bytes: u32, mut out: [u8]) -> u32 {
 /// The same in linear light with the primaries of sRGB, as half floats: 1 is the white of a normal picture, 203 candela per square metre. `out` has room for width * height * 4 numbers
 @export("avif_decode_f16")
 pub fn halves(src: [u8], used_bytes: u32, mut out: [u16]) -> u32 {
-    provide { blood_avif.Alone } {
+    provide { std.tasks.PoolTasks } {
         try {
             let f = blood_avif.File.open(src[..std.num.min(used_bytes.to_u64(), src.len())])?
             if f.width * f.height * 4 > out.len() { return 0 }
@@ -82,7 +82,7 @@ pub fn gain_map(src: [u8], used_bytes: u32, mut metadata: [u8], mut out: [u32]) 
 /// The values of the gain map from 0 to 1, as half floats R G B A. `out` has room for width * height * 4 numbers of the gain map. 1 if it worked
 @export("avif_decode_gain_map")
 pub fn gain_map_halves(src: [u8], used_bytes: u32, mut out: [u16]) -> u32 {
-    provide { blood_avif.Alone } {
+    provide { std.tasks.PoolTasks } {
         try {
             let f = blood_avif.File.open(src[..std.num.min(used_bytes.to_u64(), src.len())])?
             let .Some(g) = f.gain_map()? else { return 0 }

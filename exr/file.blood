@@ -131,7 +131,7 @@ pub fn File.open(x: [u8]) -> File from { x } fails { Error } {
 pub fn File.decode_f32(f: File) -> Vec<f32> needs { std.tasks.Tasks } fails { Error } {
     let chunks = chunks_of(f.bytes, f.head)?
     let out: Vec<f32> = Vec.filled(f.width * f.height * 4, 0.0f32)
-    f.paint_all(chunks, mut out, 0.0f32)?
+    f.paint_all(chunks, mut out)?
     out
 }
 
@@ -139,16 +139,19 @@ pub fn File.decode_f32(f: File) -> Vec<f32> needs { std.tasks.Tasks } fails { Er
 pub fn File.decode_f16(f: File) -> Vec<u16> needs { std.tasks.Tasks } fails { Error } {
     let chunks = chunks_of(f.bytes, f.head)?
     let out: Vec<u16> = Vec.filled(f.width * f.height * 4, 0u16)
-    f.paint_all(chunks, mut out, 0u16)?
+    f.paint_all(chunks, mut out)?
     out
 }
 
-/// What pixels are made of. `zero` only says which type.
-priv trait Texel { fn eight(zero: Self, v: simd<f32, 8>) -> [Self; 8] }
-impl Texel for f32 { @inline(always) fn eight(_zero: f32, v: simd<f32, 8>) -> [f32; 8] { std.simd.f32x8.to_array(v) } }
+/// What pixels are made of. `put` writes the first `many` numbers, `step` apart
+priv trait Texel { fn put(mut to: [Self], at: u64, step: u64, many: u64, v: simd<f32, 8>) }
+impl Texel for f32 {
+    @inline(always) @overflow(wrap)
+    fn put(mut to: [f32], at: u64, step: u64, many: u64, v: simd<f32, 8>) { let a = std.simd.f32x8.to_array(v); for i in 0..many { to[at + i * step] = a[i] } }
+}
 impl Texel for u16 {
-    @inline(always)
-    fn eight(_zero: u16, v: simd<f32, 8>) -> [u16; 8] { halved(std.simd.f32x8.clamp(v, -65504.0, 65504.0)) }
+    @inline(always) @overflow(wrap)
+    fn put(mut to: [u16], at: u64, step: u64, many: u64, v: simd<f32, 8>) { let a = halved(std.simd.f32x8.clamp(v, -65504.0, 65504.0)); for i in 0..many { to[at + i * step] = a[i] } }
 }
 
 @inline(always)
@@ -162,7 +165,7 @@ priv fn halved(v: simd<f32, 8>) -> [u16; 8] {
 /// Keep `why` if no earlier chunk failed
 priv fn blame(bad: std.sync.Mutex<(u64, str)>, i: u64, why: str) { bad.with { mut b => if i < b.0 { b.0 = i; b.1 = why.clone() } } }
 
-priv fn File.paint_all<T: Texel + std.Copy + std.Portable>(f: File, chunks: [Chunk], mut out: [T], zero: T) -> () needs { std.tasks.Tasks } fails { Error } {
+priv fn File.paint_all<T: Texel + std.Copy + std.Portable + std.Storable>(f: File, chunks: [Chunk], mut out: [T]) -> () needs { std.tasks.Tasks } fails { Error } {
     let x = f.bytes
     let head: view Head = f.head
     let curve: Vec<u16> = if head.pack >= 8 { curve_of() } else { [] }
@@ -172,23 +175,23 @@ priv fn File.paint_all<T: Texel + std.Copy + std.Portable>(f: File, chunks: [Chu
         // too few rows of tiles to keep all threads busy
         let made = std.tasks.par_map_dynamic(chunks, 1) { c => head.unpacked(c, x, curve) }
         for m in made { if m is .Err(e) { fail Error { why: e.why.clone() } } }
-        std.tasks.par_for_chunks_mut(mut out, head.w * 4 * 16) { band, mut to => head.paint_rows(chunks, made, across, band * 16, mut to, zero) }
+        std.tasks.par_for_chunks_mut(mut out, head.w * 4 * 16) { band, mut to => head.paint_rows(chunks, made, across, band * 16, mut to) }
         return
     }
     // the first chunk that failed, and why
     let bad = std.sync.Mutex.new((chunks.len(), ""))
-    std.tasks.par_for_chunks_mut(mut out, head.tall * head.w * 4) { band, mut to => head.paint_band(chunks, band * across, across, x, curve, bad, mut to, zero) }
+    std.tasks.par_for_chunks_mut(mut out, head.tall * head.w * 4) { band, mut to => head.paint_band(chunks, band * across, across, x, curve, bad, mut to) }
     let (at, why) = std.sync.Mutex.into_inner(move bad)
     if at < chunks.len() { fail Error { why: move why } }
 }
 
 /// `many` chunks side by side, from the one with number `first`
-priv fn Head.paint_band<T: Texel + std.Copy>(head: Head, chunks: [Chunk], first: u64, many: u64, x: [u8], curve: [u16], bad: std.sync.Mutex<(u64, str)>, mut to: [T], zero: T) {
+priv fn Head.paint_band<T: Texel + std.Copy>(head: Head, chunks: [Chunk], first: u64, many: u64, x: [u8], curve: [u16], bad: std.sync.Mutex<(u64, str)>, mut to: [T]) {
     let room = head.room(chunks[first])
     for i in first..first + many {
         let c = chunks[i]
         try { head.decode(c, x, curve, mut room)? } catch { Error { why } => { blame(bad, i, why); break } }
-        head.lay(c, room.bytes(c, x), 0, c.h, mut to, 0, zero)
+        head.lay(c, room.bytes(c, x), 0, c.h, mut to, 0)
     }
 }
 
@@ -200,10 +203,10 @@ priv fn Head.unpacked(head: Head, c: Chunk, x: [u8], curve: [u16]) -> Result<Vec
 }
 
 /// Rows of the picture from `first` on, out of chunks that are unpacked
-priv fn Head.paint_rows<T: Texel + std.Copy>(head: Head, chunks: [Chunk], made: [Result<Vec<u8>, Error>], across: u64, first: u64, mut to: [T], zero: T) {
+priv fn Head.paint_rows<T: Texel + std.Copy>(head: Head, chunks: [Chunk], made: [Result<Vec<u8>, Error>], across: u64, first: u64, mut to: [T]) {
     for y in 0..to.len() / (head.w * 4) {
         let i = (first + y) / head.tall * across
-        for k in i..i + across { if made[k] is .Ok(b) { head.lay(chunks[k], b, (first + y) % head.tall, 1, mut to, y, zero) } }
+        for k in i..i + across { if made[k] is .Ok(b) { head.lay(chunks[k], b, (first + y) % head.tall, 1, mut to, y) } }
     }
 }
 
@@ -253,7 +256,7 @@ priv fn Head.decode(head: Head, c: Chunk, file: [u8], curve: [u16], mut room: Ro
 
 /// `rows` rows of a chunk from its row `first` on -> pixels, from row `to` of `out` on
 @overflow(wrap)
-priv fn Head.lay<T: Texel + std.Copy>(head: Head, c: Chunk, b: [u8], first: u64, rows: u64, mut out: [T], to: u64, zero: T) {
+priv fn Head.lay<T: Texel + std.Copy>(head: Head, c: Chunk, b: [u8], first: u64, rows: u64, mut out: [T], to: u64) {
     let line = head.line(c.w)
     // where the rows of R G B A start, and their types
     let from = [0u64; 4]
@@ -265,11 +268,11 @@ priv fn Head.lay<T: Texel + std.Copy>(head: Head, c: Chunk, b: [u8], first: u64,
         let o = ((to + y) * head.w + c.x) * 4
         let r = (first + y) * line
         // one loop for each usual case, so that the types are known in it
-        if same && kind[0] == 1 && kind[3] == 1 { row(b, r, from, [1; 4], c.w, mut out, o, zero) }
-        else if same && kind[0] == 1 && kind[3] == 3 { row(b, r, from, [1, 1, 1, 3], c.w, mut out, o, zero) }
-        else if same && kind[0] == 2 && kind[3] == 2 { row(b, r, from, [2; 4], c.w, mut out, o, zero) }
-        else if same && kind[0] == 2 && kind[3] == 3 { row(b, r, from, [2, 2, 2, 3], c.w, mut out, o, zero) }
-        else { row(b, r, from, kind, c.w, mut out, o, zero) }
+        if same && kind[0] == 1 && kind[3] == 1 { row(b, r, from, [1; 4], c.w, mut out, o) }
+        else if same && kind[0] == 1 && kind[3] == 3 { row(b, r, from, [1, 1, 1, 3], c.w, mut out, o) }
+        else if same && kind[0] == 2 && kind[3] == 2 { row(b, r, from, [2; 4], c.w, mut out, o) }
+        else if same && kind[0] == 2 && kind[3] == 3 { row(b, r, from, [2, 2, 2, 3], c.w, mut out, o) }
+        else { row(b, r, from, kind, c.w, mut out, o) }
     }
 }
 
@@ -282,16 +285,14 @@ priv fn eight_at(b: [u8], at: u64, kind: u32, other: f32) -> simd<f32, 8> {
 }
 
 @inline(always)
-priv fn woven<T: Texel + std.Copy>(p: [[T; 8]; 4], mut to: [T]) { for i in 0..8u64 { for c in 0..4u64 { to[i * 4 + c] = p[c][i] } } }
-
-@inline(always)
 @overflow(wrap)
-priv fn row<T: Texel + std.Copy>(b: [u8], r: u64, from: [u64; 4], kind: [u32; 4], w: u64, mut out: [T], o: u64, zero: T) {
+priv fn row<T: Texel + std.Copy>(b: [u8], r: u64, from: [u64; 4], kind: [u32; 4], w: u64, mut out: [T], o: u64) {
     let x: u64 = 0
     while x < w {
-        let p = [[zero; 8]; 4]
-        for c in 0..4u64 { p[c] = Texel.eight(zero, eight_at(b, r + from[c] + x * (if kind[c] == 1 { 2 } else { 4 }), kind[c], if c == 3 { 1.0 } else { 0.0 })) }
-        if x + 8 <= w { woven(p, mut out[o + x * 4..o + x * 4 + 32]) } else { for i in 0..w - x { for c in 0..4u64 { out[o + (x + i) * 4 + c] = p[c][i] } } }
+        for c in 0..4u64 {
+            let v = eight_at(b, r + from[c] + x * (if kind[c] == 1 { 2 } else { 4 }), kind[c], if c == 3 { 1.0 } else { 0.0 })
+            if x + 8 <= w { Texel.put(mut out, o + x * 4 + c, 4, 8, v) } else { Texel.put(mut out, o + x * 4 + c, 4, w - x, v) }
+        }
         x += 8
     }
 }

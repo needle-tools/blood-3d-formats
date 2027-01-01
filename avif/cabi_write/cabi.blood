@@ -15,10 +15,10 @@ fn give(v: [u8], mut out: [u8]) -> u32 { if v.len() <= out.len() { let _ = std.s
 /// Makes an AVIF file of bytes, R G B A. Returns its size, and writes nothing if it doesn't fit. 0 if it can't be made
 @export("avif_encode_rgba8")
 pub fn encode_rgba8(px: [u8], width: u32, height: u32, options: [u32], mut out: [u8]) -> u32 {
-    provide { blood_avif.Alone } { try { give(blood_avif.encode_rgba8(px, width, height, how_of(options))?, mut out) } catch { _ => 0 } }
+    provide { std.tasks.PoolTasks } { try { give(blood_avif.encode_rgba8(px, width, height, how_of(options))?, mut out) } catch { _ => 0 } }
 }
 /// The same for linear half floats, as `avif_halves` gives them
 @export("avif_encode_f16")
 pub fn encode_f16(px: [u16], width: u32, height: u32, options: [u32], mut out: [u8]) -> u32 {
-    provide { blood_avif.Alone } { try { give(blood_avif.encode_f16(px, width, height, how_of(options))?, mut out) } catch { _ => 0 } }
+    provide { std.tasks.PoolTasks } { try { give(blood_avif.encode_f16(px, width, height, how_of(options))?, mut out) } catch { _ => 0 } }
 }
