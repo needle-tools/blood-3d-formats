@@ -1,10 +1,10 @@
 namespace blood_draco.parallel
 
 /// `blood_draco.decode` with several cores, for large meshes: layers, orders and attributes are done at the same time. The result is the same.
-pub fn decode(d: [u8], most: u64) -> Option<blood_draco.DecodedMesh> needs { std.tasks.Tasks } {
+pub fn decode(d: [u8], most: u64, most_bytes: u64 = 0) -> Option<blood_draco.DecodedMesh> needs { std.tasks.Tasks } {
     // Small files aren't worth the start of several threads, and those without a surface have to be read in order
-    if d.len() < 16384 || std.tasks.Tasks.width() < 2 || d[8] != 1u8 { return blood_draco.decode(d, most) }
-    let .Some(x) = blood_draco.Decoding.begin(d, most) else { return .None }
+    if d.len() < 16384 || std.tasks.Tasks.width() < 2 || d[8] != 1u8 { return blood_draco.decode(d, most, most_bytes) }
+    let .Some(x) = blood_draco.Decoding.begin(d, most, most_bytes) else { return .None }
     while x.jobs() > 0 {
         let made = std.tasks.par_map_dynamic([i for i in 0..x.jobs()], 1) { i => x.work(d, i) }
         if !x.take(d, move made) { return .None }

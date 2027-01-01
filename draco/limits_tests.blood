@@ -1,0 +1,109 @@
+namespace blood_draco
+
+// Files made by hand that are as bad as they can be for their size. Each has to be over quickly, with little memory.
+
+priv fn write_number(mut to: Vec<u8>, n: u64) { let x = n; while x > 127 { to.push((x & 127).to_u8() | 128u8); x = x >> 7 }; to.push(x.to_u8()) }
+
+/// A mesh from steps (0 closes a fan, 3 and 5 add a triangle to one side or the other, 1 joins two parts, 7 begins one). With `closed`, all holes that are left get a last triangle
+priv fn walk(kinds: [u8], faces: u64, vertices: u64, closed: bool) -> Vec<u8> {
+    let d: Vec<u8> = [68, 82, 65, 67, 79, 2, 2, 1, 1, 0, 0, 0]
+    let joins: u64 = 0
+    for k in kinds { if k == 1u8 { joins += 1 } }
+    write_number(mut d, vertices)
+    write_number(mut d, faces)
+    d.push(0u8)
+    write_number(mut d, kinds.len())
+    write_number(mut d, joins)
+    d.push(0u8)
+    let bits: Vec<u8> = []
+    let (word, have) = (0u32, 0u32)
+    for k in kinds {
+        word = word | (k.to_u32() << have)
+        have += if k == 0u8 { 1 } else { 3 }
+        while have >= 8 { bits.push((word & 255).to_u8()); word = word >> 8; have -= 8 }
+    }
+    bits.push((word & 255).to_u8())
+    write_number(mut d, bits.len())
+    for b in bits { d.push(b) }
+    d.push(if closed { 0u8 } else { 255u8 })
+    let tail: u64 = if closed { 1 } else { 1 + kinds.len() / 8 }
+    write_number(mut d, tail)
+    for _ in 0..tail { d.push(37u8) }
+    // no attributes
+    d.push(0u8)
+    d
+}
+/// The steps of `first`, then those of `again` many times
+priv fn repeated(first: [u8], again: [u8], times: u64) -> Vec<u8> {
+    let out = first.to_vec()
+    for _ in 0..times { for k in again { out.push(k) } }
+    out
+}
+
+priv const TWO: [u8; 79] = [68, 82, 65, 67, 79, 2, 2, 1, 1, 0, 0, 0, 4, 2, 0, 2, 0, 0, 1, 31, 255, 1, 17, 1, 255, 0, 0, 1, 0, 9, 3, 0, 0, 2, 1, 1, 1, 0, 9, 3, 1, 48, 23, 1, 16, 3, 0, 36, 130, 250, 23, 0, 16, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 8]
+
+/// TWO with names and values for itself and its attribute, and with groups in groups
+priv fn with_metadata(deep: u64) -> Vec<u8> {
+    let d = TWO[0..11].to_vec()
+    d[10] = 128u8
+    let one: [u8; 7] = [1, 2, 97, 98, 2, 9, 9]
+    // for one attribute, number 0: one value and no groups
+    d.push(1u8)
+    d.push(0u8)
+    for b in one { d.push(b) }
+    d.push(0u8)
+    // for the file: groups of one value and another group, and a last one
+    for _ in 0..deep { for b in one { d.push(b) }; for b in [1u8, 1, 103] { d.push(b) } }
+    for b in [0u8, 0] { d.push(b) }
+    for b in TWO[11..79] { d.push(b) }
+    d
+}
+
+test "names and values in a file are left out" {
+    let .Some(a) = decode(TWO, 2) else { assert false; return }
+    for deep in [0u64, 1, 3, 100000] {
+        let .Some(b) = decode(with_metadata(deep), 2) else { assert false; return }
+        assert a.indices == b.indices && a.points == b.points && a.fields[0].values == b.fields[0].values
+    }
+    let d = with_metadata(2)
+    for n in 0..d.len() { assert decode(d[0..n], 2) is .None }
+    // a value that is longer than the file
+    let d = with_metadata(1)
+    d[17] = 127u8
+    assert decode(d, 2) is .None
+}
+
+test "vertices that merge again and again" {
+    for again in [[0u8, 0, 1], [3u8, 5, 1], [5u8, 0, 1]] {
+        let first: Vec<u8> = Vec.filled(100001, 7u8)
+        let d = walk(repeated(first, again, 100000), 400001, 400001 * 3, false)
+        if decode(d, 1 << 20) is .Some(o) { for i in o.indices { assert i.to_u64() < o.points } } else { assert again[0] != 0u8 }
+    }
+}
+
+test "last triangles need a hole with three edges" {
+    // three sides of a tetrahedron have such a hole, three triangles in a row don't
+    assert decode(walk([7u8, 5, 0], 4, 4, true), 4) is .Some(_)
+    assert decode(walk([7u8, 5, 5], 4, 5, true), 4) is .None
+    let d = walk(repeated([7u8], [5u8], 5000), 5002, 5003, true)
+    assert decode(d, 5002) is .None
+}
+
+test "a limit for memory" {
+    let d = walk(repeated([7u8], [5u8], 5000), 5001, 5003, false)
+    assert decode(d, 5001) is .Some(_)
+    assert decode(d, 5001, 10000) is .None
+    assert decode(TWO, 2, 1000) is .Some(_)
+    assert decode(TWO, 2, 90) is .None
+}
+
+test "normals of triangles that are too large" {
+    let low: i64 = 0 - 0x7fffffffffffffff - 1
+    let all: [i64; 8] = [low, low + 1, 0x7fffffffffffffff, 1 << 62, 0, 1, 3, 0 - 1]
+    for x in all { for y in all { for z in all {
+        let v: Vec<i32> = [0, 0]
+        let flips = Coder { low: 0, at: 0, state: 4096, chance: 128 }
+        unlean([0u8; 8], [0u32], [x, y, z, 0], [0u32], 1023, mut flips, [0i32, 0], mut v)
+        assert v[0] >= 0 && v[0] <= 1023 && v[1] >= 0 && v[1] <= 1023
+    } } }
+}

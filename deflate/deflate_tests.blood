@@ -60,3 +60,27 @@ test "codes with too many or too few lengths are refused" {
         assert !blood_deflate.inflate_checked(bad, 200, mut out, 5000)
     }
 }
+
+priv fn put(mut out: Vec<u8>, mut word: u64, mut have: u64, v: u64, n: u64) { word = word | (v << have); have += n; while have >= 8 { out.push((word & 255).to_u8()); word = word >> 8; have -= 8 } }
+
+test "many short blocks, with and without tables of their own" {
+    // "abc" in a block of the fixed kind, then 400000 empty ones, and an empty stored one between them now and then
+    let out: Vec<u8> = [0x78, 1]
+    let (word, have) = (0u64, 0u64)
+    put(mut out, mut word, mut have, 2, 3)
+    // the codes of a, b and c are 0x91 to 0x93, from their highest bit
+    for c in [0x89u64, 0x49, 0xc9] { put(mut out, mut word, mut have, c, 8) }
+    put(mut out, mut word, mut have, 0, 7)
+    for i in 0..400000u64 {
+        put(mut out, mut word, mut have, 2, 10)
+        if i % 1000 == 0 { put(mut out, mut word, mut have, 0, 3); if have > 0 { put(mut out, mut word, mut have, 0, 8 - have) }; put(mut out, mut word, mut have, 0xffff0000, 32) }
+    }
+    put(mut out, mut word, mut have, 3, 10)
+    // the checksum, which this doesn't look at
+    put(mut out, mut word, mut have, 0, 39)
+    let n = out.len()
+    for _ in 0..16u64 { out.push(0u8) }
+    let to = [0u8; 80]
+    assert blood_deflate.inflate(out, n.to_u32(), mut to, 3) == 3
+    assert to[0] == 97u8 && to[1] == 98u8 && to[2] == 99u8
+}
