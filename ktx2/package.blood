@@ -1,4 +1,4 @@
-/// `blood_ktx2`: KTX2 files with UASTC and ETC1S for the GPU, or as pixels.
+/// `blood_ktx2`: KTX2 reader and writer. Transcodes textures and environments to BC7, ASTC, ETC2 and BC6H.
 Package {
     name: "blood_ktx2"
     version: "0.3.1"

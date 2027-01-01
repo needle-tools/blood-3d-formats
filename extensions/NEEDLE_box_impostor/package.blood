@@ -1,4 +1,4 @@
-/// `needle_box_impostor`: boxes with pictures that stand for a detailed mesh, for the glTF extension of that name.
+/// `needle_box_impostor`: box impostors for detailed meshes (NEEDLE_box_impostor).
 Package {
     name: "needle_box_impostor"
     version: "0.3.1"

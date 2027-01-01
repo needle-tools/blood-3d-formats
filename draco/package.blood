@@ -1,4 +1,4 @@
-/// `blood_draco`: reads the meshes of glTF files that use KHR_draco_mesh_compression.
+/// `blood_draco`: Draco decoder and encoder (KHR_draco_mesh_compression), with metadata.
 Package {
     name: "blood_draco"
     version: "0.3.1"

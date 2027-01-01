@@ -1,4 +1,4 @@
-/// `needle_hull_effect`: draws a hull as ice, flames and nine other effects, for the glTF extension of that name.
+/// `needle_hull_effect`: hull effects such as ice, flames, outlines and force fields (NEEDLE_hull_effect).
 Package {
     name: "needle_hull_effect"
     version: "0.3.1"

@@ -1,4 +1,4 @@
-/// `blood_gain_map`: HDR images that are stored as an SDR image plus a gain map.
+/// `blood_gain_map`: HDR gain maps in JPEG and AVIF files.
 Package {
     name: "blood_gain_map"
     version: "0.3.1"

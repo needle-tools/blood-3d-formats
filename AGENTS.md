@@ -10,4 +10,5 @@ blood-3d-formats is a workspace of Blood packages, one folder for each format. P
 - Name functions after what they do or return: `decode_f32`, `accessor_u32`, `encode_triangles`. Follow `blood guide naming`: errors are `Error`, choices are `Options`. Only make public what other packages need, with a comment that says what goes in and what comes out.
 - Exported C functions start with the name of their format, like `ktx2_transcode`. They're also listed in `ffi.symbols` of the package.
 - Files are untrusted. A damaged one gives an error, never a trap or an endless loop.
+- Mark Blood code in Markdown as `rust`. GitHub doesn't highlight `blood`.
 - Commit titles follow the same rules as the changelog: exact terms, what changed for users, imperative ("Add AVIF encoder").

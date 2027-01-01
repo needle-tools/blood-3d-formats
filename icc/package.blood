@@ -1,4 +1,4 @@
-/// `blood_icc`: ICC color profiles of images, and pixels converted to sRGB or linear light.
+/// `blood_icc`: reads ICC profiles from images and converts pixels to sRGB or linear RGB.
 Package {
     name: "blood_icc"
     version: "0.3.1"

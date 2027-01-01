@@ -1,4 +1,4 @@
-/// `blood_splats`: packs the Gaussian splats of a glTF file for drawing, and sorts them where a GPU can't.
+/// `blood_splats`: packs Gaussian splats (KHR_gaussian_splatting) into GPU buffers and sorts them by depth.
 Package {
     name: "blood_splats"
     version: "0.3.1"

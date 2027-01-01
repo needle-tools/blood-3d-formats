@@ -1,4 +1,4 @@
-/// `blood_image_light`: turns the light that comes with a glTF file (EXT_lights_image_based) into an environment texture.
+/// `blood_image_light`: converts image-based lights (EXT_lights_image_based) to an environment texture.
 Package {
     name: "blood_image_light"
     version: "0.3.1"

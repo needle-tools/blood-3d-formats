@@ -1,4 +1,4 @@
-/// `blood_exr`: OpenEXR files.
+/// `blood_exr`: OpenEXR decoder and encoder.
 Package {
     name: "blood_exr"
     version: "0.3.1"

@@ -1,10 +1,16 @@
 # 🩸 blood-3d-formats
 
-Read, edit, validate, compress and write glTF files in [Blood](https://github.com/anomalyco/blood), with decoders and encoders for everything inside: Draco, meshopt, KTX2, WebP, AVIF, HDR environments, Gaussian splats and MaterialX. ICC profiles and gain maps of ordinary images are supported, too.
+Read, edit, validate, compress and write glTF files in [Blood](https://github.com/anomalyco/blood). Includes codecs for the formats used in glTF: Draco, meshopt, KTX2, WebP, AVIF, HDR environments, Gaussian splats and MaterialX.
 
-Draco meshes decode much faster than with Google's decoder, to exactly the same values. Textures can stay compressed all the way to the GPU. And unknown extensions survive when you edit a file.
+- **Typed glTF editing.** Meshes, materials, animations and extensions are Blood structs. Unknown extensions and `extras` are preserved when you save.
+- **Fast Draco decoding.** About 3× faster than Google's decoder in the browser, with bit-identical output.
+- **Compressed textures on the GPU.** KTX2 textures are transcoded directly to BC7, ASTC, ETC2 or BC6H.
+- **Validation.** Reports the same error codes as the Khronos glTF validator, and covers more extensions.
+- **Color management.** Converts images with ICC profiles to sRGB, and reads and writes HDR gain maps such as Ultra HDR.
+- **Modular.** Every format is its own package. Most are also available as [WebAssembly and C libraries](#webassembly-and-c).
 
-Every format is a small package of its own. Use the packages in Blood, or most of them as WebAssembly or a C library.
+> [!NOTE]
+> Blood and blood-3d-formats are early pre-releases. APIs can change between versions.
 
 ## Quick start
 
@@ -12,9 +18,9 @@ Every format is a small package of its own. Use the packages in Blood, or most o
 blood pkg add github:needle-tools/blood-3d-formats@v0.3.1 --name=gltf --path=gltf
 ```
 
-Open a model, make all materials rough, and write a GLB:
+Load a model, set the roughness of every material to 1, and save it as GLB:
 
-```blood
+```rust
 namespace app
 
 fn make_rough(file: [u8]) -> Vec<u8> fails { gltf.Error, gltf.UnknownExtensions } {
@@ -34,7 +40,7 @@ fn main() -> u8 needs { std.sys.Host } {
 
 Compress a model with Draco:
 
-```blood
+```rust
 fn compress(file: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { gltf.Error, gltf_compress.Error } {
     let g = gltf.open(file, [])?
     gltf_compress.compress(mut g, gltf_compress.Options {})?
@@ -42,15 +48,15 @@ fn compress(file: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { gltf.Error,
 }
 ```
 
-Check a file for errors before you publish it:
+Count the validation errors of a file:
 
-```blood
+```rust
 fn count_errors(file: [u8]) -> u64 { gltf_validate.validate(file, [], gltf_validate.Options {}).errors }
 ```
 
-Turn a KTX2 texture into BC7 blocks for the GPU:
+Transcode a KTX2 texture with all mipmaps to BC7:
 
-```blood
+```rust
 fn to_bc7(file: [u8]) -> Option<Vec<u8>> {
     let header = blood_ktx2.EMPTY_HEADER
     if blood_ktx2.read_header(file, mut header) != blood_ktx2.OK { return .None }
@@ -64,17 +70,17 @@ fn to_bc7(file: [u8]) -> Option<Vec<u8>> {
 
 ## Packages
 
-Add a package with its `--name` and `--path`. Blood adds what it depends on. No package can access files or the network: you pass bytes in and get bytes back.
+Install a package with its `--name` and `--path` from the tables below.
 
-Some packages use several CPU cores, marked with ⚡ below. Allow it with `--caps=Scheduler`:
+Packages marked with ⚡ are multithreaded and need `--caps=Scheduler`:
 
 ```sh
 blood pkg add github:needle-tools/blood-3d-formats@v0.3.1 --name=gltf_compress --path=gltf-compress --caps=Scheduler
 ```
 
-`blood_ktx2` also needs a grant for the Zstandard package that it uses. Put this line into your `package.blood` before you add it:
+`blood_ktx2` also needs a grant for its Zstandard dependency. Add it to your `package.blood` before you install the package:
 
-```blood
+```rust
 grants: [Grant {
     via: ["blood_ktx2", "blood_zstd"]
     source: .Git { url: "https://github.com/needle-tools/blood-3d-formats.git", path: "zstd" }
@@ -86,120 +92,116 @@ grants: [Grant {
 
 | Package | Folder | What it does |
 | --- | --- | --- |
-| `gltf` | [`gltf/`](gltf) | Reads, edits and writes whole glTF files as typed data, including KHR, EXT, vendor and Needle extensions |
-| `gltf_validate` | [`gltf-validate/`](gltf-validate) | Finds errors in glTF files, with the codes of the Khronos validator |
-| `gltf_compress` ⚡ | [`gltf-compress/`](gltf-compress) | Compresses geometry and animations, decompresses them, and replaces images |
-| `gltf_load` | [`gltf-load/`](gltf-load) | Turns a glTF file into a GPU scene for renderers: one buffer with nodes, draws, materials and textures |
+| `gltf` | [`gltf/`](gltf) | Reads, edits and writes glTF 2.0 files, including KHR, EXT, vendor and Needle extensions |
+| `gltf_validate` | [`gltf-validate/`](gltf-validate) | Validates glTF files with the error codes of the Khronos validator |
+| `gltf_compress` ⚡ | [`gltf-compress/`](gltf-compress) | Compresses and decompresses geometry and animations, and replaces images |
+| `gltf_load` | [`gltf-load/`](gltf-load) | Converts a glTF file to a single GPU buffer with nodes, draws, materials and textures, for renderers |
 
 ### Formats
 
 | Package | Folder | What it does |
 | --- | --- | --- |
-| `blood_draco` | [`draco/`](draco) | Draco meshes and their metadata. Decoder with the same values as Google's, and encoder |
-| `blood_meshopt` | [`meshopt/`](meshopt) | meshopt geometry and animations. Decoder and encoder |
-| `blood_ktx2` ⚡ | [`ktx2/`](ktx2) | KTX2 textures and environments. Transcodes to BC7, ASTC, ETC2 and BC6H, and writes KTX2 files |
-| `blood_etc2` ⚡ | [`etc2/`](etc2) | ETC2 and EAC blocks. Encoder and decoder |
-| `blood_avif` ⚡ | [`avif/`](avif) | AVIF with up to 12 bits, HDR and alpha. Decoder and encoder |
-| `blood_webp` | [`webp/`](webp) | WebP, lossy and lossless. Decoder |
-| `blood_jpeg` | [`jpeg/`](jpeg) | JPEG up to the coefficients, so that a GPU can do the rest |
-| `blood_png` | [`png/`](png) | PNG up to the filtered rows, so that a GPU can do the rest |
-| `blood_hdr` ⚡ | [`hdr/`](hdr) | Radiance HDR. Decoder and encoder |
-| `blood_exr` ⚡ | [`exr/`](exr) | OpenEXR. Decoder and encoder |
-| `blood_deflate` | [`deflate/`](deflate) | deflate and zlib. Decoder |
-| `blood_zstd` ⚡ | [`zstd/`](zstd) | Zstandard. Decoder and encoder |
-| `blood_icc` | [`icc/`](icc) | ICC color profiles of PNG, JPEG, WebP, AVIF and HEIF files. Converts RGB, gray and CMYK pixels to sRGB or linear light |
-| `blood_gain_map` | [`gain-map/`](gain-map) | Gain maps of JPEG (Ultra HDR) and AVIF files: an SDR image that turns into HDR on displays that can show it. Reads, applies, makes and writes them |
-| `materialx` | [`materialx/`](materialx) | MaterialX materials as numbers and WGSL |
+| `blood_draco` | [`draco/`](draco) | Draco decoder and encoder, with metadata |
+| `blood_meshopt` | [`meshopt/`](meshopt) | meshopt decoder and encoder for geometry and animations |
+| `blood_ktx2` ⚡ | [`ktx2/`](ktx2) | KTX2 reader and writer. Transcodes textures and environments to BC7, ASTC, ETC2 and BC6H |
+| `blood_etc2` ⚡ | [`etc2/`](etc2) | ETC2 and EAC decoder and encoder |
+| `blood_avif` ⚡ | [`avif/`](avif) | AVIF decoder and encoder with up to 12 bits per channel, HDR and alpha |
+| `blood_webp` | [`webp/`](webp) | WebP decoder, lossy and lossless |
+| `blood_jpeg` | [`jpeg/`](jpeg) | JPEG entropy decoder. Outputs DCT coefficients for decoding on the GPU |
+| `blood_png` | [`png/`](png) | PNG decompressor. Outputs filtered scanlines for decoding on the GPU |
+| `blood_hdr` ⚡ | [`hdr/`](hdr) | Radiance HDR decoder and encoder |
+| `blood_exr` ⚡ | [`exr/`](exr) | OpenEXR decoder and encoder |
+| `blood_deflate` | [`deflate/`](deflate) | deflate and zlib decoder |
+| `blood_zstd` ⚡ | [`zstd/`](zstd) | Zstandard decoder and encoder |
+| `blood_icc` | [`icc/`](icc) | Reads ICC profiles from PNG, JPEG, WebP, AVIF and HEIF files, and converts RGB, gray and CMYK pixels to sRGB or linear RGB |
+| `blood_gain_map` | [`gain-map/`](gain-map) | Reads, applies, creates and writes HDR gain maps in JPEG (Ultra HDR) and AVIF files |
+| `materialx` | [`materialx/`](materialx) | Converts MaterialX materials to shader parameters and WGSL |
 
-### Several cores for one file
+### Multithreaded decoding
 
-These decode a single large file faster. Most functions have the same names as in the package above, and small files still take one core. They need `--caps=Scheduler`, the packages above don't.
-
-| Package | Folder | What runs on several cores |
+| Package | Folder | Multithreaded part |
 | --- | --- | --- |
-| `blood_draco.parallel` ⚡ | [`draco/parallel/`](draco/parallel) | Decoding and encoding the attributes of a mesh |
-| `blood_meshopt.parallel` ⚡ | [`meshopt/parallel/`](meshopt/parallel) | Encoding vertices, and the filters when decoding |
-| `blood_png.parallel` ⚡ | [`png/parallel/`](png/parallel) | Decompressing and unfiltering |
+| `blood_draco.parallel` ⚡ | [`draco/parallel/`](draco/parallel) | Attribute decoding and encoding |
+| `blood_meshopt.parallel` ⚡ | [`meshopt/parallel/`](meshopt/parallel) | Vertex encoding, and filters when decoding |
+| `blood_png.parallel` ⚡ | [`png/parallel/`](png/parallel) | Decompression and unfiltering |
 | `blood_jpeg.parallel` ⚡ | [`jpeg/parallel/`](jpeg/parallel) | Entropy decoding of baseline files |
 | `blood_webp.parallel` ⚡ | [`webp/parallel/`](webp/parallel) | Prediction, filtering and color conversion of lossy files |
-| `blood_deflate.parallel` ⚡ | [`deflate/parallel/`](deflate/parallel) | Decompressing |
-| `gltf_validate.parallel` ⚡ | [`gltf-validate/parallel/`](gltf-validate/parallel) | Checking the values of accessors |
+| `blood_deflate.parallel` ⚡ | [`deflate/parallel/`](deflate/parallel) | Decompression |
+| `gltf_validate.parallel` ⚡ | [`gltf-validate/parallel/`](gltf-validate/parallel) | Accessor value checks |
 
 `blood_png.parallel` needs a grant like `blood_ktx2`, with `via: ["blood_png.parallel", "blood_deflate.parallel"]`.
 
 ### glTF extensions
 
-Their folders have the names of the extensions.
-
 | Package | Folder | What it does |
 | --- | --- | --- |
-| `blood_splats` | [`extensions/KHR_gaussian_splatting/`](extensions/KHR_gaussian_splatting) | Packs Gaussian splats for the GPU and sorts them |
-| `blood_image_light` | [`extensions/EXT_lights_image_based/`](extensions/EXT_lights_image_based) | Turns the light in a glTF file into an environment texture |
-| `needle_hull_effect` | [`extensions/NEEDLE_hull_effect/`](extensions/NEEDLE_hull_effect) | Ice, flames, outlines, force fields and more |
+| `blood_splats` | [`extensions/KHR_gaussian_splatting/`](extensions/KHR_gaussian_splatting) | Packs Gaussian splats into GPU buffers and sorts them by depth |
+| `blood_image_light` | [`extensions/EXT_lights_image_based/`](extensions/EXT_lights_image_based) | Converts image-based lights to an environment texture |
+| `needle_hull_effect` | [`extensions/NEEDLE_hull_effect/`](extensions/NEEDLE_hull_effect) | Hull effects such as ice, flames, outlines and force fields |
 | `needle_mesh_impostor` | [`extensions/NEEDLE_mesh_impostor/`](extensions/NEEDLE_mesh_impostor) | Octahedral impostors |
 | `needle_box_impostor` | [`extensions/NEEDLE_box_impostor/`](extensions/NEEDLE_box_impostor) | Box impostors |
 | `needle_pixel_impostor` | [`extensions/NEEDLE_pixel_impostor/`](extensions/NEEDLE_pixel_impostor) | Voxel impostors |
 
-The `NEEDLE_` packages are the Blood version of [@needle-tools/three-mesh-effects](https://www.npmjs.com/package/@needle-tools/three-mesh-effects). Call `expand()`, and the extension becomes ordinary meshes and materials. [`mesh-effects/`](mesh-effects) isn't an extension: it holds the shader code that they share.
+The `NEEDLE_` packages are Blood ports of [@needle-tools/three-mesh-effects](https://www.npmjs.com/package/@needle-tools/three-mesh-effects). `expand()` replaces the extension with regular meshes and materials.
 
 ## Edit glTF files
 
-`gltf.open(file, external)` takes a GLB, or a .gltf with its buffers and images as `external`. Names follow the glTF specification: `g.meshes[0].primitives[0].material`, `g.materials[0].khr_materials_clearcoat`. Every reference has a type of its own, so the compiler catches an `AccessorId` where a `MaterialId` belongs.
+`gltf.open(file, external)` opens a GLB, or a .gltf with its buffers and images passed as `external`. Properties are named as in the glTF specification: `g.meshes[0].primitives[0].material`, `g.materials[0].khr_materials_clearcoat`. Indices are typed, so passing an `AccessorId` as a `MaterialId` is a compile error.
 
 | Function | What it does |
 | --- | --- |
-| `g.accessor_f32(id)`, `g.accessor_u32(id)`, `g.accessor_bytes(id)` | Reads the values of an accessor, also normalized and sparse ones |
+| `g.accessor_f32(id)`, `g.accessor_u32(id)`, `g.accessor_bytes(id)` | Reads accessor values, including normalized and sparse accessors |
 | `g.buffer_view_bytes(id)` | Reads a buffer view |
-| `g.add_accessor_f32(…)`, `g.add_indices(…)`, `g.add_buffer_view(…)`, `g.add_primitive(…)` | Adds data |
-| `g.world_matrices(scene)` | Returns all nodes of a scene with their world matrices |
-| `g.prune(kinds, allow_unknown)` | Removes everything that nothing refers to |
-| `g.dedup(allow_unknown)` | Merges equal accessors, images, textures, samplers, materials and meshes |
-| `g.remove(kind, indices, allow_unknown)` | Removes things, and whatever can't exist without them |
-| `g.resample(tolerance)` | Removes keyframes that interpolation gives anyway |
-| `g.to_glb()`, `g.to_gltf(uri)`, `g.to_json()` | Writes the file |
+| `g.add_accessor_f32(…)`, `g.add_indices(…)`, `g.add_buffer_view(…)`, `g.add_primitive(…)` | Adds accessors, buffer views and primitives |
+| `g.world_matrices(scene)` | Returns the world matrix of every node in a scene |
+| `g.prune(kinds, allow_unknown)` | Removes unused objects |
+| `g.dedup(allow_unknown)` | Merges duplicate accessors, images, textures, samplers, materials and meshes |
+| `g.remove(kind, indices, allow_unknown)` | Removes objects and everything that depends on them |
+| `g.resample(tolerance)` | Removes redundant keyframes within a tolerance |
+| `g.to_glb()`, `g.to_gltf(uri)`, `g.to_json()` | Saves as GLB, .gltf or JSON |
 
-Indices stay correct when things move, including those in extensions and animation pointers.
+All indices are updated when objects are removed or merged, including those in extensions and animation pointers.
 
-Unknown extensions and `extras` are kept in `untyped` and written again unchanged. An unknown extension could refer to things by index, so `prune`, `dedup` and `remove` fail and name it. If you know that it's safe, list it in `allow_unknown`.
+Unknown extensions and `extras` are stored in `untyped` and saved unchanged. Because an unknown extension may contain indices, `prune`, `dedup` and `remove` return an error with its name. To proceed anyway, add the extension to `allow_unknown`.
 
 ## Compress glTF files
 
 | Function | What it does |
 | --- | --- |
-| `gltf_compress.compress(mut g, options)` | Compresses geometry with Draco or meshopt, and replaces images |
-| `gltf_compress.decompress(mut g)` | Decodes all Draco and meshopt data, so that any glTF program can read the file |
+| `gltf_compress.compress(mut g, options)` | Compresses geometry with Draco or meshopt, and optionally replaces images |
+| `gltf_compress.decompress(mut g)` | Converts Draco and meshopt data back to regular accessors |
 
 | Codec | Triangles | Morph targets | Animations and skins | Best for |
 | --- | --- | --- | --- | --- |
 | `.Draco` | Draco | meshopt | Unchanged | Smallest files |
 | `.Meshopt` | meshopt | meshopt | meshopt | Fastest loading |
 
-`options.images` replaces images with PNG, JPEG, WebP, AVIF or KTX2 files that you have encoded. Textures get the extension that the new format needs. Whatever can't be compressed stays as it is, with a note in `g.notes`.
+To replace images, pass encoded PNG, JPEG, WebP, AVIF or KTX2 files in `options.images`. The matching texture extension is added automatically. Data that can't be compressed is left unchanged and reported in `g.notes`.
 
 ## Validate glTF files
 
-`gltf_validate` uses the codes, severities and JSON pointers of the [Khronos validator](https://github.com/KhronosGroup/glTF-Validator). It also checks extensions that the original skips, and follows animation pointers to their target. To check the contents of Draco or meshopt data, decompress the file first.
+`gltf_validate` reports the same codes, severities and JSON pointers as the [Khronos glTF validator](https://github.com/KhronosGroup/glTF-Validator). It also validates additional extensions and the targets of animation pointers. Draco and meshopt data is only checked after decompression with `gltf_compress.decompress()`.
 
 ```sh
 blood run gltf_validate.try.main -- model.glb
 ```
 
-## Draw glTF files
+## Render glTF files
 
-`gltf_load.build_gpu_scene(json)` turns the JSON of a glTF file into a GPU scene: nodes, draws, materials, textures, lights and animations as one list of 32-bit words. Upload it as a storage buffer, and shaders can read all of it by index. It also lists which bytes of the file belong on the GPU, so you never build objects in between.
+`gltf_load.build_gpu_scene(json)` converts the JSON of a glTF file to one storage buffer with its nodes, draws, materials, textures, lights and animations. Shaders access them by index.
 
-[docs/gpu-scene.md](docs/gpu-scene.md) has the layout, an example, and how to add extensions of your own.
+See [docs/gpu-scene.md](docs/gpu-scene.md) for the buffer layout, an example and custom extensions.
 
 ## Supported formats
 
-Blood's own `image` package reads and writes ordinary JPEG and PNG pixels. `blood_jpeg` and `blood_png` stop before there are pixels, so a GPU can finish the work and the uncompressed image is never in memory.
+To decode JPEG and PNG to pixels on the CPU, use Blood's `image` package. `blood_jpeg` and `blood_png` output intermediate data for decoding on the GPU, which avoids holding the uncompressed image in CPU memory.
 
 | Format | In glTF | Decode to pixels or data | Decode for the GPU | Encode | Not supported |
 | --- | --- | --- | --- | --- | --- |
 | Draco | `KHR_draco_mesh_compression` | `blood_draco` | – | `blood_draco` | Triangle strips |
 | meshopt | `EXT_meshopt_compression`, `KHR_meshopt_compression` | `blood_meshopt` | – | `blood_meshopt` | – |
-| JPEG | Core | Blood's `image` | `blood_jpeg`: coefficients | Blood's `image` | 12-bit, lossless and arithmetic coding |
-| PNG | Core | Blood's `image` | `blood_png`: rows | Blood's `image` | – |
+| JPEG | Core | Blood's `image` | `blood_jpeg`: DCT coefficients | Blood's `image` | 12-bit, lossless and arithmetic coding |
+| PNG | Core | Blood's `image` | `blood_png`: filtered scanlines | Blood's `image` | – |
 | WebP | `EXT_texture_webp` | `blood_webp`: RGBA | `blood_webp`: YUV, if lossy without alpha | Lossless: Blood's `image` | Animations, lossy encoding |
 | AVIF | `EXT_texture_avif` | `blood_avif`: RGBA, half floats | `blood_avif`: YUV and alpha | `blood_avif` | Animations, progressive layers |
 | KTX2 | `KHR_texture_basisu` | `blood_ktx2` | `blood_ktx2` | `blood_ktx2`, from encoded blocks | Arrays, volumes |
@@ -207,31 +209,31 @@ Blood's own `image` package reads and writes ordinary JPEG and PNG pixels. `bloo
 | ↳ UASTC | In KTX2 | RGBA | BC7, ASTC | – | – |
 | ↳ UASTC HDR 4x4, ASTC HDR 4x4, BC6H | In KTX2 | Half floats | BC6H, ASTC HDR, RGB9E5 | – | – |
 | ↳ ETC2, EAC | In KTX2 | `blood_etc2` | Unchanged | `blood_etc2` | Signed EAC, 1-bit alpha |
-| Radiance HDR | Environments | `blood_hdr`: floats, half floats | `blood_hdr`: RGBE rows | `blood_hdr` | – |
+| Radiance HDR | Environments | `blood_hdr`: floats, half floats | `blood_hdr`: RGBE scanlines | `blood_hdr` | – |
 | OpenEXR | Environments | `blood_exr`: floats, half floats | `blood_exr`: chunks | `blood_exr` | Multi-part and deep files, encoding tiles |
 | Zstandard | In KTX2 | `blood_zstd` | – | `blood_zstd` | – |
 | deflate, zlib | In PNG, OpenEXR and KTX2 | `blood_deflate` | – | Blood's `std.compress` | – |
 
 ### Color profiles and gain maps
 
-Decoders leave ICC profiles and gain maps alone: glTF requires that color profiles in textures are ignored. Use these packages for other images and for environments.
+glTF requires color profiles in textures to be ignored, so the image decoders don't apply them. Use these packages for other images:
 
 | | PNG | JPEG | WebP | AVIF | Not supported |
 | --- | --- | --- | --- | --- | --- |
 | ICC profiles, `blood_icc` | Read | Read, also CMYK | Read | Read | Perceptual intent, black point compensation |
-| Gain maps, `blood_gain_map` | – | Read and write: ISO 21496-1, Ultra HDR. Read: Apple's older form | – | Read and write: ISO 21496-1 | HEIC |
+| Gain maps, `blood_gain_map` | – | Read and write: ISO 21496-1, Ultra HDR. Read: Apple's older format | – | Read and write: ISO 21496-1 | HEIC |
 
 Convert decoded pixels to sRGB:
 
-```blood
+```rust
 fn to_srgb(file: [u8], mut pixels: [u8]) fails { blood_icc.Error } {
     blood_icc.Profile.of_image(file)?.rgba8_to_srgb8(mut pixels)?
 }
 ```
 
-Make the HDR image of an AVIF file with a gain map, as linear half floats:
+Decode an AVIF file with a gain map to linear HDR half floats:
 
-```blood
+```rust
 fn to_hdr(file: [u8]) -> Vec<u16> needs { std.tasks.Tasks } fails { blood_avif.Error, blood_gain_map.Error } {
     let image = blood_avif.File.open(file)?
     let base = image.decode_f16()?
@@ -246,7 +248,7 @@ fn to_hdr(file: [u8]) -> Vec<u16> needs { std.tasks.Tasks } fails { blood_avif.E
 
 ## WebAssembly and C
 
-`./build.sh` builds WebAssembly into `wasm/`. Name packages to build only those:
+`./build.sh` builds all WebAssembly modules to `wasm/`. To build specific ones, pass the output folder and their names:
 
 ```sh
 ./build.sh wasm ktx2 draco
@@ -261,7 +263,7 @@ fn to_hdr(file: [u8]) -> Vec<u16> needs { std.tasks.Tasks } fails { blood_avif.E
 | `draco.wasm` | 148 KB | 60 KB |
 | `webp.wasm` | 136 KB | 51 KB |
 | `icc.wasm` | 76 KB | 35 KB |
-| `gain-map_write.wasm`, making and writing | 58 KB | 26 KB |
+| `gain-map_write.wasm`, creating and writing | 58 KB | 26 KB |
 | `gain-map.wasm`, reading and applying | 47 KB | 20 KB |
 | `jpeg.wasm` | 46 KB | 19 KB |
 | `etc2.wasm` | 45 KB | 15 KB |
@@ -273,13 +275,13 @@ fn to_hdr(file: [u8]) -> Vec<u16> needs { std.tasks.Tasks } fails { blood_avif.E
 | `KHR_gaussian_splatting.wasm` | 19 KB | 8 KB |
 | `hdr.wasm` | 6 KB | 3 KB |
 
-For a native library with a C interface:
+To build a native library with a C API:
 
 ```sh
 blood build blood_draco.cabi --emit cdylib
 ```
 
-The `cabi/` folder of a package lists its exported functions.
+The exported functions are in the `cabi/` folder of each package.
 
 ## Performance
 
@@ -293,7 +295,7 @@ Measured on an M2 Max.
 
 ## Development
 
-Blood is an early pre-release, and so is blood-3d-formats. You need Blood 0.0.30 on macOS or Linux. WebAssembly also needs `wasm-ld`, and on Linux clang and LLD 19 or newer.
+Requires Blood 0.0.30 on macOS or Linux. WebAssembly builds also require `wasm-ld`, and on Linux clang and LLD 19 or newer.
 
 ```sh
 blood check
@@ -301,15 +303,15 @@ blood test --release
 ./build.sh
 ```
 
-[AGENTS.md](AGENTS.md) describes the repository and the generated files. If a file isn't read correctly, please open an issue and attach it.
+See [AGENTS.md](AGENTS.md) for the repository structure and generated files. If a file doesn't load correctly, please open an issue and attach it.
 
 ## License
 
 Copyright © 2026 Needle Tools GmbH. Open source under the [MIT License](LICENSE): free to use, fork and ship anywhere.
 
-Parts of the code follow other projects and keep their licenses. [NOTICE.md](NOTICE.md) lists all of them, and what to include when you ship a program.
+Some packages are based on other open-source projects and keep their licenses. [NOTICE.md](NOTICE.md) has the full list and the notices to include with your app.
 
-| Part | Follows | License |
+| Package | Based on | License |
 | --- | --- | --- |
 | [`draco/`](draco) | Draco | [Apache 2.0](draco/LICENSE) |
 | [`materialx/`](materialx) | MaterialX, Open Shading Language | Apache 2.0, BSD 3-Clause |
@@ -317,6 +319,6 @@ Parts of the code follow other projects and keep their licenses. [NOTICE.md](NOT
 | [`exr/`](exr) | OpenEXR | BSD 3-Clause |
 | [`meshopt/`](meshopt) | meshoptimizer | MIT |
 
-Programs that include [`avif/`](avif) must ship the AV1 patent license in [PATENTS.md](PATENTS.md).
+Apps that include [`avif/`](avif) must ship the AV1 patent license in [PATENTS.md](PATENTS.md).
 
 Made by [Needle](https://needle.tools).

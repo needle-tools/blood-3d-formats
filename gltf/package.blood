@@ -1,4 +1,4 @@
-/// `gltf`: a glTF file as typed data that can be read, changed and written.
+/// `gltf`: reads, edits and writes glTF files as typed data.
 Package {
     name: "gltf"
     version: "0.3.1"

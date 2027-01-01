@@ -1,4 +1,4 @@
-/// `blood_meshopt`: unpacks the buffer views of glTF files that use EXT_meshopt_compression or KHR_meshopt_compression.
+/// `blood_meshopt`: meshopt decoder and encoder (EXT_meshopt_compression, KHR_meshopt_compression).
 Package {
     name: "blood_meshopt"
     version: "0.3.1"

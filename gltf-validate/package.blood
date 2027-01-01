@@ -1,4 +1,4 @@
-/// `gltf_validate`: finds what's wrong in a glTF file, with the codes of the Khronos validator.
+/// `gltf_validate`: validates glTF files with the error codes of the Khronos validator.
 Package {
     name: "gltf_validate"
     version: "0.3.1"

@@ -1,4 +1,4 @@
-/// `blood_hdr`: Radiance .hdr files.
+/// `blood_hdr`: Radiance HDR decoder and encoder.
 Package {
     name: "blood_hdr"
     version: "0.3.1"

@@ -1,4 +1,4 @@
-/// `blood_webp`: lossy and lossless WebP files with alpha.
+/// `blood_webp`: WebP decoder, lossy and lossless, with alpha.
 Package {
     name: "blood_webp"
     version: "0.3.1"

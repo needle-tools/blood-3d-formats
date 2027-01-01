@@ -1,16 +1,16 @@
 # GPU scene
 
-A GPU scene is a whole glTF scene as one list of 32-bit words: nodes, draws, materials, textures, lights and animations. Upload it as a storage buffer, and shaders read everything by index. There are no objects to build and no uniforms to update for each mesh.
+A GPU scene is a glTF scene in a single storage buffer of 32-bit words, with its nodes, draws, materials, textures, lights and animations. Shaders access everything by index, without per-mesh uniforms.
 
-`gltf_load.build_gpu_scene(json)` makes one from the JSON of a glTF file. It doesn't read the binary data. It lists which bytes of the file the GPU needs, and your program copies them into a second buffer, the geometry buffer.
+`gltf_load.build_gpu_scene(json)` creates it from the JSON of a glTF file, without reading the binary data. The scene lists the byte ranges that the GPU needs. Copy them to a second buffer, the geometry buffer.
 
-The layout can change between versions. Word 0 is its version, `VERSION`.
+The layout can change between versions. Word 0 contains the layout version, `VERSION`.
 
 ## Example
 
 Count the triangles of a scene:
 
-```blood
+```rust
 fn count_triangles(json: [u8]) -> u32 fails { gltf_load.Error } {
     let scene = gltf_load.build_gpu_scene(json)?
     let first_draw = scene[4].to_u64()
@@ -25,7 +25,7 @@ fn count_triangles(json: [u8]) -> u32 fails { gltf_load.Error } {
 | `json` | A `.gltf` file, or the JSON chunk of a `.glb` |
 | `variant` | One of the file's material variants, from 0. Optional |
 | `scene` | One of the file's scenes, from 0. Without it, the default scene |
-| `more` | Extensions of your own, see [below](#extensions-of-your-own) |
+| `more` | Custom extensions, see [below](#custom-extensions) |
 | `sun` | An additional directional light: direction towards it, and its intensity |
 
 | Error | |
@@ -35,7 +35,7 @@ fn count_triangles(json: [u8]) -> u32 fails { gltf_load.Error } {
 | `NoScene` | There is nothing to draw |
 | `UnsupportedExtension` | The file requires an unknown extension. The error has its name |
 
-Decode Draco and meshopt data first, with `gltf_compress.decompress()`, or with `blood_draco` and `blood_meshopt`. Files that still require these extensions give an error.
+Decode Draco and meshopt data first, with `gltf_compress.decompress()`, or with `blood_draco` and `blood_meshopt`. Files that still require these extensions return an error.
 
 ## Header
 
@@ -99,18 +99,18 @@ A format is the stride in words, values << 8, component type - 5120 << 12, and 1
 
 [gpu_scene.blood](../gltf-load/gpu_scene.blood) describes the entries of the other lists next to the functions that write them.
 
-## Extensions of your own
+## Custom extensions
 
-[extensions.blood](../gltf-load/extensions.blood) has one list of all extensions, `known_extensions()`. Pass your own as `more`:
+`known_extensions()` in [extensions.blood](../gltf-load/extensions.blood) returns all built-in extensions. Pass your own as `more`:
 
-```blood
+```rust
 let mine = gltf_load.Extension { name: "MY_colors", numbers: [gltf_load.MaterialNumber { key: "color", word: 0, count: 4, default: 1.0 }] }
 let scene = gltf_load.build_gpu_scene(json, .None, .None, [mine])?
 ```
 
-This one reads four numbers from `MY_colors.color` into the base color of a material. An extension with the name of a built-in one replaces it.
+This example maps the four components of `MY_colors.color` to the base color of a material. To replace a built-in extension, use the same name.
 
 ## Other languages
 
-`gltf-load.wasm` exports `gltf_build_gpu_scene` and `gltf_known_extensions`, and `blood build gltf_load.cabi --emit cdylib` makes a native library with the same functions. [cabi.blood](../gltf-load/cabi/cabi.blood) describes their parameters.
+`gltf-load.wasm` exports `gltf_build_gpu_scene` and `gltf_known_extensions`, and `blood build gltf_load.cabi --emit cdylib` builds a native library with the same functions. [cabi.blood](../gltf-load/cabi/cabi.blood) describes their parameters.
 

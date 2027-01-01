@@ -1,4 +1,4 @@
-/// `blood_png`: the rows of PNG files.
+/// `blood_png`: PNG decompressor. Outputs filtered scanlines for decoding on the GPU.
 Package {
     name: "blood_png"
     version: "0.3.1"

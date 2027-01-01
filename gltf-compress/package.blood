@@ -1,4 +1,4 @@
-/// `gltf_compress`: compresses the meshes, animations and pictures of glTF files, and decompresses them again.
+/// `gltf_compress`: compresses and decompresses geometry and animations of glTF files, and replaces images.
 Package {
     name: "gltf_compress"
     version: "0.3.1"

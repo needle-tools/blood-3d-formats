@@ -1,4 +1,4 @@
-/// `blood_avif`: AVIF files, with HDR and alpha.
+/// `blood_avif`: AVIF decoder and encoder, with HDR and alpha.
 Package {
     name: "blood_avif"
     version: "0.3.1"

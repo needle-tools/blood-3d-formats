@@ -1,4 +1,4 @@
-/// `needle_mesh_impostor`: octahedral impostors, a card that stands for a detailed mesh, for the glTF extension of that name.
+/// `needle_mesh_impostor`: octahedral impostors for detailed meshes (NEEDLE_mesh_impostor).
 Package {
     name: "needle_mesh_impostor"
     version: "0.3.1"

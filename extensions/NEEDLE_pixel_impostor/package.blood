@@ -1,4 +1,4 @@
-/// `needle_pixel_impostor`: voxels that stand for a detailed mesh, for the glTF extension of that name.
+/// `needle_pixel_impostor`: voxel impostors for detailed meshes (NEEDLE_pixel_impostor).
 Package {
     name: "needle_pixel_impostor"
     version: "0.3.1"

@@ -1,4 +1,4 @@
-/// `blood_etc2`: ETC2 and EAC blocks from pixels, and back.
+/// `blood_etc2`: ETC2 and EAC decoder and encoder.
 Package {
     name: "blood_etc2"
     version: "0.3.1"
