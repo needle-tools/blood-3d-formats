@@ -1,0 +1,62 @@
+namespace blood_deflate.deflate_tests
+
+/// Bytes with copies from `back` bytes before, so that copies of every distance overlap
+@overflow(wrap)
+priv fn repeats(size: u64, back: u64, values: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(size)
+    let x = back * 0x9e3779b97f4a7c15 + values
+    while out.len() < size {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        if out.len() >= back && x & 3 != 0 { for _ in 0..(x >> 16) % 300 { if out.len() < size { out.push(out[out.len() - back]) } } }
+        else { out.push(((x >> 24) % values).to_u8()) }
+    }
+    out
+}
+priv fn padded(z: Vec<u8>) -> Vec<u8> { let r = z.clone(); for _ in 0..16 { r.push(0u8) }; r }
+
+test "copies of every short distance and every number of byte values inflate to the same bytes" {
+    for back in [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 15, 16, 17, 31, 32, 33, 1000] { for values in [1u64, 2, 3, 20, 256] { for level in [1u8, 6] {
+        let raw = repeats(20000, back, values)
+        let z = std.compress.deflate.deflate_zlib_level(raw, level)
+        let out = std.Vec.zeroed_u8(raw.len() + 64)
+        assert blood_deflate.inflate_checked(padded(z), z.len(), mut out, raw.len())
+        assert out[0..raw.len()] == raw[..]
+    } } }
+}
+
+test "damaged streams end without a trap, and short ones are refused" {
+    let raw = repeats(6000, 5, 60)
+    let z = std.compress.deflate.deflate_zlib_level(raw, 6u8)
+    let out = std.Vec.zeroed_u8(raw.len() + 64)
+    for i in 0..z.len() {
+        let bad = padded(z)
+        bad[i] = bad[i] ^ (1u8 << (i & 7).to_u8())
+        // the checksum isn't verified, so a changed literal may pass
+        let fine = blood_deflate.inflate_checked(bad, z.len(), mut out, raw.len())
+        let short = std.Vec.zeroed_u8(i + 16)
+        for k in 0..i { short[k] = z[k] }
+        // the last four bytes are the checksum
+        if i + 5 < z.len() { assert !blood_deflate.inflate_checked(short, i, mut out, raw.len()) }
+    }
+}
+
+test "codes with too many or too few lengths are refused" {
+    // blocks with their own codes, made of bytes that look random
+    let x: u64 = 88172645463325252
+    let out = std.Vec.zeroed_u8(5000 + 64)
+    for _ in 0..3000u64 {
+        let bad = std.Vec.zeroed_u8(200 + 16)
+        for k in 0..200u64 {
+            x = x ^ (x << 13)
+            x = x ^ (x >> 7)
+            x = x ^ (x << 17)
+            bad[k] = (x >> 24 & 255).to_u8()
+        }
+        bad[0] = 0x78u8
+        bad[1] = 0x01u8
+        bad[2] = (bad[2] & 0xf8u8) | 5u8
+        assert !blood_deflate.inflate_checked(bad, 200, mut out, 5000)
+    }
+}

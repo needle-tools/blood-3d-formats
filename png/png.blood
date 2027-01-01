@@ -16,68 +16,54 @@ priv fn as_words(v: simd<u8, 16>) -> simd<u32, 4> {
     std.simd.u32x4.load(t, 0)
 }
 
+/// How the rows of a group are filtered: all with Paeth, all with Average, or anything
+priv const PAETH: u32 = 0
+priv const AVERAGE: u32 = 1
+priv const ANY: u32 = 2
+
+/// The neighbour that Paeth chooses. That is the smaller of `a` and `b` if `c` is at least twice as far from it as from the larger one, the larger one if it is the other way around, and else `c`.
+/// Outside of the two, `c` has no distance to the closer one
 @inline(always)
-@overflow(wrap)
-priv fn byte_mask(f: u8, a: bool, b: bool) -> u32 {
-    let on = (a && (f == 1u8 || f == 3u8 || f == 4u8)) || (b && (f == 2u8 || f == 3u8 || f == 4u8)) || (!a && !b && f == 4u8)
-    if on { 0xffffffff } else { 0 }
+priv fn paeth(a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>) -> simd<u8, 16> {
+    let low = std.simd.u8x16.min(a, b)
+    let high = std.simd.u8x16.max(a, b)
+    let below = std.simd.u8x16.sat_sub(c, low)
+    let above = std.simd.u8x16.sat_sub(high, c)
+    let p = std.simd.u8x16.select(below >= std.simd.u8x16.sat_add(above, above), low, c)
+    std.simd.u8x16.select(above >= std.simd.u8x16.sat_add(below, below), high, p)
 }
 
 @inline(always)
-@overflow(wrap)
-priv fn pixel(b: [u8], at: u64, n: u64) -> u32 {
-    if n == 4 { return std.bytes.load_u32_le(b, at) }
-    if n == 3 { return b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) }
-    if n == 2 { return b[at].to_u32() | (b[at + 1].to_u32() << 8) }
-    b[at].to_u32()
-}
+priv fn average(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.wrapping_add(a & b, (a ^ b) >> std.simd.u8x16.splat(1u8)) }
 
+/// The predicted bytes. m: per row, which neighbours its filter uses (left, above, above left, average)
 @inline(always)
-@overflow(wrap)
-priv fn put_pixel(v: u32, mut b: [u8], at: u64, n: u64) {
-    for k in 0..n { b[at + k] = ((v >> (k * 8).to_u32()) & 255).to_u8() }
-}
-
-/// The predicted bytes. m: per row, which neighbours its filter uses (x left, y above, z above left, v average).
-@inline(always)
-@overflow(wrap)
-priv fn predict(a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>, m: [simd<u8, 16>; 4], avg: bool) -> simd<u8, 16> {
-    let zero = std.simd.u8x16.splat(0u8)
+priv fn predict(a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>, m: [simd<u8, 16>; 4], kind: u32) -> simd<u8, 16> {
+    if kind == PAETH { return paeth(a, b, c) }
+    if kind == AVERAGE { return average(a, b) }
+    // Sub, Up and None are Paeth with some neighbours set to zero
     let x = a & m[0]
     let y = b & m[1]
-    let z = c & m[2]
-    // |y - z|, |x - z|, and |x + y - 2z| without leaving 8 bits: a difference when z lies between, else a sum
-    let yz = std.simd.u8x16.sat_sub(y, z)
-    let zy = std.simd.u8x16.sat_sub(z, y)
-    let xz = std.simd.u8x16.sat_sub(x, z)
-    let zx = std.simd.u8x16.sat_sub(z, x)
-    let pa = std.simd.u8x16.max(yz, zy)
-    let pb = std.simd.u8x16.max(xz, zx)
-    let up = std.simd.u8x16.sat_add(yz, xz)
-    let down = std.simd.u8x16.sat_add(zy, zx)
-    let pc = std.simd.u8x16.max(std.simd.u8x16.sat_sub(up, down), std.simd.u8x16.sat_sub(down, up))
-    let bc = std.simd.u8x16.select(std.simd.u8x16.max(pb, pc) == pc, y, z)
-    let least = std.simd.u8x16.min(pb, pc)
-    let p = std.simd.u8x16.select(std.simd.u8x16.max(pa, least) == least, x, bc)
-    if avg {
-        let half = std.simd.u8x16.wrapping_add(x & y, as_bytes((as_words(x ^ y) >> 1) & std.simd.u32x4.splat(0x7f7f7f7f)))
-        return std.simd.u8x16.select(m[3] == zero, p, half)
-    }
-    p
+    std.simd.u8x16.select(m[3] == std.simd.u8x16.splat(0u8), paeth(x, y, c & m[2]), average(x, y))
 }
 
 /// `v` with row k's pixel in front.
 @inline(always)
 priv fn front(v: simd<u8, 16>, k: u32) -> simd<u8, 16> { std.simd.u8x16.alignr(v, v, k * 4) }
 
-/// How four pixels of `n` bytes become one per word, where the bytes above a smaller pixel are zero, and back.
-@overflow(wrap)
-priv fn orders(n: u64) -> [simd<u8, 16>; 2] {
-    let apart = [255u8; 16]
-    let together = [255u8; 16]
-    for i in 0..4 { for c in 0..n { apart[i * 4 + c] = (i * n + c).to_u8(); together[i * n + c] = (i * 4 + c).to_u8() } }
-    [std.simd.u8x16.load(apart, 0), std.simd.u8x16.load(together, 0)]
-}
+/// For each size of a pixel: how four pixels become one per word, where the bytes above a smaller pixel are zero, and back
+priv const APART: [u8; 64] = [
+    0, 255, 255, 255, 1, 255, 255, 255, 2, 255, 255, 255, 3, 255, 255, 255,
+    0, 1, 255, 255, 2, 3, 255, 255, 4, 5, 255, 255, 6, 7, 255, 255,
+    0, 1, 2, 255, 3, 4, 5, 255, 6, 7, 8, 255, 9, 10, 11, 255,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+]
+priv const TOGETHER: [u8; 64] = [
+    0, 4, 8, 12, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    0, 1, 4, 5, 8, 9, 12, 13, 255, 255, 255, 255, 255, 255, 255, 255,
+    0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 255, 255, 255, 255,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+]
 
 @inline(always)
 priv fn pixels(b: [u8], at: u64, apart: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.swizzle(std.simd.u8x16.load(b, at), apart) }
@@ -89,118 +75,204 @@ priv fn put_pixels(v: simd<u8, 16>, mut b: [u8], at: u64, together: simd<u8, 16>
 /// Rows become columns, words at a time.
 @inline(always)
 priv fn turn(v: [simd<u8, 16>; 4]) -> [simd<u8, 16>; 4] {
-    let a = as_words(v[0])
-    let b = as_words(v[1])
-    let c = as_words(v[2])
-    let d = as_words(v[3])
-    [column(a, b, c, d, 0), column(a, b, c, d, 1), column(a, b, c, d, 2), column(a, b, c, d, 3)]
+    let a = low_words(v[0], v[1])
+    let b = low_words(v[2], v[3])
+    let c = high_words(v[0], v[1])
+    let d = high_words(v[2], v[3])
+    [low_half(a, b), high_half(a, b), low_half(c, d), high_half(c, d)]
 }
 
 @inline(always)
-priv fn column(a: simd<u32, 4>, b: simd<u32, 4>, c: simd<u32, 4>, d: simd<u32, 4>, k: u64) -> simd<u8, 16> {
-    as_bytes(std.simd.u32x4.from_array([std.simd.u32x4.lane(a, k), std.simd.u32x4.lane(b, k), std.simd.u32x4.lane(c, k), std.simd.u32x4.lane(d, k)]))
+priv fn low_words(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { let x = std.simd.u32x4.to_array(as_words(a)); let y = std.simd.u32x4.to_array(as_words(b)); as_bytes(std.simd.u32x4.from_array([x[0], y[0], x[1], y[1]])) }
+@inline(always)
+priv fn high_words(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { let x = std.simd.u32x4.to_array(as_words(a)); let y = std.simd.u32x4.to_array(as_words(b)); as_bytes(std.simd.u32x4.from_array([x[2], y[2], x[3], y[3]])) }
+// Whole halves, in lanes of that size: with words throughout, the compiler joins this step with the one before, and that takes WebAssembly many times as long
+@inline(always)
+priv fn as_halves(v: simd<u8, 16>) -> [f64; 2] {
+    let t = std.simd.u8x16.to_array(v)
+    std.simd.f64x2.to_array(std.simd.f64x2.load(t, 0))
 }
+@inline(always)
+priv fn of_halves(a: f64, b: f64) -> simd<u8, 16> {
+    let t = [0u8; 16]
+    std.simd.f64x2.store(std.simd.f64x2.from_array([a, b]), mut t, 0)
+    std.simd.u8x16.load(t, 0)
+}
+@inline(always)
+priv fn low_half(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { of_halves(as_halves(a)[0], as_halves(b)[0]) }
+@inline(always)
+priv fn high_half(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { of_halves(as_halves(a)[1], as_halves(b)[1]) }
 
-/// Which neighbours the filters of the four rows from `at` on use, see predict().
+/// The neighbours a filter uses, as bits: left, above, above left, and 8 for their average
+priv const USES: [u8; 5] = [0, 1, 2, 11, 7]
+
+/// Eight rows between two calls: the last pixels and those above them, of each group of four
+priv struct Eight { a: simd<u8, 16>, c: simd<u8, 16>, a2: simd<u8, 16>, c2: simd<u8, 16>, m: [simd<u8, 16>; 4], m2: [simd<u8, 16>; 4] }
+
 @inline(never)
 @overflow(wrap)
-priv fn masks(src: [u8], at: u64, g: u64) -> [simd<u8, 16>; 4] {
-    let f = [src[at], src[at + g], src[at + g * 2], src[at + g * 3]]
-    [
-        as_bytes(std.simd.u32x4.from_array([byte_mask(f[0], true, false), byte_mask(f[1], true, false), byte_mask(f[2], true, false), byte_mask(f[3], true, false)])),
-        as_bytes(std.simd.u32x4.from_array([byte_mask(f[0], false, true), byte_mask(f[1], false, true), byte_mask(f[2], false, true), byte_mask(f[3], false, true)])),
-        as_bytes(std.simd.u32x4.from_array([byte_mask(f[0], false, false), byte_mask(f[1], false, false), byte_mask(f[2], false, false), byte_mask(f[3], false, false)])),
-        as_bytes(std.simd.u32x4.from_array([if f[0] == 3u8 { 0xffffffff } else { 0 }, if f[1] == 3u8 { 0xffffffff } else { 0 }, if f[2] == 3u8 { 0xffffffff } else { 0 }, if f[3] == 3u8 { 0xffffffff } else { 0 }])),
-    ]
+priv fn start_of(src: [u8], at: u64, g: u64) -> Eight {
+    let sets = [0u8; 128]
+    for i in 0..128u64 { if (USES[src[at + g * (i >> 2 & 7)].to_u64()] >> (i >> 5).to_u8()) & 1u8 != 0u8 { sets[i] = 255u8 } }
+    let z = std.simd.u8x16.splat(0u8)
+    Eight { a: z, c: z, a2: z, c2: z, m: [std.simd.u8x16.load(sets, 0), std.simd.u8x16.load(sets, 32), std.simd.u8x16.load(sets, 64), std.simd.u8x16.load(sets, 96)], m2: [std.simd.u8x16.load(sets, 16), std.simd.u8x16.load(sets, 48), std.simd.u8x16.load(sets, 80), std.simd.u8x16.load(sets, 112)] }
 }
 
-/// Near the ends of eight rows: the pixels of step `s`, one per row, where the rows have one.
+/// Step `s` of eight rows, near their ends: one pixel per row, where the rows have one
 @inline(never)
 @overflow(wrap)
-priv fn step_in(src: [u8], at: u64, g: u64, s: u64, w: u64, n: u64, mut r: [u32; 8]) {
-    for k in 0..8 { if s >= k && s - k < w { r[k] = pixel(src, at + g * k + (s - k) * n, n) } }
-}
-
-@inline(never)
-@overflow(wrap)
-priv fn step_out(r: [u32; 8], mut out: [u8], o: u64, row: u64, s: u64, w: u64, n: u64) {
-    for k in 0..8 { if s >= k && s - k < w { put_pixel(r[k], mut out, o + row * k + (s - k) * n, n) } }
+priv fn step(src: [u8], from: u64, mut out: [u8], o: u64, w: u64, n: u64, top: bool, s: u64, mut e: Eight) {
+    let r = [0u8; 32]
+    let up = [0u8; 16]
+    for i in 0..32u64 {
+        let (k, c) = (i >> 2, i & 3)
+        if c < n && s >= k && s - k < w { r[i] = src[from + 1 + (w * n + 1) * k + (s - k) * n + c] }
+    }
+    if !top && s < w { for c in 0..n { up[12 + c] = out[o - w * n + s * n + c] } }
+    let b = std.simd.u8x16.alignr(std.simd.u8x16.load(up, 0), e.a, 12)
+    let b2 = std.simd.u8x16.alignr(e.a, e.a2, 12)
+    e.a = std.simd.u8x16.wrapping_add(std.simd.u8x16.load(r, 0), predict(e.a, b, e.c, e.m, ANY))
+    e.a2 = std.simd.u8x16.wrapping_add(std.simd.u8x16.load(r, 16), predict(e.a2, b2, e.c2, e.m2, ANY))
+    e.c = b
+    e.c2 = b2
+    std.simd.u8x16.store(e.a, mut r, 0)
+    std.simd.u8x16.store(e.a2, mut r, 16)
+    for i in 0..32u64 {
+        let (k, c) = (i >> 2, i & 3)
+        if c < n && s >= k && s - k < w { out[o + w * n * k + (s - k) * n + c] = r[i] }
+    }
 }
 
 /// Eight rows at once in two groups of four. Each row is one pixel behind the row above, so that a pixel's left, upper and upper-left
-/// neighbours are always done. `from`: first of the rows in `src` (filter byte first), `o`: in `out`. Sub, Up and None are Paeth with some
-/// neighbours set to zero. A pixel waits for its left neighbour, so that a processor has time for both groups. The pixel above the second
+/// neighbours are always done. `from`: first of the rows in `src` (filter byte first), `o`: in `out`. A pixel waits for its left neighbour, so that a processor has time for both groups. The pixel above the second
 /// group comes from the first one's last step. The size of a pixel is no constant: a copy of all this for each took 100 KB in WebAssembly.
+/// Gives how many steps are done
 @inline(always)
 @overflow(wrap)
-priv fn eight_rows(src: [u8], from: u64, mut out: [u8], o: u64, w: u64, n: u64, avg: bool, top: bool) {
+priv fn steps(src: [u8], from: u64, mut out: [u8], o: u64, w: u64, n: u64, kind: u32, top: bool, mut e: Eight) -> u64 {
     let row = w * n
     let g = row + 1
-    let order = orders(n)
-    let apart = order[0]
-    let together = order[1]
-    let m = masks(src, from, g)
-    let m2 = masks(src, from + g * 4, g)
-    let a = std.simd.u8x16.splat(0u8)
-    let c = a
-    let a2 = a
-    let c2 = a
+    let apart = std.simd.u8x16.load(APART, n * 16 - 16)
+    let together = std.simd.u8x16.load(TOGETHER, n * 16 - 16)
+    let (a, c, a2, c2, m, m2) = (e.a, e.c, e.a2, e.c2, e.m, e.m2)
+    let s: u64 = 7
+    // four steps read and write whole vectors: four pixels of every row, turned so that a vector has one of each. What is too much stays within the rows
+    while s * n + 16 <= row && s + 4 <= w {
+        let i = from + 1 + s * n
+        let d = g - n
+        let r = turn([pixels(src, i, apart), pixels(src, i + d, apart), pixels(src, i + d * 2, apart), pixels(src, i + d * 3, apart)])
+        let r2 = turn([pixels(src, i + d * 4, apart), pixels(src, i + d * 5, apart), pixels(src, i + d * 6, apart), pixels(src, i + d * 7, apart)])
+        let up = if top { std.simd.u8x16.splat(0u8) } else { pixels(out, o - row + s * n, apart) }
+
+        let b0 = std.simd.u8x16.alignr(front(up, 1), a, 12)
+        let e0 = std.simd.u8x16.alignr(a, a2, 12)
+        let a0 = std.simd.u8x16.wrapping_add(r[0], predict(a, b0, c, m, kind))
+        let f0 = std.simd.u8x16.wrapping_add(r2[0], predict(a2, e0, c2, m2, kind))
+        let b1 = std.simd.u8x16.alignr(front(up, 2), a0, 12)
+        let e1 = std.simd.u8x16.alignr(a0, f0, 12)
+        let a1 = std.simd.u8x16.wrapping_add(r[1], predict(a0, b1, b0, m, kind))
+        let f1 = std.simd.u8x16.wrapping_add(r2[1], predict(f0, e1, e0, m2, kind))
+        let b2 = std.simd.u8x16.alignr(front(up, 3), a1, 12)
+        let e2 = std.simd.u8x16.alignr(a1, f1, 12)
+        let a2_ = std.simd.u8x16.wrapping_add(r[2], predict(a1, b2, b1, m, kind))
+        let f2 = std.simd.u8x16.wrapping_add(r2[2], predict(f1, e2, e1, m2, kind))
+        let b3 = std.simd.u8x16.alignr(up, a2_, 12)
+        let e3 = std.simd.u8x16.alignr(a2_, f2, 12)
+        a = std.simd.u8x16.wrapping_add(r[3], predict(a2_, b3, b2, m, kind))
+        a2 = std.simd.u8x16.wrapping_add(r2[3], predict(f2, e3, e2, m2, kind))
+        c = b3
+        c2 = e3
+
+        let t = turn([a0, a1, a2_, a])
+        let u = turn([f0, f1, f2, a2])
+        let q = o + s * n
+        let p = row - n
+        put_pixels(t[0], mut out, q, together)
+        put_pixels(t[1], mut out, q + p, together)
+        put_pixels(t[2], mut out, q + p * 2, together)
+        put_pixels(t[3], mut out, q + p * 3, together)
+        put_pixels(u[0], mut out, q + p * 4, together)
+        put_pixels(u[1], mut out, q + p * 5, together)
+        put_pixels(u[2], mut out, q + p * 6, together)
+        put_pixels(u[3], mut out, q + p * 7, together)
+        s += 4
+    }
+    e.a = a
+    e.c = c
+    e.a2 = a2
+    e.c2 = c2
+    s
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn eight_rows(src: [u8], from: u64, mut out: [u8], o: u64, w: u64, n: u64, kind: u32, top: bool) {
+    let e = start_of(src, from, w * n + 1)
     let s: u64 = 0
     while s < w + 7 {
-        // away from the ends, four steps read and write whole vectors: four pixels of every row, turned so that a vector has one of each
-        while s >= 7 && s + 20 < w {
-            let i = from + 1 + s * n
-            let d = g - n
-            let r = turn([pixels(src, i, apart), pixels(src, i + d, apart), pixels(src, i + d * 2, apart), pixels(src, i + d * 3, apart)])
-            let r2 = turn([pixels(src, i + d * 4, apart), pixels(src, i + d * 5, apart), pixels(src, i + d * 6, apart), pixels(src, i + d * 7, apart)])
-            let up = if top { std.simd.u8x16.splat(0u8) } else { pixels(out, o - row + s * n, apart) }
-
-            let b0 = std.simd.u8x16.alignr(front(up, 1), a, 12)
-            let e0 = std.simd.u8x16.alignr(a, a2, 12)
-            let a0 = std.simd.u8x16.wrapping_add(r[0], predict(a, b0, c, m, avg))
-            let f0 = std.simd.u8x16.wrapping_add(r2[0], predict(a2, e0, c2, m2, avg))
-            let b1 = std.simd.u8x16.alignr(front(up, 2), a0, 12)
-            let e1 = std.simd.u8x16.alignr(a0, f0, 12)
-            let a1 = std.simd.u8x16.wrapping_add(r[1], predict(a0, b1, b0, m, avg))
-            let f1 = std.simd.u8x16.wrapping_add(r2[1], predict(f0, e1, e0, m2, avg))
-            let b2 = std.simd.u8x16.alignr(front(up, 3), a1, 12)
-            let e2 = std.simd.u8x16.alignr(a1, f1, 12)
-            let a2_ = std.simd.u8x16.wrapping_add(r[2], predict(a1, b2, b1, m, avg))
-            let f2 = std.simd.u8x16.wrapping_add(r2[2], predict(f1, e2, e1, m2, avg))
-            let b3 = std.simd.u8x16.alignr(up, a2_, 12)
-            let e3 = std.simd.u8x16.alignr(a2_, f2, 12)
-            a = std.simd.u8x16.wrapping_add(r[3], predict(a2_, b3, b2, m, avg))
-            a2 = std.simd.u8x16.wrapping_add(r2[3], predict(f2, e3, e2, m2, avg))
-            c = b3
-            c2 = e3
-
-            let t = turn([a0, a1, a2_, a])
-            let u = turn([f0, f1, f2, a2])
-            let q = o + s * n
-            let e = row - n
-            put_pixels(t[0], mut out, q, together)
-            put_pixels(t[1], mut out, q + e, together)
-            put_pixels(t[2], mut out, q + e * 2, together)
-            put_pixels(t[3], mut out, q + e * 3, together)
-            put_pixels(u[0], mut out, q + e * 4, together)
-            put_pixels(u[1], mut out, q + e * 5, together)
-            put_pixels(u[2], mut out, q + e * 6, together)
-            put_pixels(u[3], mut out, q + e * 7, together)
-            s += 4
-        }
-        let r = [0u32; 8]
-        step_in(src, from + 1, g, s, w, n, mut r)
-        let up: u32 = if !top && s < w { pixel(out, o - row + s * n, n) } else { 0 }
-        let b = std.simd.u8x16.alignr(as_bytes(std.simd.u32x4.splat(up)), a, 12)
-        let b2 = std.simd.u8x16.alignr(a, a2, 12)
-        a = std.simd.u8x16.wrapping_add(as_bytes(std.simd.u32x4.from_array([r[0], r[1], r[2], r[3]])), predict(a, b, c, m, avg))
-        a2 = std.simd.u8x16.wrapping_add(as_bytes(std.simd.u32x4.from_array([r[4], r[5], r[6], r[7]])), predict(a2, b2, c2, m2, avg))
-        c = b
-        c2 = b2
-        let d = std.simd.u32x4.to_array(as_words(a))
-        let d2 = std.simd.u32x4.to_array(as_words(a2))
-        step_out([d[0], d[1], d[2], d[3], d2[0], d2[1], d2[2], d2[3]], mut out, o, row, s, w, n)
+        if s == 7 { s = if kind == PAETH { steps(src, from, mut out, o, w, n, PAETH, top, mut e) } else if kind == AVERAGE { steps(src, from, mut out, o, w, n, AVERAGE, top, mut e) } else { steps(src, from, mut out, o, w, n, ANY, top, mut e) } }
+        step(src, from, mut out, o, w, n, top, s, mut e)
         s += 1
+    }
+}
+
+/// A row whose filter is None, Sub or Up. `q`: where it goes, with the row above in front of it if there is one
+@overflow(wrap)
+priv fn quick_row(src: [u8], at: u64, f: u8, row: u64, n: u64, mut out: [u8], q: u64, above: bool) {
+    let i: u64 = 0
+    if f == 1u8 {
+        // sums along the row: of two pixels, of four, and with the last one of those before
+        let many = (if n == 3 { 12u64 } else { 16 }) / n
+        let part = many * n
+        let last = [0u8; 16]
+        for k in 0..16 { last[k] = (part - n + k % n).to_u8() }
+        let order = std.simd.u8x16.load(last, 0)
+        let zero = std.simd.u8x16.splat(0u8)
+        let before = zero
+        while i + 16 <= row {
+            let v = std.simd.u8x16.load(src, at + i)
+            if n == 1 { v = std.simd.u8x16.wrapping_add(v, std.simd.u8x16.alignr(zero, v, 15)) }
+            if n <= 2 { v = std.simd.u8x16.wrapping_add(v, std.simd.u8x16.alignr(zero, v, 14)) }
+            if n == 3 {
+                v = std.simd.u8x16.wrapping_add(v, std.simd.u8x16.alignr(zero, v, 13))
+                v = std.simd.u8x16.wrapping_add(v, std.simd.u8x16.alignr(zero, v, 10))
+            } else {
+                v = std.simd.u8x16.wrapping_add(v, std.simd.u8x16.alignr(zero, v, 12))
+                v = std.simd.u8x16.wrapping_add(v, std.simd.u8x16.alignr(zero, v, 8))
+            }
+            v = std.simd.u8x16.wrapping_add(v, before)
+            before = std.simd.u8x16.swizzle(v, order)
+            std.simd.u8x16.store(v, mut out, q + i)
+            i += part
+        }
+        while i < row { out[q + i] = src[at + i] + (if i >= n { out[q + i - n] } else { 0u8 }); i += 1 }
+    } else if f == 2u8 && above {
+        while i + 32 <= row { std.simd.u8x32.store(std.simd.u8x32.load(src, at + i) + std.simd.u8x32.load(out, q + i - row), mut out, q + i); i += 32 }
+        while i < row { out[q + i] = src[at + i] + out[q + i - row]; i += 1 }
+    } else { let _ = std.slice.copy_from(mut out[q..q + row], src[at..at + row]) }
+}
+
+/// A row on its own whose filter is Average or Paeth, as at the end of a few rows that are there already
+@inline(never)
+@overflow(wrap)
+priv fn slow_row(src: [u8], at: u64, f: u8, row: u64, n: u64, mut out: [u8], q: u64, above: bool) {
+    let left = std.simd.u8x16.splat(0u8)
+    let corner = left
+    let i: u64 = 0
+    // whole pixels, with what is behind them: that is done again later
+    while i + 4 <= row {
+        let up = as_bytes(std.simd.u32x4.splat(if above { std.bytes.load_u32_le(out, q + i - row) } else { 0 }))
+        left = std.simd.u8x16.wrapping_add(if f == 3u8 { average(left, up) } else { paeth(left, up, corner) }, as_bytes(std.simd.u32x4.splat(std.bytes.load_u32_le(src, at + i))))
+        std.bytes.store_u32_le_slice(mut out, q + i, std.simd.u32x4.lane(as_words(left), 0))
+        corner = up
+        i += n
+    }
+    while i < row {
+        let a = std.simd.u8x16.splat(if i >= n { out[q + i - n] } else { 0u8 })
+        let b = std.simd.u8x16.splat(if above { out[q + i - row] } else { 0u8 })
+        let c = std.simd.u8x16.splat(if above && i >= n { out[q + i - row - n] } else { 0u8 })
+        out[q + i] = src[at + i] + std.simd.u8x16.lane(if f == 3u8 { average(a, b) } else { paeth(a, b, c) }, 0)
+        i += 1
     }
 }
 
@@ -208,36 +280,21 @@ priv fn eight_rows(src: [u8], from: u64, mut out: [u8], o: u64, w: u64, n: u64, 
 priv fn rows_of(src: [u8], from: u64, w: u64, h: u64, n: u64, mut out: [u8], o: u64, first: bool) {
     let row = w * n
     let y: u64 = 0
-    while y + 8 <= h {
-        let at = from + y * (row + 1)
-        let avg = false
-        for k in 0..8 { if src[at + (row + 1) * k] == 3u8 { avg = true } }
-        if avg { eight_rows(src, at, mut out, o + y * row, w, n, true, first && y == 0) } else { eight_rows(src, at, mut out, o + y * row, w, n, false, first && y == 0) }
-        y += 8
-    }
     while y < h {
         let at = from + y * (row + 1)
-        let above = !first || y > 0
         let q = o + y * row
-        let f = src[at]
-        for i in 0..row {
-            let a: i32 = if i >= n && f != 2u8 { out[q + i - n].to_i32() } else { 0 }
-            let b: i32 = if above && f != 1u8 { out[q - row + i].to_i32() } else { 0 }
-            let c: i32 = if above && i >= n { out[q - row + i - n].to_i32() } else { 0 }
-            let p: i32 = 0
-            if f == 1u8 { p = a }
-            if f == 2u8 { p = b }
-            if f == 3u8 { p = (a + b) >> 1 }
-            if f == 4u8 {
-                let pa = if b > c { b - c } else { c - b }
-                let pb = if a > c { a - c } else { c - a }
-                let e = a + b - c - c
-                let pc = if e < 0 { 0 - e } else { e }
-                p = if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
-            }
-            out[q + i] = ((src[at + 1 + i].to_i32() + p) & 255).to_u8()
+        let top = first && y == 0
+        // the rows that need the pixel to their left, which is what takes time: more than one of them are done together
+        let slow: u64 = 0
+        let averages: u64 = 0
+        if src[at] > 2u8 && y + 8 <= h { for k in 0..8 { let f = src[at + (row + 1) * k]; if f > 2u8 { slow += 1 }; if f == 3u8 { averages += 1 } } }
+        if slow > 1 {
+            eight_rows(src, at, mut out, q, w, n, if averages == 0 && slow == 8 { PAETH } else if averages == 8 { AVERAGE } else { ANY }, top)
+            y += 8
+        } else {
+            if src[at] > 2u8 { slow_row(src, at + 1, src[at], row, n, mut out, q, !top) } else { quick_row(src, at + 1, src[at], row, n, mut out, q, !top) }
+            y += 1
         }
-        y += 1
     }
 }
 

@@ -1,0 +1,58 @@
+namespace blood_png.png_tests
+
+/// The filters byte by byte, as the PNG specification describes them
+@overflow(wrap)
+priv fn plain(rows: [u8], w: u64, h: u64, n: u64) -> Vec<u8> {
+    let stride = w * n
+    let out = std.Vec.zeroed_u8(stride * h + 4)
+    for y in 0..h {
+        let f = rows[y * (stride + 1)]
+        for i in 0..stride {
+            let a: i64 = if i >= n { out[y * stride + i - n].to_i64() } else { 0 }
+            let b: i64 = if y > 0 { out[(y - 1) * stride + i].to_i64() } else { 0 }
+            let c: i64 = if y > 0 && i >= n { out[(y - 1) * stride + i - n].to_i64() } else { 0 }
+            let p = a + b - c
+            let (pa, pb, pc) = ((p - a).abs(), (p - b).abs(), (p - c).abs())
+            let paeth = if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+            let guess = if f == 1 { a } else if f == 2 { b } else if f == 3 { (a + b) / 2 } else if f == 4 { paeth } else { 0 }
+            out[y * stride + i] = ((rows[y * (stride + 1) + 1 + i].to_i64() + guess) & 255).to_u8()
+        }
+    }
+    out
+}
+
+/// Rows with bytes that look random; `kinds` are the filters to choose from
+@overflow(wrap)
+priv fn rows_of(w: u64, h: u64, n: u64, kinds: [u8], seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>((w * n + 1) * h + 16)
+    let x = seed * 0x9e3779b97f4a7c15 + 12345
+    for _ in 0..h { for i in 0..w * n + 1 {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        out.push(if i == 0 { kinds[(x >> 33) % kinds.len()] } else { (x >> 24 & 255).to_u8() })
+    } }
+    for _ in 0..16 { out.push(0u8) }
+    out
+}
+
+test "every mix of filters gives the bytes of the specification" {
+    let mixes: [[u8; 6]; 9] = [[0, 0, 0, 0, 0, 0], [1, 1, 1, 1, 1, 1], [2, 2, 2, 2, 2, 2], [3, 3, 3, 3, 3, 3], [4, 4, 4, 4, 4, 4], [0, 1, 2, 3, 4, 4], [3, 4, 3, 4, 3, 4], [0, 1, 2, 2, 1, 0], [2, 2, 2, 2, 2, 4]]
+    for n in 1..=4u64 { for w in [1u64, 2, 3, 5, 7, 8, 9, 15, 16, 17, 31, 33, 70] { for h in [1u64, 2, 7, 8, 9, 16, 17, 35] {
+        for m in 0..9u64 {
+            let rows = rows_of(w, h, n, mixes[m], w * 1000 + h * 10 + m)
+            let out = std.Vec.zeroed_u8(w * n * h + 4)
+            assert blood_png.unfilter_checked(rows, w, h, n, mut out)
+            assert out[0..w * n * h] == plain(rows, w, h, n)[0..w * n * h]
+        }
+    } } }
+}
+
+test "a filter that doesn't exist is refused in every row" {
+    for n in 1..=4u64 { for y in 0..20u64 {
+        let rows = rows_of(33, 20, n, [0u8, 1, 2, 3, 4], y)
+        rows[y * (33 * n + 1)] = 5u8
+        let out = std.Vec.zeroed_u8(33 * n * 20 + 4)
+        assert !blood_png.unfilter_checked(rows, 33, 20, n, mut out)
+    } }
+}

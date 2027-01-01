@@ -8,6 +8,7 @@ namespace blood_deflate
 /// 2 longer code (8-29 offset of its 8 or 32 entries), 3 end of block, or invalid with bit 8.
 priv const LIT_BITS: u64 = 12
 priv const DIST_BITS: u64 = 10
+priv const SIZE: u64 = 4096
 priv const LIT_MASK: u64 = 4095
 priv const DIST_MASK: u64 = 1023
 pub const FAILED: u32 = 0xffffffff
@@ -20,7 +21,7 @@ priv const LEN_EXTRA: [u8; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2
 priv const DIST_BASE: [u16; 32] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577, 0, 0]
 priv const ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
 /// Row d repeats the first d bytes over 16.
-priv const REPEAT: [u8; 256] = [
+priv const REPEAT: [u8; 272] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
@@ -37,16 +38,10 @@ priv const REPEAT: [u8; 256] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2,
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0, 1,
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
 ]
-
-@inline(always)
-@overflow(wrap)
-priv fn reversed(code: u32, len: u32) -> u64 {
-    let r: u32 = 0
-    let c = code
-    for _ in 0..len.to_u64() { r = (r << 1) | (c & 1); c = c >> 1 }
-    r.to_u64()
-}
+/// How far to go on after 16 bytes that repeat d
+priv const STEP: [u8; 16] = [16, 16, 16, 15, 16, 15, 12, 14, 16, 9, 10, 11, 12, 13, 14, 15]
 
 @overflow(wrap)
 priv fn symbol_entry(s: u32, l: u32, dist: bool) -> u32 {
@@ -62,73 +57,127 @@ priv fn symbol_entry(s: u32, l: u32, dist: bool) -> u32 {
     (1u32 << 30) | (LEN_BASE[i - 257].to_u32() << 8) | (l << 23) | (l + LEN_EXTRA[i - 257].to_u32())
 }
 
+/// The code after `code` among those of `l` bits, first bit lowest. 0 after the last
+@inline(always)
+@overflow(wrap)
+priv fn code_after(code: u64, l: u64) -> u64 {
+    let zeros = code ^ ((1u64 << l) - 1)
+    if zeros == 0 { return 0 }
+    let bit = 1u64 << (63 - zeros.leading_zeros())
+    (code & (bit - 1)) | bit
+}
+
 /// Build a decoding table. False when the code is over-subscribed, or incomplete with more than one symbol.
+@inline(never)
 @overflow(wrap)
 priv fn build(lengths: [u8], mut table: [u32], bits: u64, dist: bool) -> bool {
     let count = [0u32; 16]
-    let used: u32 = 0
-    for l in lengths { if l > 0u8 { count[l.to_u64()] += 1; used += 1 } }
-    let next = [0u32; 16]
-    let code: u32 = 0
+    for l in lengths { count[(l & 15u8).to_u64()] += 1 }
+    let used = lengths.len().to_u32() - count[0]
+    count[0] = 0
+    let next = [0u32; 17]
     let space: u32 = 0
     for b in 1..16u64 {
-        code = (code + count[b - 1]) << 1
-        next[b] = code
+        next[b + 1] = next[b] + count[b]
         space += count[b] << (15 - b.to_u32())
     }
     if space > 32768 { return false }
     if space < 32768 && used > 1 { return false }
+    // the symbols by length
+    let sorted = [0u16; 320]
+    for s in 0..lengths.len() {
+        let l = (lengths[s] & 15u8).to_u64()
+        if l != 0 { sorted[next[l].to_u64()] = s.to_u16(); next[l] += 1 }
+    }
     let size: u64 = 1 << bits
+    if table.len() < size { return false }
+    // Codes start with their lowest bit, so every further bit doubles the table so far
+    table[0] = INVALID
+    let code: u64 = 0
+    let k: u64 = 0
+    let shortest: u64 = 0
+    for l in 1..=bits {
+        let half = 1u64 << (l - 1)
+        // (what is too much at first is written again by the next ones)
+        let j: u64 = 0
+        while j < half { std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(table, j), mut table, half + j); j += 8 }
+        for _ in 0..count[l] {
+            table[code] = symbol_entry(sorted[k].to_u32(), l.to_u32(), dist)
+            k += 1
+            code = code_after(code, l)
+        }
+        if shortest == 0 && k > 0 { shortest = l }
+    }
     let sub: u64 = 15 - bits
     let free = size
-    for i in 0..size { table[i] = INVALID }
-    for s in 0..lengths.len() {
-        let l = lengths[s].to_u64()
-        if l == 0 { continue }
-        let r = reversed(next[l], l.to_u32())
-        next[l] += 1
-        let e = symbol_entry(s.to_u32(), l.to_u32(), dist)
-        if l <= bits {
-            let step: u64 = 1 << l
-            let i = r
-            while i < size { table[i] = e; i += step }
-        } else {
-            let head = r & (size - 1)
-            if (table[head] >> 30) != 2 {
+    let head: u64 = size
+    for l in bits + 1..16u64 {
+        for _ in 0..count[l] {
+            if code & (size - 1) != head {
+                head = code & (size - 1)
                 table[head] = (2u32 << 30) | (free.to_u32() << 8)
                 for i in 0..(1u64 << sub) { table[free + i] = INVALID }
                 free += 1 << sub
             }
-            let at = ((table[head] >> 8) & 0x3fffff).to_u64()
-            let i = r >> bits
-            while i < (1u64 << sub) { table[at + i] = e; i += 1u64 << (l - bits) }
+            let e = symbol_entry(sorted[k].to_u32(), l.to_u32(), dist)
+            let i = code >> bits
+            while i < (1u64 << sub) { table[free - (1u64 << sub) + i] = e; i += 1u64 << (l - bits) }
+            k += 1
+            code = code_after(code, l)
         }
     }
-    if !dist {
-        // Join short literals. Going down, table[i >> length] is still a single entry or a finished
-        // one; only single ones are joined, so go through a copy of the singles' fields.
-        let i = size
-        while i > 0 {
-            i -= 1
-            let a = table[i]
-            if (a & 192) == 0 { continue }
-            let la = (a & 63).to_u64()
-            let b = table[i >> la]
-            if i >> la == i || (b & 192) == 0 { continue }
-            // `b` was visited later or not at all (i >> la < i), so it is still single.
-            let lb = (b & 63).to_u64()
-            if la + lb > bits { continue }
-            let two = (a & 0xff00) | ((b & 0xff00) << 8)
-            let c = table[i >> (la + lb)]
-            let lc = (c & 63).to_u64()
-            if i >> (la + lb) < i && (c & 192) != 0 && la + lb + lc <= bits {
-                table[i] = two | ((c & 0xff00) << 16) | 192 | (la + lb + lc).to_u32()
-            } else {
-                table[i] = two | 128 | (la + lb).to_u32()
-            }
-        }
-    }
+    if !dist && shortest > 0 && shortest * 2 <= bits { join(sorted, count, shortest, mut table) }
     true
+}
+
+/// Join short literals that follow each other: first two, then one with those two
+@overflow(wrap)
+priv fn join(sorted: [u16; 320], count: [u32; 16], shortest: u64, mut table: [u32]) {
+    // the single ones, and 0 for anything else
+    let one = [0u32; 4096]
+    let i: u64 = 0
+    let some = std.simd.u32x8.splat(192)
+    let none = std.simd.u32x8.splat(0)
+    while i < SIZE {
+        let v = std.simd.u32x8.load_slice(table, i)
+        std.simd.u32x8.store_slice(std.simd.u32x8.select((v & some) == none, none, v), mut one, i)
+        i += 8
+    }
+    let two = one
+    join_with(sorted, count, shortest, one, one, mut two[0..SIZE])
+    join_with(sorted, count, shortest, one, two, mut table[0..SIZE])
+}
+
+/// Puts every literal together with what `two` has after it, or `one` where that doesn't fit
+@inline(always)
+@overflow(wrap)
+priv fn join_with(sorted: [u16; 320], count: [u32; 16], shortest: u64, one: [u32; 4096], two: [u32; 4096], mut to: [u32]) {
+    let code: u64 = 0
+    let k: u64 = 0
+    let none = std.simd.u32x4.splat(0)
+    let long = std.simd.u32x4.splat(63)
+    let low = std.simd.u32x4.splat(255)
+    // (the last one but one still has a whole vector)
+    for l in 1..=std.num.min(LIT_BITS - shortest, LIT_BITS - 2) {
+        let left = std.simd.u32x4.splat((LIT_BITS - l).to_u32())
+        for _ in 0..count[l] {
+            let s = sorted[k].to_u32()
+            if s < 256 {
+                let own = std.simd.u32x4.splat((s << 8) + 64 + l.to_u32())
+                let j: u64 = 0
+                while j < (SIZE >> l) {
+                    let a = std.simd.u32x4.load_slice(one, j)
+                    let b = std.simd.u32x4.load_slice(two, j)
+                    let v = std.simd.u32x4.select((b & long) <= left, b, std.simd.u32x4.select((a & long) <= left, a, none))
+                    let e = std.simd.u32x4.to_array(own + (v & low) + ((v ^ (v & low)) << 8))
+                    for i in 0..4u64 { to[(code + ((j + i) << l)) & (SIZE - 1)] = e[i] }
+                    j += 4
+                }
+            }
+            k += 1
+            code = code_after(code, l)
+        }
+    }
 }
 
 /// A position in a deflate stream. `ip * 8 - have` is the next unread bit
@@ -171,26 +220,22 @@ priv fn dynamic(src: [u8], n: u64, mut a: BitPosition, mut lit: [u32], mut dist:
     let nc = take(mut a, 4) + 4
     if nl > 286 || nd > 30 { return false }
     let cl = [0u8; 19]
-    let count = [0u32; 8]
     let space: u32 = 0
     for i in 0..nc {
         if a.have < 3 { refill(src, mut a) }
         let l = take(mut a, 3)
         cl[ORDER[i].to_u64()] = l.to_u8()
-        if l > 0 { count[l] += 1; space += 128u32 >> l.to_u32() }
+        if l > 0 { space += 128u32 >> l.to_u32() }
     }
     if space != 128 { return false }
     let map = [0u8; 128]
-    let next = [0u32; 8]
-    let code: u32 = 0
-    for b in 1..8u64 { code = (code + count[b - 1]) << 1; next[b] = code }
-    for s in 0..19u64 {
-        let l = cl[s].to_u64()
-        if l == 0 { continue }
-        let k = reversed(next[l], l.to_u32())
-        next[l] += 1
+    let code: u64 = 0
+    for l in 1..8u64 { for s in 0..19u64 {
+        if cl[s].to_u64() != l { continue }
+        let k = code
         while k < 128 { map[k] = (s | (l << 5)).to_u8(); k += 1u64 << l }
-    }
+        code = code_after(code, l)
+    } }
     let lens = [0u8; 320]
     let prev: u8 = 0
     let i: u64 = 0
@@ -224,14 +269,20 @@ priv fn copy(mut out: [u8], to_unit: u64, back: u64, units: u64, wide: bool) {
     let at = to_unit << shift
     let d = back << shift
     let end = at + (units << shift)
+    // The first 16 bytes without a decision: closer than that, what is there repeats
+    let near = std.num.min(d, 16u64)
+    let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(out, at - d), std.simd.u8x16.load(REPEAT, near * 16))
+    std.simd.u8x16.store(v, mut out, at)
+    if at + 16 >= end { return }
     if d >= 16 {
+        at += 16
         while at < end {
             std.simd.u8x16.store(std.simd.u8x16.load(out, at - d), mut out, at)
             at += 16
         }
     } else {
-        let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(out, at - d), std.simd.u8x16.load(REPEAT, d * 16))
-        let step = 16 - 16 % d
+        let step = STEP[d & 15].to_u64()
+        at += step
         while at < end {
             std.simd.u8x16.store(v, mut out, at)
             at += step
@@ -261,6 +312,9 @@ priv fn splits_here(header: u64) -> bool { (header & 7) == 4 }
 @inline(always)
 @overflow(wrap)
 priv fn decode(src: [u8], n: u64, mut a: BitPosition, stop: u64, mut out: [u8], from: u64, limit: u64, wide: bool, mut ended: bool, mut lit: [u32], mut dist: [u32], pausing: bool, mark: u64, mut inside: u32) -> u64 {
+    if lit.len() < 6400 || dist.len() < 2048 || src.len() < n + 16 { return NONE }
+    let lit_mask = LIT_MASK
+    let dist_mask = DIST_MASK
     let op = from
     loop {
         if pausing && op >= mark { return op }
@@ -286,7 +340,7 @@ priv fn decode(src: [u8], n: u64, mut a: BitPosition, stop: u64, mut out: [u8], 
             ip += 4
             if ip + m > n || op + m > limit { return NONE }
             if wide { for i in 0..m { out[(op + i) * 2] = src[ip + i]; out[(op + i) * 2 + 1] = 0u8 } }
-            else { for i in 0..m { out[op + i] = src[ip + i] } }
+            else { let _ = std.slice.copy_from(mut out[op..op + m], src[ip..ip + m]) }
             op += m
             a = BitPosition { ip: ip + m, acc: 0, have: 0 }
         } else {
@@ -310,26 +364,26 @@ priv fn decode(src: [u8], n: u64, mut a: BitPosition, stop: u64, mut out: [u8], 
                 }
                 if ip > n + 8 { return NONE }
                 acc |= std.bytes.load_u64_le(src, ip) << have; ip += (63 - have) >> 3; have |= 56
-                let e = lit[acc & LIT_MASK]
+                let e = lit[acc & lit_mask]
                 // Up to four lookups of at most 12 bits fit before the next refill, then a copy needs 48.
                 if (e & 192) != 0 {
                     literals(mut out, op, e, wide)
                     op += ((e >> 6) & 3).to_u64()
                     let l = (e & 63).to_u64()
                     acc = acc >> l; have -= l
-                    e = lit[acc & LIT_MASK]
+                    e = lit[acc & lit_mask]
                     if (e & 192) != 0 {
                         literals(mut out, op, e, wide)
                         op += ((e >> 6) & 3).to_u64()
                         let l = (e & 63).to_u64()
                         acc = acc >> l; have -= l
-                        e = lit[acc & LIT_MASK]
+                        e = lit[acc & lit_mask]
                         if (e & 192) != 0 {
                             literals(mut out, op, e, wide)
                             op += ((e >> 6) & 3).to_u64()
                             let l = (e & 63).to_u64()
                             acc = acc >> l; have -= l
-                            e = lit[acc & LIT_MASK]
+                            e = lit[acc & lit_mask]
                             if (e & 192) != 0 {
                                 literals(mut out, op, e, wide)
                                 op += ((e >> 6) & 3).to_u64()
@@ -347,14 +401,15 @@ priv fn decode(src: [u8], n: u64, mut a: BitPosition, stop: u64, mut out: [u8], 
                 }
                 if (e >> 30) == 2 {
                     e = lit[((e >> 8) & 0x3fffff).to_u64() + ((acc >> LIT_BITS) & 7)]
-                    if (e & 192) != 0 {
-                        literals(mut out, op, e, wide)
-                        op += ((e >> 6) & 3).to_u64()
-                        let l = (e & 63).to_u64()
-                        acc = acc >> l; have -= l
-                        if op > limit { return NONE }
-                        continue
-                    }
+                }
+                // a long code, or whatever the lookups above left
+                if (e & 192) != 0 {
+                    literals(mut out, op, e, wide)
+                    op += ((e >> 6) & 3).to_u64()
+                    let l = (e & 63).to_u64()
+                    acc = acc >> l; have -= l
+                    if op > limit { return NONE }
+                    continue
                 }
                 let l = (e & 63).to_u64()
                 if (e >> 30) == 3 {
@@ -364,15 +419,14 @@ priv fn decode(src: [u8], n: u64, mut a: BitPosition, stop: u64, mut out: [u8], 
                 }
                 let len = ((e >> 8) & 0x7fff).to_u64() + ((acc & ((1u64 << l) - 1)) >> ((e >> 23) & 15).to_u64())
                 acc = acc >> l; have -= l
-                let d = dist[acc & DIST_MASK]
+                let d = dist[acc & dist_mask]
                 if (d >> 30) == 2 { d = dist[((d >> 8) & 0x3fffff).to_u64() + ((acc >> DIST_BITS) & 31)] }
                 if (d >> 30) != 1 { return NONE }
                 let l = (d & 63).to_u64()
                 let back = ((d >> 8) & 0x7fff).to_u64() + ((acc & ((1u64 << l) - 1)) >> ((d >> 23) & 15).to_u64())
                 acc = acc >> l; have -= l
                 if back > op || op + len > limit { return NONE }
-                copy(mut out, op, back, len, wide)
-                op += len
+                copy(mut out, op, back, len, wide); op += len
             }
             if op > limit { return NONE }
             a = BitPosition { ip, acc, have }
