@@ -298,6 +298,29 @@ pub fn File.decode_rgba8(f: File) -> Vec<u8> needs { std.tasks.Tasks } fails { E
     for y in 0..f.height { for x in 0..f.width { let from = from_there(way, x, y); for c in 0..4u64 { shown[(y * f.width + x) * 4 + c] = out[from + c] } } }
     shown
 }
+/// The same with 16 bits for each number, from 0 to 65535, so that pictures with more than 8 bits lose nothing. `blood_icc` can convert these if the file has a profile
+pub fn File.decode_rgba16(f: File) -> Vec<u16> needs { std.tasks.Tasks } fails { Error } {
+    let (r, a, _) = f.raw()?
+    let m = Mix.new(r, f.matrix, f.primaries, f.transfer)?
+    let line = r.w * 4
+    let out: Vec<u16> = Vec.filled(r.h * line, 0u16)
+    each_part(mut out[..], line * 16) { k, mut part =>
+        let o = Row.new(r.w)
+        for i in 0..part.len() / line {
+            o.fill(r, a, f.multiplied, m, k * 16 + i)
+            for x in 0..r.w {
+                part[i * line + x * 4] = (o.r[x] * 65535.0 + 0.5).to_u16()
+                part[i * line + x * 4 + 1] = (o.g[x] * 65535.0 + 0.5).to_u16()
+                part[i * line + x * 4 + 2] = (o.b[x] * 65535.0 + 0.5).to_u16()
+                part[i * line + x * 4 + 3] = (o.a[x] * 65535.0 + 0.5).to_u16()
+            }
+        }
+    }
+    if f.plain() { return out }
+    let (way, shown) = (f.way(), Vec.filled(f.width * f.height * 4, 0u16))
+    for y in 0..f.height { for x in 0..f.width { let from = from_there(way, x, y); for c in 0..4u64 { shown[(y * f.width + x) * 4 + c] = out[from + c] } } }
+    shown
+}
 @overflow(wrap)
 fn Row.bytes(o: Row, mut out: [u8], w: u64) {
     let (by, half) = (allf(255.0), allf(0.5))

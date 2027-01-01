@@ -152,3 +152,15 @@ test "a gray picture says in its file that it has no chroma at all" { provide { 
         assert b[at + 6] & 0x1cu8 == 0x1cu8
     }
 } }
+
+test "16 bits are the same picture as 8" { provide { std.tasks.PoolTasks } {
+    for s in SAMPLES {
+        let b = bytes_of(s.name)
+        let f = blood_avif.File.open(b)?
+        let (bytes, deep) = (f.decode_rgba8()?, f.decode_rgba16()?)
+        assert bytes.len() == deep.len()
+        let far = 0u64
+        for i in 0..bytes.len() { let (x, y) = (bytes[i].to_i64() * 257, deep[i].to_i64()); if x - y > 130 || y - x > 130 { far += 1 } }
+        assert far == 0
+    }
+} }
