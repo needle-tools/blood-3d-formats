@@ -1,0 +1,348 @@
+namespace blood_icc.icc_tests
+
+// Profiles and image files are made here. The expected colors come from ColorSync and Little CMS.
+
+priv fn put(mut b: Vec<u8>, s: str) { b.push_str(s) }
+priv fn fixed(mut b: Vec<u8>, v: [f64]) { for x in v { b.push_u32_be((std.f64.round(x * 65536.0).to_i64() & 0xffffffff).to_u32()) } }
+priv fn curve(values: [u16]) -> Vec<u8> { let b: Vec<u8> = []; put(mut b, "curv"); b.push_u32_be(0); b.push_u32_be(values.len().to_u32()); for v in values { b.push_u16_be(v) }; b }
+priv fn para(form: u32, v: [f64]) -> Vec<u8> { let b: Vec<u8> = []; put(mut b, "para"); b.push_u32_be(0); b.push_u32_be(form << 16); fixed(mut b, v); b }
+priv fn srgb() -> Vec<u8> { para(3, [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045]) }
+priv fn color(v: [f64]) -> Vec<u8> { let b: Vec<u8> = []; put(mut b, "XYZ "); b.push_u32_be(0); fixed(mut b, v); b }
+/// A profile with these tags, named with four letters each
+priv fn profile(space: str, pcs: str, names: [str], tags: [Vec<u8>]) -> Vec<u8> {
+    let b = std.Vec.zeroed_u8(12)
+    put(mut b, "mntr"); put(mut b, space); put(mut b, pcs)
+    for _ in 0..12 { b.push(0u8) }
+    put(mut b, "acsp")
+    while b.len() < 128 { b.push(0u8) }
+    b.push_u32_be(tags.len().to_u32())
+    let at = 132 + 12 * tags.len()
+    for i in 0..tags.len() { put(mut b, names[i]); b.push_u32_be(at.to_u32()); b.push_u32_be(tags[i].len().to_u32()); at += (tags[i].len() + 3) / 4 * 4 }
+    for t in tags { b.push_bytes(t); while b.len() % 4 != 0 { b.push(0u8) } }
+    b
+}
+priv const P3: [f64; 9] = [0.515121, 0.291977, 0.157104, 0.241196, 0.692245, 0.066574, -0.001053, 0.041885, 0.784073]
+priv const SRGB: [f64; 9] = [0.436066, 0.385147, 0.143066, 0.222488, 0.716873, 0.060608, 0.013916, 0.097076, 0.714096]
+priv fn matrix_profile(m: [f64; 9], r: Vec<u8>, g: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    profile("RGB ", "XYZ ", ["rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC"], [color([m[0], m[3], m[6]]), color([m[1], m[4], m[7]]), color([m[2], m[5], m[8]]), r.clone(), g.clone(), b.clone()])
+}
+priv fn near(a: [u8], b: [u8], by: u8) -> bool { if a.len() != b.len() { return false }; for i in 0..a.len() { if (if a[i] > b[i] { a[i] - b[i] } else { b[i] - a[i] }) > by { dbg((i, a[i], b[i])); return false } }; true }
+priv fn value(h: u16) -> f32 { f16.to_f32(f16.from_bits(h)) }
+priv fn close(a: f32, b: f32, by: f32) -> bool { if std.f32.abs(a - b) <= by { true } else { dbg((a, b)); false } }
+/// Pixels with many colors
+priv fn colors(n: u64) -> Vec<u8> { let b: Vec<u8> = []; for i in 0..n { b.push((i * 37 % 256).to_u8()); b.push((i * 101 % 256).to_u8()); b.push((i * 7 / 3 % 256).to_u8()); b.push((i % 256).to_u8()) }; b }
+
+test "Display P3 becomes sRGB and keeps its alpha" {
+    let p = blood_icc.Profile.open(matrix_profile(P3, srgb(), srgb(), srgb()))?
+    assert !p.is_srgb() && p.space == blood_icc.Space.Rgb
+    let px = [200u8, 100, 50, 7, 64, 128, 192, 0, 255, 0, 0, 255, 30, 30, 30, 128, 255, 255, 255, 1].to_vec()
+    let light = Vec.filled(20, 0u16)
+    p.rgba8_to_f16(px, mut light)?
+    p.rgba8_to_srgb8(mut px)?
+    assert near(px, [215, 93, 31, 7, 32, 130, 197, 0, 255, 0, 0, 255, 30, 30, 30, 128, 255, 255, 255, 1], 0u8)
+    // red of P3 is outside of sRGB, and half floats keep that
+    assert close(value(light[8]), 1.2249, 0.001) && close(value(light[9]), -0.0420, 0.001) && close(value(light[10]), -0.0196, 0.001) && close(value(light[3]), 7.0 / 255.0, 0.0001)
+    let .Some(m) = p.matrix() else { assert false; return }
+    for i in 0..9u64 { assert close(m[i], [1.2249f32, -0.2249, 0.0, -0.0420, 1.0420, 0.0, -0.0196, -0.0786, 1.0982][i], 0.0005) }
+}
+
+test "all kinds of curves give what their formula says" {
+    let cases: Vec<(Vec<u8>, f64)> = [
+        (curve([]), 0.5), (curve([0x0200u16]), 0.25), (curve([0u16, 0, 65535]), 0.0), (curve([0u16, 16384, 65535]), 0.25), (para(0, [3.0]), 0.125),
+        (para(1, [2.0, 2.0, -0.5]), 0.25), (para(1, [2.0, 2.0, -1.5]), 0.0), (para(2, [2.0, 1.0, 0.0, 0.1]), 0.35), (para(2, [2.0, 1.0, -0.6, 0.1]), 0.1),
+        (para(3, [2.0, 1.0, 0.1, 0.3, 0.4]), 0.36), (para(3, [2.0, 1.0, 0.1, 0.3, 0.6]), 0.15), (para(4, [2.0, 1.0, 0.1, 0.3, 0.4, 0.05, 0.2]), 0.41), (para(4, [2.0, 1.0, 0.1, 0.3, 0.6, 0.05, 0.2]), 0.35),
+        // results stay between 0 and 1
+        (para(0, [-1.0]), 1.0), (para(2, [1.0, 1.0, 0.0, -2.0]), 0.0), (para(1, [1.0, 0.0, 0.3]), 0.3)
+    ]
+    for c in cases {
+        let p = blood_icc.Profile.open(matrix_profile(SRGB, c.0, c.0, c.0))?
+        for n in [1u64, 40000] {
+            let light = Vec.filled(n * 4, 0u16)
+            p.rgba16_to_f16(Vec.filled(n * 4, 32768u16), mut light)?
+            // the curves with straight lines have a corner next to this value
+            assert close(value(light[n * 4 - 3]), c.1.to_f32(), 0.001)
+        }
+    }
+}
+
+test "profiles that are sRGB in effect are found" {
+    assert blood_icc.Profile.open(matrix_profile(SRGB, srgb(), srgb(), srgb()))?.is_srgb()
+    assert !blood_icc.Profile.open(matrix_profile(SRGB, srgb(), para(0, [2.2]), srgb()))?.is_srgb()
+    assert blood_icc.MatrixProfile.from_cicp(1, 13)?.is_srgb
+    for c in [(1u32, 8u32), (12, 13), (1, 16), (1, 18), (9, 1)] { assert !blood_icc.MatrixProfile.from_cicp(c.0, c.1)?.is_srgb }
+    // a curve with rounded values
+    let steps: Vec<u16> = []
+    for i in 0..1024u64 { let x = i.to_f64() / 1023.0; steps.push(std.f64.round(65535.0 * (if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) })).to_u16()) }
+    let p = blood_icc.Profile.open(matrix_profile(SRGB, curve(steps), curve(steps), curve(steps)))?
+    assert p.is_srgb()
+    let px = colors(5000)
+    let out = px.clone()
+    p.rgba8_to_srgb8(mut out)?
+    assert near(out, px, 1u8)
+}
+
+test "numbers of 16 bits give the same as bytes, with few and with many pixels" {
+    for p in [blood_icc.Profile.open(matrix_profile(P3, srgb(), para(0, [1.8]), curve([0u16, 9000, 65535])))?, blood_icc.Profile.open(lut("mft2", "XYZ ", 3))?] { for n in [63u64, 40000] {
+        let px = colors(n)
+        let wide = [v.to_u16() * 257u16 for v in px]
+        let (a, b, c, d) = (px.clone(), Vec.filled(n * 4, 0u8), Vec.filled(n * 4, 0u16), Vec.filled(n * 4, 0u16))
+        p.rgba8_to_srgb8(mut a)?
+        p.rgba16_to_srgb8(wide, mut b)?
+        p.rgba8_to_f16(px, mut c)?
+        p.rgba16_to_f16(wide, mut d)?
+        assert near(a, b, 0u8)
+        for i in 0..n * 4 { assert close(value(c[i]), value(d[i]), 0.0005) }
+    } }
+}
+
+/// A table that holds linear light with the colors of sRGB in XYZ: it needs no more than two points for each channel, as a tetrahedron is exact for what is linear
+priv fn lut(kind: str, pcs: str, channels: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    put(mut b, kind); b.push_u32_be(0)
+    let wide = kind != "mft1"
+    let ab = kind == "mAB "
+    for v in [channels.to_u8(), 3u8, if ab { 0u8 } else { 2u8 }, 0u8] { b.push(v) }
+    // behind the header, the last curves and the grid
+    let first = (88 + (6u64 << channels) + 3) / 4 * 4
+    if ab {
+        for v in [32u32, 0, 0, 68, first.to_u32()] { b.push_u32_be(v) }
+        for _ in 0..3 { b.push_bytes(curve([])) }
+        for i in 0..16u64 { b.push(if i < channels { 2u8 } else { 0u8 }) }
+        b.push(2u8); b.push(0u8); b.push(0u8); b.push(0u8)
+    } else {
+        for _ in 0..36 { b.push(0u8) }
+        if wide { b.push_u16_be(2u16); b.push_u16_be(2u16); for _ in 0..channels { b.push_u16_be(0u16); b.push_u16_be(65535u16) } } else { for _ in 0..channels { for i in 0..256u64 { b.push(i.to_u8()) } } }
+    }
+    for i in 0..(1u64 << channels) {
+        // the first channel changes slowest
+        let on = [0.0f64; 4]
+        for c in 0..channels { if (i >> (channels - 1 - c)) & 1 == 1 { on[c] = 1.0 } }
+        for k in 0..3u64 {
+            let v = if pcs == "XYZ " { let r = if channels == 1 { [on[0], on[0], on[0]] } else if channels == 3 { [on[0], on[1], on[2]] } else { [(1.0 - on[0]) * (1.0 - on[3]), (1.0 - on[1]) * (1.0 - on[3]), (1.0 - on[2]) * (1.0 - on[3])] }; (SRGB[k * 3] * r[0] + SRGB[k * 3 + 1] * r[1] + SRGB[k * 3 + 2] * r[2]) * 32768.0 / 65535.0 }
+                // gray in Lab: no ink is white
+                else if k > 0 { if ab { 32896.0 / 65535.0 } else if wide { 32768.0 / 65535.0 } else { 128.0 / 255.0 } } else { let l = if channels == 4 { (1.0 - on[3]) * (1.0 - (on[0] + on[1] + on[2]) / 3.0) } else { (on[0] + on[1] + on[2]) / (if channels == 1 { 1.0 } else { 3.0 }) }; l * (if wide && !ab { 65280.0 / 65535.0 } else { 1.0 }) }
+            if wide { b.push_u16_be(std.f64.round(v * 65535.0).to_u16()) } else { b.push(std.f64.round(v * 255.0).to_u8()) }
+        }
+    }
+    if ab { while b.len() < first { b.push(0u8) }; for _ in 0..channels { b.push_bytes(curve([])) } }
+    else if wide { for _ in 0..3 { b.push_u16_be(0u16); b.push_u16_be(65535u16) } } else { for _ in 0..3 { for i in 0..256u64 { b.push(i.to_u8()) } } }
+    profile(if channels == 1 { "GRAY" } else if channels == 3 { "RGB " } else { "CMYK" }, pcs, ["A2B0"], [b])
+}
+
+test "lookup tables of every kind give the light that they hold" {
+    for kind in ["mft1", "mft2", "mAB "] {
+        // linear light with the colors of sRGB
+        let p = blood_icc.Profile.open(lut(kind, "XYZ ", 3))?
+        assert p.matrix() is .None && !p.is_srgb()
+        let light = Vec.filled(4000, 0u16)
+        let px = colors(1000)
+        p.rgba8_to_f16(px, mut light)?
+        for i in 0..4000u64 { assert close(value(light[i]), px[i].to_f32() / 255.0, if kind == "mft1" { 0.03 } else { 0.0005 }) }
+        // lightness 50 is 0.184187 of white
+        for channels in [1u64, 3] {
+            let p = blood_icc.Profile.open(lut(kind, "Lab ", channels))?
+            p.rgba16_to_f16([32768u16, 32768, 32768, 65535, 65535, 65535, 65535, 0, 0, 0, 0, 0], mut light[0..12])?
+            for c in 0..3u64 { assert close(value(light[c]), 0.184187, 0.0005) && close(value(light[4 + c]), 1.0, 0.001) && close(value(light[8 + c]), 0.0, 0.0001) }
+        }
+    }
+}
+
+test "CMYK becomes sRGB, also if it's inverted" {
+    for kind in ["mft1", "mft2", "mAB "] { for pcs in ["XYZ ", "Lab "] {
+        let p = blood_icc.Profile.open(lut(kind, pcs, 4))?
+        assert p.space == blood_icc.Space.Cmyk
+        let px = [0u8, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 128].to_vec()
+        let other = [255u8 - v for v in px]
+        let light = Vec.filled(12, 0u16)
+        p.cmyk8_to_f16(px, false, mut light)?
+        p.cmyk8_to_srgb8(mut px, false)?
+        p.cmyk8_to_srgb8(mut other, true)?
+        // half of the black ink: half of the light, or lightness 50
+        let gray = if pcs == "XYZ " { 187u8 } else { 118u8 }
+        assert near(px, [255, 255, 255, 255, 0, 0, 0, 255, gray, gray, gray, 255], if kind == "mft1" && pcs == "XYZ " { 2u8 } else { 1u8 })
+        assert px == other
+        assert close(value(light[3]), 1.0, 0.0) && close(value(light[0]), 1.0, 0.03)
+        assert (try { p.rgba8_to_srgb8(mut px)?; false } catch { _ => true })
+    } }
+    let px = Vec.filled(4, 0u8)
+    assert (try { blood_icc.Profile.open(lut("mft1", "Lab ", 3))?.cmyk8_to_srgb8(mut px, false)?; false } catch { _ => true })
+}
+
+test "tables for relative colors come first, and a table before a matrix" {
+    let (rel, other) = (tag_of(lut("mft2", "XYZ ", 3)), tag_of(lut("mft2", "Lab ", 3)))
+    let p = blood_icc.Profile.open(profile("RGB ", "XYZ ", ["A2B0", "rTRC", "A2B1"], [other, srgb(), rel]))?
+    let px = [255u8, 0, 0, 255].to_vec()
+    p.rgba8_to_srgb8(mut px)?
+    assert near(px, [255, 0, 0, 255], 1u8)
+    assert blood_icc.MatrixProfile.open(lut("mft2", "XYZ ", 3))? is .None
+    assert blood_icc.MatrixProfile.open(matrix_profile(P3, srgb(), srgb(), srgb()))? is .Some(_)
+}
+priv fn tag_of(p: Vec<u8>) -> Vec<u8> { p[144..].to_vec() }
+
+test "gray profiles change red, green and blue alike" {
+    for c in [("XYZ ", curve([0x0200u16]), 0.25197f32), ("Lab ", curve([]), 0.18583)] {
+        let p = blood_icc.Profile.open(profile("GRAY", c.0, ["kTRC"], [c.1.clone()]))?
+        let light = Vec.filled(4, 0u16)
+        p.rgba8_to_f16([128u8, 128, 128, 255], mut light)?
+        for k in 0..3u64 { assert close(value(light[k]), c.2, 0.0005) }
+        assert p.matrix() is .Some(_)
+    }
+}
+
+test "PQ and HLG have 203 candela per square metre as white" {
+    for c in [(16u32, 38055u16), (18, 49152)] {
+        let p = blood_icc.MatrixProfile.from_cicp(9, c.0)?
+        let light = Vec.filled(8, 0u16)
+        p.rgba16_to_f16([c.1, c.1, c.1, 65535, 65535, 65535, 65535, 65535], mut light)?
+        assert close(value(light[0]), 1.0, 0.01) && close(value(light[2]), 1.0, 0.01)
+        assert close(value(light[4]), if c.0 == 16 { 49.26 } else { 4.926 }, 0.05)
+    }
+    // a profile that says it in `cicp` is the same
+    let b: Vec<u8> = []
+    put(mut b, "cicp"); b.push_u32_be(0)
+    for v in [9u8, 16, 0, 1] { b.push(v) }
+    let p = blood_icc.Profile.open(profile("RGB ", "XYZ ", ["cicp"], [b]))?
+    let (px, a, c) = (colors(256), Vec.filled(1024, 0u16), Vec.filled(1024, 0u16))
+    p.rgba8_to_f16(px, mut a)?
+    blood_icc.MatrixProfile.from_cicp(9, 16)?.rgba8_to_f16(px, mut c)?
+    assert a == c
+}
+
+test "half floats are rounded like those of the hardware" {
+    // a gray profile with a line from 0 to a small number reaches the ones below the smallest normal number
+    let p = blood_icc.MatrixProfile.from_cicp(1, 8)?
+    let px = [(i / 4).to_u16() for i in 0..262144u64]
+    let out = Vec.filled(262144, 0u16)
+    p.rgba16_to_f16(px, mut out)?
+    for i in 0..65536u64 { assert out[i * 4 + 3] == f16.to_bits(f32.to_f16(i.to_f32() / 65535.0)) }
+}
+
+test "buffers of a wrong size are refused" {
+    let p = blood_icc.MatrixProfile.from_cicp(12, 13)?
+    let px = Vec.filled(7, 0u8)
+    assert (try { p.rgba8_to_srgb8(mut px)?; false } catch { _ => true })
+    let out = Vec.filled(4, 0u16)
+    assert (try { p.rgba8_to_f16([0u8; 8], mut out)?; false } catch { _ => true })
+}
+
+// Files
+
+priv fn chunk(mut b: Vec<u8>, name: str, data: [u8]) { b.push_u32_be(data.len().to_u32()); put(mut b, name); b.push_bytes(data); b.push_u32_be(0) }
+priv fn png(names: [str], data: [Vec<u8>]) -> Vec<u8> {
+    let b = [0x89u8, 0x50, 0x4e, 0x47, 13, 10, 26, 10].to_vec()
+    chunk(mut b, "IHDR", [0u8; 13])
+    for i in 0..names.len() { chunk(mut b, names[i], data[i]) }
+    chunk(mut b, "IDAT", [0u8; 4])
+    b
+}
+priv fn iccp(p: Vec<u8>) -> Vec<u8> { let b = [0x61u8, 0, 0].to_vec(); b.push_bytes(std.compress.deflate.deflate_zlib_level(p, 6u8)); b }
+/// The parts stand in reverse order
+priv fn jpeg(p: [u8], parts: u64) -> Vec<u8> {
+    let b = [255u8, 0xd8, 255, 0xee, 0, 14, 0x41, 0x64, 0x6f, 0x62, 0x65, 0, 100, 0, 0, 0, 0, 2].to_vec()
+    for k in 0..parts {
+        let i = parts - 1 - k
+        let part = p[p.len() * i / parts..p.len() * (i + 1) / parts]
+        b.push(255u8); b.push(255u8); b.push(0xe2u8)
+        b.push_u16_be((part.len() + 16).to_u16())
+        put(mut b, "ICC_PROFILE"); b.push(0u8); b.push((i + 1).to_u8()); b.push(parts.to_u8())
+        b.push_bytes(part)
+    }
+    b.push_bytes([255u8, 0xda, 0, 2, 255, 0xd9])
+    b
+}
+priv fn webp(p: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    put(mut b, "RIFF"); b.push_u32_le(0); put(mut b, "WEBPVP8X"); b.push_u32_le(10); for _ in 0..10 { b.push(0u8) }
+    put(mut b, "ICCP"); b.push_u32_le(p.len().to_u32()); b.push_bytes(p)
+    b
+}
+priv fn box_of(name: str, data: [u8]) -> Vec<u8> { let b: Vec<u8> = []; b.push_u32_be((data.len() + 8).to_u32()); put(mut b, name); b.push_bytes(data); b }
+priv fn joined(parts: [Vec<u8>]) -> Vec<u8> { let b: Vec<u8> = []; for p in parts { b.push_bytes(p) }; b }
+/// The primary image is number 2 and has the last of two `colr` boxes. Another image has the first
+priv fn avif(colr: Vec<u8>) -> Vec<u8> {
+    let other = box_of("colr", [0x70u8, 0x72, 0x6f, 0x66, 9, 9, 9, 9])
+    let list = box_of("ipco", joined([box_of("pixi", [0u8; 8]), other, box_of("colr", colr)]))
+    let uses = box_of("ipma", [0u8, 0, 0, 0, 0, 0, 0, 2, 0, 1, 1, 2, 0, 2, 2, 1, 0x83])
+    joined([box_of("ftyp", [0x61u8, 0x76, 0x69, 0x66, 0, 0, 0, 0]), box_of("meta", joined([[0u8; 4].to_vec(), box_of("pitm", [0u8, 0, 0, 0, 0, 2]), box_of("iprp", joined([list, uses]))])), box_of("mdat", [0u8; 9])])
+}
+
+test "profiles are found in PNG, JPEG, WebP and AVIF files" {
+    let p = matrix_profile(P3, srgb(), srgb(), srgb())
+    let files = [png(["iCCP"], [iccp(p)]), jpeg(p, 1), jpeg(p, 5), webp(p), avif(joined([[0x70u8, 0x72, 0x6f, 0x66].to_vec(), p.clone()]))]
+    for f in files {
+        let .Some(found) = blood_icc.find_profile(f)? else { assert false; return }
+        assert found == p
+        assert blood_icc.Profile.of_image(f)?.matrix() is .Some(_)
+    }
+    for f in [png([], []), jpeg(p, 0), webp(p)[..30].to_vec(), box_of("ftyp", [0u8; 8]), [], [1u8, 2, 3].to_vec()] { assert blood_icc.find_profile(f)? is .None; assert blood_icc.Profile.of_image(f)?.is_srgb() }
+    assert blood_icc.has_inverted_cmyk(jpeg(p, 1)) && !blood_icc.has_inverted_cmyk(png([], []))
+    // larger than the first guess for its size
+    let long = p.clone()
+    for _ in 0..3000000u64 { long.push(0u8) }
+    let .Some(found) = blood_icc.find_profile(png(["iCCP"], [iccp(long)]))? else { assert false; return }
+    assert found == long
+    // and larger than allowed
+    for _ in 0..14000000u64 { long.push(0u8) }
+    assert (try { let _ = blood_icc.find_profile(png(["iCCP"], [iccp(long)]))?; false } catch { _ => true })
+}
+
+test "PNG and AVIF files can name their colors without a profile" {
+    let b: Vec<u8> = []
+    for v in [31270u32, 32900, 68000, 32000, 26500, 69000, 15000, 6000] { b.push_u32_be(v) }
+    let (linear, wide) = ([0u8, 1, 0x86, 0xa0].to_vec(), [12u8, 13, 0, 1].to_vec())
+    let .Some(want) = blood_icc.Profile.open(matrix_profile(P3, srgb(), srgb(), srgb()))?.matrix() else { assert false; return }
+    for f in [png(["cICP", "iCCP"], [wide.clone(), [1u8].to_vec()]), png(["gAMA", "cHRM"], [linear.clone(), b]), avif([0x6eu8, 0x63, 0x6c, 0x78, 0, 12, 0, 13, 0, 6, 128].to_vec())] {
+        assert blood_icc.find_profile(png(["cICP"], [wide.clone()]))? is .None
+        let .Some(m) = blood_icc.Profile.of_image(f)?.matrix() else { assert false; return }
+        for i in 0..9u64 { assert close(m[i], want[i], 0.0005) }
+    }
+    let px = [128u8, 128, 128, 255].to_vec()
+    blood_icc.Profile.of_image(png(["gAMA"], [linear.clone()]))?.rgba8_to_srgb8(mut px)?
+    assert near(px, [188, 188, 188, 255], 0u8)
+    assert blood_icc.Profile.of_image(png(["sRGB", "gAMA"], [[0u8].to_vec(), linear]))?.is_srgb()
+}
+
+/// Reads a file and converts pixels with it. Whether that worked
+priv fn convert(file: [u8], container: bool) -> bool {
+    let _ = blood_icc.has_inverted_cmyk(file)
+    try {
+        let p = if container { blood_icc.Profile.of_image(file)? } else { blood_icc.Profile.open(file)? }
+        let px = colors(70)
+        let wide = [v.to_u16() * 257u16 for v in px]
+        let out = Vec.filled(280, 0u16)
+        if p.space == blood_icc.Space.Cmyk { p.cmyk8_to_f16(px, true, mut out)?; p.cmyk8_to_srgb8(mut px, false)? }
+        else { p.rgba8_to_f16(px, mut out)?; p.rgba16_to_f16(wide, mut out)?; p.rgba16_to_srgb8(wide, mut px)?; p.rgba8_to_srgb8(mut px)? }
+        true
+    } catch { _ => false }
+}
+test "damaged profiles and files give an error or other colors, never a trap" {
+    let p = matrix_profile(P3, srgb(), para(1, [2.2, 1.0, 0.0]), curve([0u16, 3, 900, 65535]))
+    let simple = [p.clone(), profile("GRAY", "Lab ", ["kTRC"], [para(4, [2.0, 1.0, 0.1, 0.3, 0.4, 0.05, 0.2])])]
+    let all: Vec<Vec<u8>> = []
+    for s in simple { all.push(s.clone()) }
+    for kind in ["mft1", "mft2", "mAB "] { for c in [1u64, 3, 4] { all.push(lut(kind, if c == 3 { "XYZ " } else { "Lab " }, c)) } }
+    let profiles = all.len()
+    for f in [png(["gAMA", "iCCP"], [[0u8, 1, 0, 0].to_vec(), iccp(p)]), jpeg(p, 3), webp(p), avif(joined([[0x72u8, 0x49, 0x43, 0x43].to_vec(), p.clone()]))] { all.push(f.clone()) }
+    let x: u64 = 88172645463325252
+    for k in 0..all.len() {
+        let f = all[k].clone()
+        let container = k >= profiles
+        let n = f.len()
+        // cut off everywhere near the start, and now and then after it
+        let step = n / 400 + 1
+        assert convert(f, container)
+        for i in 0..n { if i < 200 || i % step == 0 { let fine = convert(f[..i], container); if !container && i < 200 { assert !fine } } }
+        for round in 0..4000u64 {
+            let bad = f.clone()
+            for _ in 0..1 + round % 3 {
+                x = x ^ (x << 13)
+                x = x ^ (x >> 7)
+                x = x ^ (x << 17)
+                // most of them where the structure is
+                let at = (x >> 20) % (if round % 4 == 0 { n } else { std.num.min(n, 260) })
+                bad[at] = [0u8, 255, 1, 128, ((x >> 8) & 255).to_u8(), bad[at] ^ (1u8 << ((x >> 16) & 7).to_u8())][(x >> 50) % 6]
+            }
+            let _ = convert(bad, container)
+        }
+    }
+}

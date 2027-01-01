@@ -1,0 +1,235 @@
+namespace blood_icc
+
+// Profiles that consist of curves and a matrix, or of one curve for gray. `Profile` in `profile.blood` also reads those with lookup tables. It stays apart so that a program that only
+// needs `MatrixProfile` doesn't contain the code for the tables.
+
+pub struct Error { why: str }
+fn broken(what: str) -> Error { Error { why: "the ICC profile is damaged: $what" } }
+
+/// Larger profiles are refused
+pub const MAX_PROFILE_SIZE: u64 = 0x1000000
+
+/// What the numbers of a pixel mean
+@derive(Copy, Eq) pub enum Space { Rgb, Gray, Cmyk }
+
+/// The four letters that name a tag or a type
+fn name4(s: str) -> u32 { (s.byte(0).to_u32() << 24) | (s.byte(1).to_u32() << 16) | (s.byte(2).to_u32() << 8) | s.byte(3).to_u32() }
+/// A number with 16 bits before the point and 16 after it
+fn fixed(b: [u8], at: u64) -> f32 { std.bytes.load_i32_be(b, at).to_f32() / 65536.0 }
+
+/// Checks the header of a profile, and returns its color space and whether its connection space is Lab and not XYZ
+fn read_header(p: [u8]) -> (Space, bool) fails { Error } {
+    if p.len() < 132 || std.bytes.load_u32_be(p, 36) != name4("acsp") { fail broken("no header") }
+    if p.len() > MAX_PROFILE_SIZE { fail Error { why: "the ICC profile is too large" } }
+    let kind = std.bytes.load_u32_be(p, 12)
+    if kind == name4("link") || kind == name4("nmcl") || kind == name4("abst") { fail Error { why: "the ICC profile doesn't describe an image" } }
+    let name = std.bytes.load_u32_be(p, 16)
+    let space = if name == name4("RGB ") { Space.Rgb } else if name == name4("GRAY") { Space.Gray } else if name == name4("CMYK") { Space.Cmyk } else { fail Error { why: "the ICC profile is for a color space that isn't supported" } }
+    let pcs = std.bytes.load_u32_be(p, 20)
+    if pcs != name4("Lab ") && pcs != name4("XYZ ") { fail broken("no connection space") }
+    (space, pcs == name4("Lab "))
+}
+/// The bytes of a tag as start and end
+fn find_tag(p: [u8], name: str) -> Option<(u64, u64)> fails { Error } {
+    let n = std.bytes.load_u32_be(p, 128).to_u64()
+    if n > (p.len() - 132) / 12 { fail broken("more tags than bytes") }
+    let want = name4(name)
+    for i in 0..n {
+        if std.bytes.load_u32_be(p, 132 + i * 12) != want { continue }
+        let (at, size) = (std.bytes.load_u32_be(p, 136 + i * 12).to_u64(), std.bytes.load_u32_be(p, 140 + i * 12).to_u64())
+        if size < 8 || at + size > p.len() { fail broken("a tag outside of the file") }
+        return .Some((at, at + size))
+    }
+    .None
+}
+
+/// How a number between 0 and 1 becomes another one between 0 and 1
+enum Curve {
+    Same
+    /// values at equal distances, with straight lines in between
+    Table { v: Vec<f32> }
+    /// (a x + b) ^ g + e from d on, and c x + f below
+    Power { g: f32, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32 }
+    /// BT.2100. White of a normal picture is 1, which is 203 candela per square metre, so these go beyond 1
+    Pq, Hlg
+}
+/// A table, or `Same` if it changes nothing
+fn Curve.from_table(move v: Vec<f32>) -> Curve {
+    let top = (v.len() - 1).to_f32()
+    for i in 0..v.len() { if std.f32.abs(v[i] * top - i.to_f32()) > 0.0001 * top { return .Table { v: move v } } }
+    .Same
+}
+fn Curve.at(c: Curve, x: f32) -> f32 {
+    let x = std.f32.min(std.f32.max(x, 0.0), 1.0)
+    match c {
+        .Same => x,
+        .Table { v } => {
+            let p = x * (v.len() - 1).to_f32()
+            let i = std.num.min(p.to_u64(), v.len() - 2)
+            v[i] + (v[i + 1] - v[i]) * (p - i.to_f32())
+        },
+        .Power { g, a, b, c, d, e, f } => {
+            let y = if x >= d { std.f32.pow(std.f32.max(a * x + b, 0.0), g) + e } else { c * x + f }
+            // also takes what isn't a number to 0
+            if y > 0.0 { std.f32.min(y, 1.0) } else { 0.0 }
+        },
+        .Pq => {
+            let p = std.f32.pow(x, 0.012683313)
+            std.f32.pow(std.f32.max(p - 0.8359375, 0.0) / (18.851563 - 18.6875 * p), 6.2773952) * 49.261086
+        },
+        .Hlg => if x <= 0.5 { x * x / 3.0 } else { (std.f32.exp((x - 0.55991073) / 0.17883277) + 0.28466892) / 12.0 },
+    }
+}
+/// Reads a `curv` or `para` at the start of `b`, and returns the bytes that it takes
+fn read_curve(b: [u8]) -> (Curve, u64) fails { Error } {
+    if b.len() < 12 { fail broken("a curve that is cut off") }
+    let kind = std.bytes.load_u32_be(b, 0)
+    if kind == name4("curv") {
+        let n = std.bytes.load_u32_be(b, 8).to_u64()
+        if n > 65536 || b.len() < 12 + n * 2 { fail broken("a curve that is cut off") }
+        if n == 0 { return (.Same, 12) }
+        if n == 1 { return (power(std.bytes.load_u16_be(b, 12).to_f32() / 256.0), 14) }
+        return (Curve.from_table([std.bytes.load_u16_be(b, 12 + i * 2).to_f32() / 65535.0 for i in 0..n]), 12 + n * 2)
+    }
+    if kind != name4("para") { fail broken("an unknown kind of curve") }
+    let form = std.bytes.load_u16_be(b, 8).to_u64()
+    if form > 4 { fail broken("an unknown kind of curve") }
+    let n = [1u64, 3, 4, 5, 7][form]
+    if b.len() < 12 + n * 4 { fail broken("a curve that is cut off") }
+    let v = [0.0f32; 7]
+    for i in 0..n { v[i] = fixed(b, 12 + i * 4) }
+    if form == 0 { return (power(v[0]), 16) }
+    // where the power begins, if the curve doesn't say it
+    if form < 3 { v[4] = if v[1] == 0.0 { 0.0 } else { 0.0 - v[2] / v[1] }; v[5] = v[3]; v[6] = v[3]; v[3] = 0.0 }
+    (.Power { g: v[0], a: v[1], b: v[2], c: v[3], d: v[4], e: v[5], f: v[6] }, 12 + n * 4)
+}
+fn power(g: f32) -> Curve { if g == 1.0 { .Same } else { .Power { g, a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 0.0, f: 0.0 } } }
+fn srgb_curve() -> Curve { .Power { g: 2.4, a: 1.0 / 1.055, b: 0.055 / 1.055, c: 1.0 / 12.92, d: 0.04045, e: 0.0, f: 0.0 } }
+
+// Matrices have their rows one after the other.
+fn times(a: [f64; 9], b: [f64; 9]) -> [f64; 9] { let r = [0.0f64; 9]; for i in 0..3u64 { for j in 0..3u64 { r[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j] } }; r }
+fn determinant(m: [f64; 9]) -> f64 { m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]) }
+fn inverse(m: [f64; 9]) -> [f64; 9] {
+    let r = [0.0f64; 9]
+    let d = determinant(m)
+    for i in 0..3u64 { for j in 0..3u64 {
+        let (a, b, c, e) = ((j + 1) % 3, (j + 2) % 3, (i + 1) % 3, (i + 2) % 3)
+        r[i * 3 + j] = (m[a * 3 + c] * m[b * 3 + e] - m[a * 3 + e] * m[b * 3 + c]) / d
+    } }
+    r
+}
+/// The white of the connection space
+const D50: [f64; 3] = [0.9642, 1.0, 0.8249]
+/// From XYZ with D50 as white to linear sRGB with D65 as white, adapted with the Bradford matrix
+fn xyz_to_srgb() -> [f64; 9] { inverse(primaries_to_xyz([0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290]) ?? [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]) }
+/// From linear colors to XYZ with D50 as white. `c` has x and y of red, green, blue and white. None if they don't make a color space
+fn primaries_to_xyz(c: [f64; 8]) -> Option<[f64; 9]> {
+    if c[7] < 0.01 { return .None }
+    let m = [0.0f64; 9]
+    for i in 0..3u64 { m[i] = c[i * 2]; m[3 + i] = c[i * 2 + 1]; m[6 + i] = 1.0 - c[i * 2] - c[i * 2 + 1] }
+    if std.f64.abs(determinant(m)) < 0.0001 { return .None }
+    let v = inverse(m)
+    let white = [c[6] / c[7], 1.0, (1.0 - c[6] - c[7]) / c[7]]
+    for i in 0..3u64 {
+        let s = v[i * 3] * white[0] + v[i * 3 + 1] * white[1] + v[i * 3 + 2] * white[2]
+        for k in 0..3u64 { m[k * 3 + i] = m[k * 3 + i] * s }
+    }
+    let cones = [0.8951f64, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296]
+    let scale = [0.0f64; 9]
+    for i in 0..3u64 {
+        let (from, to) = (cones[i * 3] * white[0] + cones[i * 3 + 1] + cones[i * 3 + 2] * white[2], cones[i * 3] * D50[0] + cones[i * 3 + 1] + cones[i * 3 + 2] * D50[2])
+        if from < 0.01 { return .None }
+        scale[i * 4] = to / from
+    }
+    .Some(times(times(inverse(cones), times(scale, cones)), m))
+}
+
+/// A profile that consists of curves and a matrix, or of one curve for gray
+pub struct MatrixProfile {
+    /// Linear light of the profile's own red, green and blue to linear light with the primaries of sRGB, row by row. Gray has the same value three times, so nothing changes
+    matrix: [f32; 9]
+    space: Space
+    /// Converting to sRGB would change no byte by more than 1, so it can be left out
+    is_srgb: bool
+    /// one for each channel, or one for all
+    priv curves: Vec<Curve>
+    /// what every byte of red, then green, then blue adds to the light. The fourth number is the luminance
+    priv bytes: Vec<simd<f32, 4>>
+    priv columns: [simd<f32, 4>; 3]
+    priv hlg: bool
+    priv codes: Codes
+}
+
+/// Opens a profile. None if its colors come from lookup tables, which `Profile.open` reads. Relative colorimetric, like all conversions here
+pub fn MatrixProfile.open(profile: [u8]) -> Option<MatrixProfile> fails { Error } {
+    let (space, lab) = read_header(profile)?
+    if space == Space.Cmyk { return .None }
+    for name in ["A2B0", "A2B1", "A2B2"] { if find_tag(profile, name)? is .Some(_) { return .None } }
+    .Some(open_matrix(profile, space, lab)?)
+}
+fn open_matrix(p: [u8], space: Space, lab: bool) -> MatrixProfile fails { Error } {
+    if find_tag(p, "cicp")? is .Some(t) {
+        // Everything else is just as well in the curves, and more exact. HDR isn't.
+        if t.1 - t.0 >= 12 && (p[t.0 + 9] == 16u8 || p[t.0 + 9] == 18u8) && p[t.0 + 10] == 0u8 && p[t.0 + 11] == 1u8 { return MatrixProfile.from_cicp(p[t.0 + 8].to_u32(), p[t.0 + 9].to_u32())? }
+    }
+    if space == Space.Gray {
+        let c = curve_of(p, "kTRC")?
+        // with Lab it's the lightness that the curve gives
+        if lab { c = .Table { v: [lightness(c.at(i.to_f32() / 4095.0)) for i in 0..4096u64] } }
+        return MatrixProfile.assemble(space, [move c], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0])
+    }
+    if lab { fail broken("a matrix that needs XYZ") }
+    let m = [0.0f64; 9]
+    for i in 0..3u64 {
+        let .Some((at, end)) = find_tag(p, ["rXYZ", "gXYZ", "bXYZ"][i])? else { fail broken("no colors") }
+        if end - at < 20 || std.bytes.load_u32_be(p, at) != name4("XYZ ") { fail broken("no colors") }
+        for k in 0..3u64 { m[k * 3 + i] = fixed(p, at + 8 + k * 4).to_f64() }
+    }
+    let curves = [curve_of(p, "rTRC")?, curve_of(p, "gTRC")?, curve_of(p, "bTRC")?]
+    MatrixProfile.assemble(space, curves.to_vec(), times(xyz_to_srgb(), m), [m[3], m[4], m[5]])
+}
+fn curve_of(p: [u8], name: str) -> Curve fails { Error } { if find_tag(p, name)? is .Some(t) { read_curve(p[t.0..t.1])?.0 } else { fail broken("a curve is missing") } }
+/// Luminance from the lightness of Lab, both up to 1
+fn lightness(l: f32) -> f32 { let f = (l * 100.0 + 16.0) / 116.0; if f > 6.0 / 29.0 { f * f * f } else { (f - 16.0 / 116.0) * (108.0 / 841.0) } }
+
+/// The color space that two numbers of CICP (ITU-T H.273) name, as in AVIF files and in `cICP` of PNG files. 1 is white of a normal picture, 203 candela per square metre with PQ and HLG.
+/// Like in browsers, the curves of BT.709 and its relatives count as the one of sRGB
+pub fn MatrixProfile.from_cicp(primaries: u32, transfer: u32) -> MatrixProfile fails { Error } {
+    let c = if primaries == 1 || primaries == 2 { [0.64f64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290] }
+        else if primaries == 9 { [0.708f64, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.3290] }
+        else if primaries == 12 { [0.680f64, 0.320, 0.265, 0.690, 0.150, 0.060, 0.3127, 0.3290] }
+        else if primaries == 11 { [0.680f64, 0.320, 0.265, 0.690, 0.150, 0.060, 0.314, 0.351] }
+        else if primaries == 4 { [0.67f64, 0.33, 0.21, 0.71, 0.14, 0.08, 0.310, 0.316] }
+        else if primaries == 5 { [0.64f64, 0.33, 0.29, 0.60, 0.15, 0.06, 0.3127, 0.3290] }
+        else if primaries == 6 || primaries == 7 { [0.630f64, 0.340, 0.310, 0.595, 0.155, 0.070, 0.3127, 0.3290] }
+        else if primaries == 8 { [0.681f64, 0.319, 0.243, 0.692, 0.145, 0.049, 0.310, 0.316] }
+        else if primaries == 10 { [1.0f64, 0.0, 0.0, 1.0, 0.0, 0.0, 0.333333, 0.333333] }
+        else if primaries == 22 { [0.630f64, 0.340, 0.295, 0.605, 0.155, 0.077, 0.3127, 0.3290] }
+        else { fail Error { why: "the primaries have an unknown number" } }
+    let curve = if transfer == 1 || transfer == 2 || transfer == 6 || transfer == 13 || transfer == 14 || transfer == 15 { srgb_curve() }
+        else if transfer == 4 { power(2.2) } else if transfer == 5 { power(2.8) } else if transfer == 8 { Curve.Same }
+        else if transfer == 16 { Curve.Pq } else if transfer == 18 { Curve.Hlg }
+        else { fail Error { why: "the transfer characteristics have a number that isn't supported" } }
+    MatrixProfile.from_primaries(c, move curve)?
+}
+fn MatrixProfile.from_primaries(c: [f64; 8], move curve: Curve) -> MatrixProfile fails { Error } {
+    let .Some(m) = primaries_to_xyz(c) else { fail Error { why: "the primaries don't make a color space" } }
+    MatrixProfile.assemble(.Rgb, [move curve], times(xyz_to_srgb(), m), [m[3], m[4], m[5]])
+}
+/// `weights` are the shares of red, green and blue in the luminance
+fn MatrixProfile.assemble(space: Space, move curves: Vec<Curve>, m: [f64; 9], weights: [f64; 3]) -> MatrixProfile {
+    let p = MatrixProfile { matrix: [0.0; 9], space, is_srgb: false, curves: [], bytes: Vec.with_capacity(768), columns: [std.simd.f32x4.splat(0.0); 3], hlg: curves[0] is .Hlg, codes: Codes.new() }
+    for i in 0..9u64 { p.matrix[i] = m[i].to_f32() }
+    // that close to sRGB, only the light of very dark pixels matters, and there the curve is straight
+    let same = space == Space.Gray
+    if !same { same = true; for i in 0..9u64 { if std.f32.abs(p.matrix[i] - (if i % 4 == 0 { 1.0f32 } else { 0.0 })) > 0.0005 { same = false } } }
+    for c in 0..3u64 { p.columns[c] = std.simd.f32x4.from_array([p.matrix[c], p.matrix[3 + c], p.matrix[6 + c], weights[c].to_f32()]) }
+    for c in 0..3u64 { for i in 0..256u64 {
+        let v = curves[if c < curves.len() { c } else { 0 }].at(i.to_f32() / 255.0)
+        p.bytes.push(p.columns[c] * std.simd.f32x4.splat(v))
+        if same { let k = p.codes.of(std.f32.min(v, 1.0) * CODES).to_u64(); if k > i + 1 || k + 1 < i { same = false } }
+    } }
+    p.is_srgb = same && !p.hlg
+    p.curves = move curves
+    p
+}

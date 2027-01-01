@@ -1,0 +1,182 @@
+namespace blood_icc
+
+// Where image files keep their profile.
+
+fn cut(what: str) -> Error { Error { why: "the $what file is damaged before its color profile ends" } }
+fn is_png(x: [u8]) -> bool { x.len() >= 8 && std.bytes.load_u32_be(x, 0) == 0x89504e47 && std.bytes.load_u32_be(x, 4) == 0x0d0a1a0a }
+fn is_jpeg(x: [u8]) -> bool { x.len() >= 4 && x[0] == 255u8 && x[1] == 0xd8u8 && x[2] == 255u8 }
+
+/// Finds the ICC profile in a PNG, JPEG, WebP, AVIF or HEIF file and returns its bytes. None if there is none, or if it's another kind of file. The pixels don't have to be there
+pub fn find_profile(file: [u8]) -> Option<Vec<u8>> fails { Error } {
+    if is_png(file) { return if find_chunk(file, "iCCP")? is .Some(t) { .Some(inflate_profile(file[t.0..t.1])?) } else { .None } }
+    if is_jpeg(file) { return profile_in_jpeg(file)? }
+    if file.len() >= 12 && std.bytes.load_u32_be(file, 0) == name4("RIFF") && std.bytes.load_u32_be(file, 8) == name4("WEBP") { return profile_in_webp(file)? }
+    if file.len() >= 12 && std.bytes.load_u32_be(file, 4) == name4("ftyp") {
+        if colors_in_heif(file)? is .Some(t) {
+            let kind = std.bytes.load_u32_be(file, t.0)
+            if kind == name4("prof") || kind == name4("rICC") { return .Some(file[t.0 + 4..t.1].to_vec()) }
+        }
+    }
+    .None
+}
+
+/// The data of a PNG chunk that stands before the pixels
+fn find_chunk(x: [u8], name: str) -> Option<(u64, u64)> fails { Error } {
+    let at: u64 = 8
+    while at + 8 <= x.len() {
+        let (size, kind) = (std.bytes.load_u32_be(x, at).to_u64(), std.bytes.load_u32_be(x, at + 4))
+        if kind == name4("IDAT") || kind == name4("IEND") { break }
+        if kind == name4(name) { if size > x.len() - at - 8 { fail cut("PNG") }; return .Some((at + 8, at + 8 + size)) }
+        at += size + 12
+    }
+    .None
+}
+/// The profile in the data of `iCCP`: a name, 0, the method and a zlib stream
+fn inflate_profile(b: [u8]) -> Vec<u8> fails { Error } {
+    let at: u64 = 0
+    while at < b.len() && b[at] != 0u8 { at += 1 }
+    if at > 79 || at + 8 > b.len() || b[at + 1] != 0u8 || (b[at + 2] & 15u8) != 8u8 || (b[at + 3] & 32u8) != 0u8 { fail cut("PNG") }
+    let n = b.len() - at - 2
+    let z = std.Vec.zeroed_u8(n + 16)
+    let _ = std.slice.copy_from(mut z[..n], b[at + 2..])
+    // Nothing says how large it is. Deflate makes at most 1032 bytes out of one.
+    let most = std.num.min(n * 1032, MAX_PROFILE_SIZE)
+    let size = std.num.min(n * 4 + 4096, most)
+    let (lit, dist) = ([0u32; 6400], [0u32; 2048])
+    loop {
+        let out = std.Vec.zeroed_u8(size + 64)
+        let bits = blood_deflate.seek_bit(z, 16)
+        let (ended, inside) = (false, 0u32)
+        let end = blood_deflate.inflate_step(z, n, mut bits, mut out, 0, size, mut ended, mut lit, mut dist, blood_deflate.NONE, mut inside)
+        if end <= size && ended { out.truncate(end); return out }
+        if size == most { fail cut("PNG") }
+        size = std.num.min(size * 4, most)
+    }
+}
+
+/// Goes through the segments of a JPEG file up to its pixels. `f` gets the marker, and start and end of the data
+fn each_segment(x: [u8], f: |u8, u64, u64| -> () from {}) -> bool {
+    let at: u64 = 2
+    while at + 4 <= x.len() {
+        if x[at] != 255u8 { return false }
+        let kind = x[at + 1]
+        // any number of 255 may stand before a marker
+        if kind == 255u8 { at += 1; continue }
+        if kind == 0xdau8 || kind == 0xd9u8 { return true }
+        if kind == 1u8 || (kind >= 0xd0u8 && kind <= 0xd7u8) { at += 2; continue }
+        let size = std.bytes.load_u16_be(x, at + 2).to_u64()
+        if size < 2 || at + 2 + size > x.len() { return false }
+        f(kind, at + 4, at + 2 + size)
+        at += 2 + size
+    }
+    false
+}
+fn profile_in_jpeg(x: [u8]) -> Option<Vec<u8>> fails { Error } {
+    // parts have numbers from 1 on, and may stand in any order
+    let parts: Vec<(u64, u64)> = Vec.filled(256, (0u64, 0u64))
+    let (count, found, bad) = (0u64, 0u64, false)
+    let whole = each_segment(x) { kind, a, b =>
+        if kind == 0xe2u8 && b - a >= 14 && std.bytes.load_u64_be(x, a) == 0x4943435f50524f46 && std.bytes.load_u32_be(x, a + 8) == 0x494c4500 {
+            let (i, n) = (x[a + 12].to_u64(), x[a + 13].to_u64())
+            if i == 0 || i > n || (count != 0 && n != count) || parts[i].1 != 0 { bad = true } else { parts[i] = (a + 14, b); count = n; found += 1 }
+        }
+    }
+    if bad || found != count || (found == 0 && !whole) { fail cut("JPEG") }
+    if found == 0 { return .None }
+    let out: Vec<u8> = []
+    for i in 1..=count { out.push_bytes(x[parts[i].0..parts[i].1]) }
+    .Some(out)
+}
+/// Whether 255 means no ink in the CMYK numbers of a JPEG file: those with the marker of Adobe are like that
+pub fn has_inverted_cmyk(file: [u8]) -> bool {
+    let found = false
+    if is_jpeg(file) { let _ = each_segment(file) { kind, a, b => if kind == 0xeeu8 && b - a >= 12 && std.bytes.load_u32_be(file, a) == 0x41646f62 && file[a + 4] == 0x65u8 { found = true } } }
+    found
+}
+
+fn profile_in_webp(x: [u8]) -> Option<Vec<u8>> fails { Error } {
+    let at: u64 = 12
+    while at + 8 <= x.len() {
+        let size = std.bytes.load_u32_le(x, at + 4).to_u64()
+        if std.bytes.load_u32_be(x, at) == name4("ICCP") { if size > x.len() - at - 8 { fail cut("WebP") }; return .Some(x[at + 8..at + 8 + size].to_vec()) }
+        at += 8 + size + (size & 1)
+    }
+    .None
+}
+
+/// Finds a box in a part of a file, and returns where its data starts and ends
+fn find_box(x: [u8], from: u64, end: u64, name: str) -> Option<(u64, u64)> fails { Error } { let at = from; while next_box(x, mut at, end)? is .Some(b) { if b.0 == name4(name) { return .Some((b.1, b.2)) } }; .None }
+/// The name of the box at `at` with the start and end of its data. `at` moves behind it
+fn next_box(x: [u8], mut at: u64, end: u64) -> Option<(u32, u64, u64)> fails { Error } {
+    if at + 8 > end { return .None }
+    let (start, size, head) = (at, std.bytes.load_u32_be(x, at).to_u64(), 8u64)
+    if size == 1 { if at + 16 > end { fail cut("HEIF") }; size = std.bytes.load_u64_be(x, at + 8); head = 16 }
+    if size == 0 { size = end - at }
+    if size < head { fail cut("HEIF") }
+    // the last box may be cut off, like the pixels behind the head of a file
+    at = if size > end - start { end } else { start + size }
+    .Some((std.bytes.load_u32_be(x, start + 4), start + head, if size > end - start { end + 1 } else { at }))
+}
+/// The `colr` of the primary image: an ICC profile if it has one, else the other kind
+fn colors_in_heif(x: [u8]) -> Option<(u64, u64)> fails { Error } {
+    let .Some(meta) = find_box(x, 0, x.len(), "meta")? else { return .None }
+    if meta.1 > x.len() || meta.1 - meta.0 < 4 { fail cut("HEIF") }
+    let (from, end) = (meta.0 + 4, meta.1)
+    let (.Some(main), .Some(props)) = (find_box(x, from, end, "pitm")?, find_box(x, from, end, "iprp")?) else { return .None }
+    if main.1 > end || main.1 - main.0 < 6 || props.1 > end { fail cut("HEIF") }
+    let id = if x[main.0] == 0u8 { std.bytes.load_u16_be(x, main.0 + 4).to_u32() } else if main.1 - main.0 >= 8 { std.bytes.load_u32_be(x, main.0 + 4) } else { fail cut("HEIF") }
+    let .Some(list) = find_box(x, props.0, props.1, "ipco")? else { return .None }
+    if list.1 > props.1 { fail cut("HEIF") }
+    let boxes: Vec<(u32, u64, u64)> = []
+    let at = list.0
+    while next_box(x, mut at, list.1)? is .Some(b) { if b.2 > list.1 { fail cut("HEIF") }; boxes.push(b) }
+    let best: Option<(u64, u64)> = .None
+    at = props.0
+    while next_box(x, mut at, props.1)? is .Some(b) {
+        if b.0 != name4("ipma") { continue }
+        if b.2 > props.1 || b.2 - b.1 < 8 { fail cut("HEIF") }
+        let (wide_id, wide) = (x[b.1] != 0u8, x[b.1 + 3] & 1u8 == 1u8)
+        let n = std.bytes.load_u32_be(x, b.1 + 4)
+        let k = b.1 + 8
+        for _ in 0..n {
+            let size = if wide_id { 5u64 } else { 3u64 }
+            if k + size > b.2 { fail cut("HEIF") }
+            let item = if wide_id { std.bytes.load_u32_be(x, k) } else { std.bytes.load_u16_be(x, k).to_u32() }
+            let count = x[k + size - 1].to_u64()
+            k += size
+            if k + count * (if wide { 2 } else { 1 }) > b.2 { fail cut("HEIF") }
+            for _ in 0..count {
+                let i = if wide { (std.bytes.load_u16_be(x, k) & 0x7fffu16).to_u64() } else { (x[k] & 127u8).to_u64() }
+                k += if wide { 2 } else { 1 }
+                if item != id || i == 0 || i > boxes.len() { continue }
+                let c = boxes[i - 1]
+                if c.0 == name4("colr") && c.2 - c.1 >= 4 && (best is .None || std.bytes.load_u32_be(x, c.1) != name4("nclx")) { best = .Some((c.1, c.2)) }
+            }
+        }
+    }
+    best
+}
+
+/// Opens the colors of an image file: its ICC profile, or else what PNG files say in `cICP`, `gAMA` and `cHRM` and AVIF files in `colr`. sRGB if the file says nothing
+pub fn Profile.of_image(file: [u8]) -> Profile fails { Error } {
+    let simple: Option<MatrixProfile> = if is_png(file) { png_colors(file)? } else if file.len() >= 12 && std.bytes.load_u32_be(file, 4) == name4("ftyp") { heif_colors(file)? } else { Option.None }
+    if simple is .None { if find_profile(file)? is .Some(p) { return Profile.open(p)? } }
+    let m = if move simple is .Some(m) { m } else { MatrixProfile.from_cicp(1, 13)? }
+    Profile { space: .Rgb, way: .Matrix { m: move m } }
+}
+fn heif_colors(x: [u8]) -> Option<MatrixProfile> fails { Error } {
+    let .Some((a, b)) = colors_in_heif(x)? else { return .None }
+    if b - a < 8 || std.bytes.load_u32_be(x, a) != name4("nclx") { return .None }
+    .Some(MatrixProfile.from_cicp(std.bytes.load_u16_be(x, a + 4).to_u32(), std.bytes.load_u16_be(x, a + 6).to_u32())?)
+}
+/// None if `iCCP` counts, or nothing
+fn png_colors(x: [u8]) -> Option<MatrixProfile> fails { Error } {
+    if find_chunk(x, "cICP")? is .Some(t) { if t.1 - t.0 == 4 && x[t.0 + 2] == 0u8 && x[t.0 + 3] == 1u8 { return .Some(MatrixProfile.from_cicp(x[t.0].to_u32(), x[t.0 + 1].to_u32())?) } }
+    if find_chunk(x, "iCCP")? is .Some(_) || find_chunk(x, "sRGB")? is .Some(_) { return .None }
+    let .Some(g) = find_chunk(x, "gAMA")? else { return .None }
+    let c = [0.64f64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290]
+    if find_chunk(x, "cHRM")? is .Some(t) { if t.1 - t.0 == 32 { for i in 0..8u64 { c[i] = std.bytes.load_u32_be(x, t.0 + ((i + 2) % 8) * 4).to_f64() / 100000.0 } } }
+    let gamma = if g.1 - g.0 == 4 { std.bytes.load_u32_be(x, g.0) } else { 0 }
+    if gamma == 0 { fail cut("PNG") }
+    .Some(MatrixProfile.from_primaries(c, power(100000.0 / gamma.to_f32()))?)
+}

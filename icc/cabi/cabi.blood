@@ -1,0 +1,52 @@
+namespace blood_icc.cabi
+
+/// Copies the ICC profile of a PNG, JPEG, WebP, AVIF or HEIF file to `out`. Returns its size, and writes nothing if it doesn't fit: call it with an empty `out` to get the size. 0 if the file has none,
+/// 0xffffffff if the file is damaged
+@export("icc_find_profile")
+pub fn find(file: [u8], mut out: [u8]) -> u32 {
+    try {
+        let .Some(p) = blood_icc.find_profile(file)? else { return 0 }
+        if p.len() <= out.len() { let _ = std.slice.copy_from(mut out[..p.len()], p[..]) }
+        p.len().to_u32()
+    } catch { _ => 0xffffffffu32 }
+}
+
+/// What a profile is for: 1 for RGB, 2 for gray, 3 for CMYK, 0 if it can't be read. 4 more if it has a matrix, which `matrix` gets in 9 numbers, row by row: from its own linear colors to linear
+/// light with the primaries of sRGB. 8 more if it's sRGB in effect, so that converting to sRGB can be left out
+@export("icc_info")
+pub fn info(profile: [u8], mut matrix: [f32]) -> u32 {
+    try {
+        let p = blood_icc.Profile.open(profile)?
+        let out = match p.space { .Rgb => 1u32, .Gray => 2, .Cmyk => 3 }
+        if p.matrix() is .Some(m) { out += 4; for i in 0..9u64 { if i < matrix.len() { matrix[i] = m[i] } } }
+        if p.is_srgb() { out + 8 } else { out }
+    } catch { _ => 0 }
+}
+
+/// Converts RGBA bytes to sRGB, in place. 1 if it worked
+@export("icc_rgba8_to_srgb8")
+pub fn rgba8_to_srgb8(profile: [u8], mut px: [u8]) -> u32 { try { blood_icc.Profile.open(profile)?.rgba8_to_srgb8(mut px)?; 1 } catch { _ => 0 } }
+
+/// Converts RGBA bytes to half floats: linear light with the primaries of sRGB, not clipped. `out` has as many numbers as `px`. 1 if it worked
+@export("icc_rgba8_to_f16")
+pub fn rgba8_to_f16(profile: [u8], px: [u8], mut out: [u16]) -> u32 { try { blood_icc.Profile.open(profile)?.rgba8_to_f16(px, mut out)?; 1 } catch { _ => 0 } }
+
+/// Converts RGBA with 16 bits to sRGB bytes. 1 if it worked
+@export("icc_rgba16_to_srgb8")
+pub fn rgba16_to_srgb8(profile: [u8], px: [u16], mut out: [u8]) -> u32 { try { blood_icc.Profile.open(profile)?.rgba16_to_srgb8(px, mut out)?; 1 } catch { _ => 0 } }
+
+/// `icc_rgba8_to_f16` for RGBA with 16 bits. 1 if it worked
+@export("icc_rgba16_to_f16")
+pub fn rgba16_to_f16(profile: [u8], px: [u16], mut out: [u16]) -> u32 { try { blood_icc.Profile.open(profile)?.rgba16_to_f16(px, mut out)?; 1 } catch { _ => 0 } }
+
+/// Converts CMYK bytes to sRGB with alpha 255, in place. 255 is all of an ink, or none if `inverted` isn't 0. 1 if it worked
+@export("icc_cmyk8_to_srgb8")
+pub fn cmyk8_to_srgb8(profile: [u8], mut px: [u8], inverted: u32) -> u32 { try { blood_icc.Profile.open(profile)?.cmyk8_to_srgb8(mut px, inverted != 0)?; 1 } catch { _ => 0 } }
+
+/// Converts CMYK bytes to half floats like `icc_rgba8_to_f16`, with alpha 1. 1 if it worked
+@export("icc_cmyk8_to_f16")
+pub fn cmyk8_to_f16(profile: [u8], px: [u8], inverted: u32, mut out: [u16]) -> u32 { try { blood_icc.Profile.open(profile)?.cmyk8_to_f16(px, inverted != 0, mut out)?; 1 } catch { _ => 0 } }
+
+/// 1 if 255 means no ink in the CMYK numbers of a JPEG file
+@export("icc_has_inverted_cmyk")
+pub fn has_inverted_cmyk(file: [u8]) -> u32 { if blood_icc.has_inverted_cmyk(file) { 1 } else { 0 } }

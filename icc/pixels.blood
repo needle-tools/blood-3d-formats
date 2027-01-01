@@ -1,0 +1,143 @@
+namespace blood_icc
+
+// Pixels go through linear light with the primaries of sRGB, in small groups.
+
+const GROUP: u64 = 64
+const CODES: f32 = 4095.0
+
+/// Finds the byte of sRGB that is closest to a linear value between 0 and `CODES`
+struct Codes {
+    /// the byte at the start of each step. There is at most one border between two bytes in a step
+    first: Vec<u8>
+    /// where each byte begins
+    from: Vec<f32>
+}
+fn Codes.new() -> Codes {
+    let curve = srgb_curve()
+    let from = [if i == 0 { -1.0f32 } else if i > 255 { 1.0e9 } else { curve.at((i.to_f32() - 0.5) / 255.0) * CODES } for i in 0..257u64]
+    let first: Vec<u8> = Vec.with_capacity(4096)
+    let k: u64 = 0
+    for i in 0..4096u64 { while from[k + 1] <= i.to_f32() { k += 1 }; first.push(k.to_u8()) }
+    Codes { first, from }
+}
+@inline(always) @overflow(wrap)
+fn Codes.of(t: Codes, v: f32) -> u8 { let k = t.first[v.to_u32().to_u64()]; if v >= t.from[k.to_u64() + 1] { k + 1u8 } else { k } }
+
+@overflow(wrap)
+fn Codes.write(t: Codes, light: [simd<f32, 4>], mut out: [u8]) {
+    let scale = std.simd.f32x4.from_array([CODES, CODES, CODES, 255.0])
+    let (zero, one, half) = (std.simd.f32x4.splat(0.0), std.simd.f32x4.splat(1.0), std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.5]))
+    for i in 0..light.len() {
+        let v = std.simd.f32x4.to_array(std.simd.f32x4.min(std.simd.f32x4.max(light[i], zero), one) * scale + half)
+        let o = i * 4
+        out[o] = t.of(v[0]); out[o + 1] = t.of(v[1]); out[o + 2] = t.of(v[2]); out[o + 3] = v[3].to_u32().to_u8()
+    }
+}
+
+@inline(always)
+fn bits_of(v: simd<f32, 4>) -> simd<u32, 4> { let b = [0u8; 16]; std.simd.f32x4.store(v, mut b, 0); std.simd.u32x4.load(b, 0) }
+@inline(always)
+fn of_bits(v: simd<u32, 4>) -> simd<f32, 4> { let b = [0u8; 16]; std.simd.u32x4.store(v, mut b, 0); std.simd.f32x4.load(b, 0) }
+@inline(always) fn all(x: u32) -> simd<u32, 4> { std.simd.u32x4.splat(x) }
+
+/// The bits of the closest half floats, the even one in the middle between two. WebAssembly has no instruction for it
+@inline(always) @overflow(wrap)
+fn half_bits(v: simd<f32, 4>) -> [u32; 4] {
+    let bits = bits_of(v)
+    let f = bits & all(0x7fffffff)
+    let normal = (f - all(0x38000000) + all(0xfff) + ((f >> all(13)) & all(1))) >> all(13)
+    let small = bits_of(of_bits(f) + std.simd.f32x4.splat(0.5)) - all(0x3f000000)
+    let h = std.simd.u32x4.min(std.simd.u32x4.select(f < all(0x38800000), small, normal), all(0x7c00))
+    std.simd.u32x4.to_array(h | ((bits >> all(16)) & all(0x8000)))
+}
+@overflow(wrap)
+fn write_halves(light: [simd<f32, 4>], mut out: [u16]) {
+    for i in 0..light.len() { let h = half_bits(light[i]); for c in 0..4u64 { out[i * 4 + c] = h[c].to_u16() } }
+}
+
+/// The curves for numbers of 16 bits: as tables if there are many pixels
+fn MatrixProfile.tables16(p: MatrixProfile, pixels: u64) -> Vec<Vec<f32>> {
+    if pixels < 32768 { return [] }
+    let out: Vec<Vec<f32>> = []
+    for c in p.curves { out.push([c.at(i.to_f32() / 65535.0) for i in 0..65536u64]) }
+    out
+}
+/// The light of a screen with 1000 candela per square metre from that of the scene
+@inline(never)
+fn to_display(mut light: [simd<f32, 4>]) { for v in mut light { let y = std.simd.f32x4.lane(v, 3); v = v * std.simd.f32x4.splat(if y > 0.0 { std.f32.pow(y, 0.2) * 4.926108 } else { 0.0 }) } }
+@inline(always)
+fn with_alpha(v: simd<f32, 4>, a: f32) -> simd<f32, 4> { let t = std.simd.f32x4.to_array(v); std.simd.f32x4.from_array([t[0], t[1], t[2], a]) }
+
+@overflow(wrap)
+fn MatrixProfile.light8(p: MatrixProfile, px: [u8], mut light: [simd<f32, 4>]) {
+    for i in 0..light.len() { light[i] = p.bytes[px[i * 4].to_u64()] + p.bytes[256 + px[i * 4 + 1].to_u64()] + p.bytes[512 + px[i * 4 + 2].to_u64()] }
+    if p.hlg { to_display(mut light) }
+    for i in 0..light.len() { light[i] = with_alpha(light[i], px[i * 4 + 3].to_f32() / 255.0) }
+}
+@overflow(wrap)
+fn MatrixProfile.light16(p: MatrixProfile, px: [u16], tables: [Vec<f32>], mut light: [simd<f32, 4>]) {
+    let many = p.curves.len() > 1
+    for i in 0..light.len() {
+        let v = std.simd.f32x4.splat(0.0)
+        for c in 0..3u64 {
+            let (x, k) = (px[i * 4 + c], if many { c } else { 0 })
+            v = v + p.columns[c] * std.simd.f32x4.splat(if tables.len() > 0 { tables[k][x.to_u64()] } else { p.curves[k].at(x.to_f32() / 65535.0) })
+        }
+        light[i] = v
+    }
+    if p.hlg { to_display(mut light) }
+    for i in 0..light.len() { light[i] = with_alpha(light[i], px[i * 4 + 3].to_f32() / 65535.0) }
+}
+
+fn check_sizes(input: u64, output: u64) -> () fails { Error } { if input % 4 != 0 || input != output { fail Error { why: "the pixels don't have four numbers each, or the output has another size" } } }
+
+/// Converts RGBA bytes to sRGB, in place. Colors outside of sRGB are clipped. Alpha stays
+pub fn MatrixProfile.rgba8_to_srgb8(p: MatrixProfile, mut px: [u8]) -> () fails { Error } {
+    check_sizes(px.len(), px.len())?
+    let light = [std.simd.f32x4.splat(0.0); 64]
+    let at: u64 = 0
+    while at < px.len() {
+        let n = std.num.min(GROUP, (px.len() - at) / 4)
+        p.light8(px[at..at + n * 4], mut light[..n])
+        p.codes.write(light[..n], mut px[at..at + n * 4])
+        at += n * 4
+    }
+}
+/// Converts RGBA bytes to half floats: linear light with the primaries of sRGB, where 1 is white. Nothing is clipped: colors outside of sRGB have values below 0 or above 1. Alpha stays linear
+pub fn MatrixProfile.rgba8_to_f16(p: MatrixProfile, px: [u8], mut out: [u16]) -> () fails { Error } {
+    check_sizes(px.len(), out.len())?
+    let light = [std.simd.f32x4.splat(0.0); 64]
+    let at: u64 = 0
+    while at < px.len() {
+        let n = std.num.min(GROUP, (px.len() - at) / 4)
+        p.light8(px[at..at + n * 4], mut light[..n])
+        write_halves(light[..n], mut out[at..at + n * 4])
+        at += n * 4
+    }
+}
+/// `rgba8_to_srgb8` for RGBA with 16 bits, where 65535 is white
+pub fn MatrixProfile.rgba16_to_srgb8(p: MatrixProfile, px: [u16], mut out: [u8]) -> () fails { Error } {
+    check_sizes(px.len(), out.len())?
+    let tables = p.tables16(px.len() / 4)
+    let light = [std.simd.f32x4.splat(0.0); 64]
+    let at: u64 = 0
+    while at < px.len() {
+        let n = std.num.min(GROUP, (px.len() - at) / 4)
+        p.light16(px[at..at + n * 4], tables[..], mut light[..n])
+        p.codes.write(light[..n], mut out[at..at + n * 4])
+        at += n * 4
+    }
+}
+/// `rgba8_to_f16` for RGBA with 16 bits, where 65535 is white
+pub fn MatrixProfile.rgba16_to_f16(p: MatrixProfile, px: [u16], mut out: [u16]) -> () fails { Error } {
+    check_sizes(px.len(), out.len())?
+    let tables = p.tables16(px.len() / 4)
+    let light = [std.simd.f32x4.splat(0.0); 64]
+    let at: u64 = 0
+    while at < px.len() {
+        let n = std.num.min(GROUP, (px.len() - at) / 4)
+        p.light16(px[at..at + n * 4], tables[..], mut light[..n])
+        write_halves(light[..n], mut out[at..at + n * 4])
+        at += n * 4
+    }
+}

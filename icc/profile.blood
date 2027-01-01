@@ -1,0 +1,272 @@
+namespace blood_icc
+
+// Any profile that is supported, also with lookup tables.
+
+/// A lookup table with the curves around it: `before`, the grid, `middle` and a matrix, `after`. Parts that are missing are empty
+struct Lut {
+    before: Vec<Curve>
+    grid: Vec<simd<f32, 4>>, points: [u64; 4], steps: [u64; 4]
+    middle: Vec<Curve>, matrix: [simd<f32, 4>; 4]
+    after: Vec<Curve>
+    /// from numbers between 0 and 1 to Lab or XYZ
+    scale: simd<f32, 4>, offset: simd<f32, 4>, lab: bool
+    /// how `before` changes every byte
+    bytes: Vec<f32>
+    to_srgb: [simd<f32, 4>; 3]
+    channels: u64
+}
+enum Way { Matrix { m: MatrixProfile }, Tables { t: Lut, codes: Codes } }
+
+/// An ICC profile. Conversions are relative colorimetric
+pub struct Profile { space: Space, priv way: Way }
+
+/// Opens the bytes of a profile, as `find_profile` returns them
+pub fn Profile.open(profile: [u8]) -> Profile fails { Error } {
+    let (space, lab) = read_header(profile)?
+    for name in ["A2B1", "A2B0", "A2B2"] {
+        if find_tag(profile, name)? is .Some(t) { return Profile { space, way: .Tables { t: read_lut(profile[t.0..t.1], space, lab)?, codes: Codes.new() } } }
+    }
+    if space == Space.Cmyk { fail broken("no lookup table for CMYK") }
+    Profile { space, way: .Matrix { m: open_matrix(profile, space, lab)? } }
+}
+/// The matrix from linear light of the profile's own red, green and blue to linear light with the primaries of sRGB, row by row. None if the colors come from lookup tables
+pub fn Profile.matrix(p: Profile) -> Option<[f32; 9]> { match p.way { .Matrix { m } => .Some(m.matrix), .Tables { .. } => .None } }
+/// Converting to sRGB would change no byte by more than 1, so it can be left out. Always false for lookup tables
+pub fn Profile.is_srgb(p: Profile) -> bool { match p.way { .Matrix { m } => m.is_srgb, .Tables { .. } => false } }
+
+/// Curves one after the other, each from a position that can be divided by 4
+fn read_curves(b: [u8], from: u64, n: u64) -> Vec<Curve> fails { Error } {
+    let out: Vec<Curve> = []
+    let at = from
+    for _ in 0..n {
+        if at >= b.len() { fail broken("a curve outside of its table") }
+        let (c, size) = read_curve(b[at..])?
+        out.push(move c)
+        at += (size + 3) / 4 * 4
+    }
+    out
+}
+fn vec4(a: f32, b: f32, c: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([a, b, c, 0.0]) }
+
+/// Reads `mft1`, `mft2` and `mAB `
+fn read_lut(b: [u8], space: Space, lab: bool) -> Lut fails { Error } {
+    let channels = match space { .Rgb => 3u64, .Gray => 1, .Cmyk => 4 }
+    if b.len() < 32 || b[8].to_u64() != channels || b[9] != 3u8 { fail broken("a lookup table with other channels than the image") }
+    let kind = std.bytes.load_u32_be(b, 0)
+    let m = xyz_to_srgb()
+    let t = Lut {
+        before: [], grid: [], points: [2; 4], steps: [0; 4], middle: [], matrix: [vec4(1.0, 0.0, 0.0), vec4(0.0, 1.0, 0.0), vec4(0.0, 0.0, 1.0), vec4(0.0, 0.0, 0.0)], after: [], lab, channels
+        scale: if lab { vec4(100.0, 255.0, 255.0) } else { std.simd.f32x4.splat(65535.0 / 32768.0) }, offset: if lab { vec4(0.0, -128.0, -128.0) } else { vec4(0.0, 0.0, 0.0) }, bytes: []
+        to_srgb: [vec4(m[0].to_f32(), m[3].to_f32(), m[6].to_f32()), vec4(m[1].to_f32(), m[4].to_f32(), m[7].to_f32()), vec4(m[2].to_f32(), m[5].to_f32(), m[8].to_f32())]
+    }
+    if kind == name4("mAB ") {
+        let at = [std.bytes.load_u32_be(b, 12 + i * 4).to_u64() for i in [0u64, 1, 2, 3, 4]]
+        if at[0] == 0 { fail broken("a lookup table without its last curves") }
+        t.after = read_curves(b, at[0], 3)?
+        if at[1] != 0 {
+            if at[1] + 48 > b.len() { fail broken("a lookup table that is cut off") }
+            for i in 0..3u64 { t.matrix[i] = vec4(fixed(b, at[1] + i * 4), fixed(b, at[1] + 12 + i * 4), fixed(b, at[1] + 24 + i * 4)) }
+            t.matrix[3] = vec4(fixed(b, at[1] + 36), fixed(b, at[1] + 40), fixed(b, at[1] + 44))
+        }
+        if at[2] != 0 { t.middle = read_curves(b, at[2], 3)? }
+        if at[3] != 0 {
+            if at[3] + 20 > b.len() { fail broken("a lookup table that is cut off") }
+            for i in 0..channels { t.points[i] = b[at[3] + i].to_u64() }
+            let wide = b[at[3] + 16]
+            if wide != 1u8 && wide != 2u8 { fail broken("a lookup table with an unknown precision") }
+            t.read_grid(b, at[3] + 20, wide == 2u8)?
+            if at[4] != 0 { t.before = read_curves(b, at[4], channels)? }
+        } else if channels != 3 { fail broken("a lookup table without a grid") }
+    } else if kind == name4("mft1") || kind == name4("mft2") {
+        let wide = kind == name4("mft2")
+        if b.len() < 52 { fail broken("a lookup table that is cut off") }
+        for i in 0..channels { t.points[i] = b[10].to_u64() }
+        let (n, m, at, size) = if wide { (std.bytes.load_u16_be(b, 48).to_u64(), std.bytes.load_u16_be(b, 50).to_u64(), 52u64, 2u64) } else { (256u64, 256u64, 48u64, 1u64) }
+        if n < 2 || m < 2 || n > 4096 || m > 4096 { fail broken("a lookup table with curves of a wrong size") }
+        if at + n * channels * size > b.len() { fail broken("a lookup table that is cut off") }
+        for c in 0..channels { t.before.push(read_table(b, at + c * n * size, n, wide)) }
+        let end = t.read_grid(b, at + n * channels * size, wide)?
+        if end + m * 3 * size > b.len() { fail broken("a lookup table that is cut off") }
+        for c in 0..3u64 { t.after.push(read_table(b, end + c * m * size, m, wide)) }
+        // Lab with 16 bits has 0xff00 as its white here, also in new profiles
+        if wide && lab { t.scale = t.scale * std.simd.f32x4.splat(65535.0 / 65280.0) }
+    } else { fail Error { why: "the ICC profile has a kind of lookup table that isn't supported" } }
+    let plain = t.after.all { c => c is .Same }
+    if plain { t.after = [] }
+    for c in 0..channels { for i in 0..256u64 { t.bytes.push(t.place(c, i.to_f32() / 255.0)) } }
+    t
+}
+fn read_table(b: [u8], at: u64, n: u64, wide: bool) -> Curve { Curve.from_table([number(b, at, i, wide) for i in 0..n]) }
+@inline(always)
+fn number(b: [u8], at: u64, i: u64, wide: bool) -> f32 { if wide { std.bytes.load_u16_be(b, at + i * 2).to_f32() / 65535.0 } else { b[at + i].to_f32() / 255.0 } }
+/// Reads the grid with its size in `points`, and returns where it ends. The first channel changes slowest
+fn Lut.read_grid(mut t: Lut, b: [u8], at: u64, wide: bool) -> u64 fails { Error } {
+    let (n, size) = (1u64, if wide { 2u64 } else { 1u64 })
+    for k in 0..t.channels {
+        let c = t.channels - 1 - k
+        if t.points[c] < 2 { fail broken("a lookup table without a grid") }
+        t.steps[c] = n
+        // at most 255 to the power of 4
+        n = n * t.points[c]
+    }
+    if at > b.len() || n > (b.len() - at) / (3 * size) { fail broken("a lookup table that is cut off") }
+    t.grid = [vec4(number(b, at, i * 3, wide), number(b, at, i * 3 + 1, wide), number(b, at, i * 3 + 2, wide)) for i in 0..n]
+    at + n * 3 * size
+}
+/// Where a number from a pixel is on its side of the grid
+fn Lut.place(t: Lut, c: u64, x: f32) -> f32 { (if c < t.before.len() { t.before[c].at(x) } else { x }) * (if t.grid.len() > 0 { (t.points[c] - 1).to_f32() } else { 1.0 }) }
+
+@inline(always)
+fn each_curve(c: [Curve], v: simd<f32, 4>) -> simd<f32, 4> { if c.len() < 3 { v } else { let x = std.simd.f32x4.to_array(v); vec4(c[0].at(x[0]), c[1].at(x[1]), c[2].at(x[2])) } }
+
+/// The value of the grid between its points, for up to three channels. It's divided into tetrahedrons: from one corner of a cell to the opposite one, first along the channel with the largest fraction
+@inline(always) @overflow(wrap)
+fn Lut.simplex(t: Lut, at: [f32; 4], from: u64) -> simd<f32, 4> {
+    let base = from
+    let (part, step) = ([0.0f32; 4], [0u64; 3])
+    let n = std.num.min(t.channels, 3)
+    for c in 0..n {
+        let k = std.num.min(at[c].to_u64(), t.points[c] - 2)
+        base += k * t.steps[c]
+        let f = at[c] - k.to_f32()
+        let i = c
+        while i > 0 && part[i - 1] < f { part[i] = part[i - 1]; step[i] = step[i - 1]; i -= 1 }
+        part[i] = f
+        step[i] = t.steps[c]
+    }
+    let v = t.grid[base] * std.simd.f32x4.splat(1.0 - part[0])
+    for i in 0..n {
+        base += step[i]
+        v = v + t.grid[base] * std.simd.f32x4.splat(part[i] - part[i + 1])
+    }
+    v
+}
+/// Linear light with the primaries of sRGB, from the places on the grid
+@overflow(wrap)
+fn Lut.light(t: Lut, at: [f32; 4]) -> simd<f32, 4> {
+    let v = vec4(at[0], at[1], at[2])
+    if t.grid.len() > 0 {
+        // black is straight between two grids of the other inks
+        let k = if t.channels == 4 { std.num.min(at[3].to_u64(), t.points[3] - 2) } else { 0 }
+        v = t.simplex(at, k)
+        if t.channels == 4 { v = v + (t.simplex(at, k + 1) - v) * std.simd.f32x4.splat(at[3] - k.to_f32()) }
+    }
+    if t.middle.len() > 0 { v = each_curve(t.middle, v) }
+    let m = std.simd.f32x4.to_array(v)
+    v = t.matrix[0] * std.simd.f32x4.splat(m[0]) + t.matrix[1] * std.simd.f32x4.splat(m[1]) + t.matrix[2] * std.simd.f32x4.splat(m[2]) + t.matrix[3]
+    v = each_curve(t.after, std.simd.f32x4.min(std.simd.f32x4.max(v, std.simd.f32x4.splat(0.0)), std.simd.f32x4.splat(1.0))) * t.scale + t.offset
+    if t.lab {
+        let x = std.simd.f32x4.to_array(v)
+        let y = (x[0] + 16.0) / 116.0
+        let f = vec4(y + x[1] / 500.0, y, y - x[2] / 200.0)
+        v = std.simd.f32x4.select(f > std.simd.f32x4.splat(6.0 / 29.0), f * f * f, (f - std.simd.f32x4.splat(16.0 / 116.0)) * std.simd.f32x4.splat(108.0 / 841.0)) * vec4(0.9642, 1.0, 0.8249)
+    }
+    let x = std.simd.f32x4.to_array(v)
+    t.to_srgb[0] * std.simd.f32x4.splat(x[0]) + t.to_srgb[1] * std.simd.f32x4.splat(x[1]) + t.to_srgb[2] * std.simd.f32x4.splat(x[2])
+}
+/// `flip` is 255 for inks where 255 means none, else 0
+@overflow(wrap)
+fn Lut.light8(t: Lut, px: [u8], flip: u8, mut light: [simd<f32, 4>]) {
+    let inks = t.channels == 4
+    let (last, same) = (0u32, std.simd.f32x4.splat(0.0))
+    for i in 0..light.len() {
+        let now = std.bytes.load_u32_le(px, i * 4)
+        // equal pixels are often next to each other
+        if i == 0 || now != last {
+            let at = [0.0f32; 4]
+            for c in 0..t.channels { at[c] = t.bytes[c * 256 + (px[i * 4 + c] ^ flip).to_u64()] }
+            same = with_alpha(t.light(at), if inks { 1.0 } else { px[i * 4 + 3].to_f32() / 255.0 })
+            last = now
+        }
+        light[i] = same
+    }
+}
+@overflow(wrap)
+fn Lut.light16(t: Lut, px: [u16], mut light: [simd<f32, 4>]) {
+    for i in 0..light.len() {
+        let at = [0.0f32; 4]
+        for c in 0..t.channels { at[c] = t.place(c, px[i * 4 + c].to_f32() / 65535.0) }
+        light[i] = with_alpha(t.light(at), px[i * 4 + 3].to_f32() / 65535.0)
+    }
+}
+
+fn check_space(p: Profile, inks: bool) -> () fails { Error } { if (p.space == Space.Cmyk) != inks { fail Error { why: "the ICC profile is for another color space than the pixels" } } }
+fn Lut.to_srgb8(t: Lut, codes: Codes, mut px: [u8], flip: u8) -> () fails { Error } {
+    check_sizes(px.len(), px.len())?
+    let light = [std.simd.f32x4.splat(0.0); 64]
+    let at: u64 = 0
+    while at < px.len() {
+        let n = std.num.min(GROUP, (px.len() - at) / 4)
+        t.light8(px[at..at + n * 4], flip, mut light[..n])
+        codes.write(light[..n], mut px[at..at + n * 4])
+        at += n * 4
+    }
+}
+fn Lut.to_f16(t: Lut, px: [u8], flip: u8, mut out: [u16]) -> () fails { Error } {
+    check_sizes(px.len(), out.len())?
+    let light = [std.simd.f32x4.splat(0.0); 64]
+    let at: u64 = 0
+    while at < px.len() {
+        let n = std.num.min(GROUP, (px.len() - at) / 4)
+        t.light8(px[at..at + n * 4], flip, mut light[..n])
+        write_halves(light[..n], mut out[at..at + n * 4])
+        at += n * 4
+    }
+}
+
+/// Converts RGBA bytes to sRGB, in place. Colors outside of sRGB are clipped. Alpha stays. Gray images have their value in red, green and blue
+pub fn Profile.rgba8_to_srgb8(p: Profile, mut px: [u8]) -> () fails { Error } {
+    check_space(p, false)?
+    match p.way { .Matrix { m } => m.rgba8_to_srgb8(mut px)?, .Tables { t, codes } => t.to_srgb8(codes, mut px, 0u8)? }
+}
+/// Converts RGBA bytes to half floats: linear light with the primaries of sRGB, where 1 is white. Nothing is clipped: colors outside of sRGB have values below 0 or above 1. Alpha stays linear
+pub fn Profile.rgba8_to_f16(p: Profile, px: [u8], mut out: [u16]) -> () fails { Error } {
+    check_space(p, false)?
+    match p.way { .Matrix { m } => m.rgba8_to_f16(px, mut out)?, .Tables { t, .. } => t.to_f16(px, 0u8, mut out)? }
+}
+/// `rgba8_to_srgb8` for RGBA with 16 bits, where 65535 is white
+pub fn Profile.rgba16_to_srgb8(p: Profile, px: [u16], mut out: [u8]) -> () fails { Error } {
+    check_space(p, false)?
+    match p.way {
+        .Matrix { m } => m.rgba16_to_srgb8(px, mut out)?,
+        .Tables { t, codes } => {
+            check_sizes(px.len(), out.len())?
+            let light = [std.simd.f32x4.splat(0.0); 64]
+            let at: u64 = 0
+            while at < px.len() {
+                let n = std.num.min(GROUP, (px.len() - at) / 4)
+                t.light16(px[at..at + n * 4], mut light[..n])
+                codes.write(light[..n], mut out[at..at + n * 4])
+                at += n * 4
+            }
+        },
+    }
+}
+/// `rgba8_to_f16` for RGBA with 16 bits, where 65535 is white
+pub fn Profile.rgba16_to_f16(p: Profile, px: [u16], mut out: [u16]) -> () fails { Error } {
+    check_space(p, false)?
+    match p.way {
+        .Matrix { m } => m.rgba16_to_f16(px, mut out)?,
+        .Tables { t, .. } => {
+            check_sizes(px.len(), out.len())?
+            let light = [std.simd.f32x4.splat(0.0); 64]
+            let at: u64 = 0
+            while at < px.len() {
+                let n = std.num.min(GROUP, (px.len() - at) / 4)
+                t.light16(px[at..at + n * 4], mut light[..n])
+                write_halves(light[..n], mut out[at..at + n * 4])
+                at += n * 4
+            }
+        },
+    }
+}
+/// Converts CMYK bytes to sRGB with alpha 255, in place. 255 is all of an ink, or none if `inverted`, as in the JPEG files of Adobe programs: see `has_inverted_cmyk`
+pub fn Profile.cmyk8_to_srgb8(p: Profile, mut px: [u8], inverted: bool) -> () fails { Error } {
+    check_space(p, true)?
+    if p.way is .Tables { t, codes } { t.to_srgb8(codes, mut px, if inverted { 255u8 } else { 0u8 })? }
+}
+/// Converts CMYK bytes to half floats like `rgba8_to_f16`, with alpha 1. `inverted` is as in `cmyk8_to_srgb8`
+pub fn Profile.cmyk8_to_f16(p: Profile, px: [u8], inverted: bool, mut out: [u16]) -> () fails { Error } {
+    check_space(p, true)?
+    if p.way is .Tables { t, .. } { t.to_f16(px, if inverted { 255u8 } else { 0u8 }, mut out)? }
+}

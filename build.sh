@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")" && here=$PWD; cd "$OLDPWD"
 mkdir -p "${1:-$here/wasm}" && out="$(cd "${1:-$here/wasm}" && pwd)"; [ $# = 0 ] || shift
-[ $# -gt 0 ] || set -- gltf-load gain-map gain-map_write jpeg png webp hdr exr avif avif_write deflate ktx2 etc2 draco meshopt KHR_gaussian_splatting EXT_lights_image_based
+[ $# -gt 0 ] || set -- gltf-load gain-map gain-map_write jpeg png webp hdr exr avif avif_write deflate ktx2 etc2 draco meshopt icc KHR_gaussian_splatting EXT_lights_image_based
 blood="${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}"
 # a cache of their own: with one that has been in use for a while, the same source can give other bytes
 db="$(mktemp -d)"; trap 'rm -rf "$db"' EXIT
@@ -15,7 +15,7 @@ jobs=()
 for n in "$@"; do
   case $n in
     gltf-load) one $n $n gltf_load.cabi 3 ;;
-    jpeg|png|webp|hdr|exr|avif|deflate|ktx2|etc2|draco) one $n $n blood_$n.cabi 2 ;;
+    jpeg|png|webp|hdr|exr|avif|deflate|ktx2|etc2|draco|icc) one $n $n blood_$n.cabi 2 ;;
     gain-map) one $n $n blood_gain_map.cabi 2 ;;
     gain-map_write) one $n gain-map blood_gain_map.cabi_write 2 ;;
     avif_write) one $n avif blood_avif.cabi_write 2 ;;
