@@ -60,6 +60,12 @@ const NUMBERS = { // names for values that are numbers
 }
 export const pascal = s => s.split(/[^A-Za-z0-9]+/).filter(Boolean).map(w => /^[A-Z0-9]+$/.test(w) ? w[0] + w.slice(1).toLowerCase() : w[0].toUpperCase() + w.slice(1)).join('')
 export const snake = s => { const r = s.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[^A-Za-z0-9]+/g, '_').toLowerCase(); return ({type: 'kind', in: 'in_', loop: 'looped'})[r] ?? r }
+/** The number that gltf/json.blood has for a key */
+export const keyHash = s => {
+  const b = Buffer.from(s), n = b.length, word = at => { let x = 0n; for (let k = 0; k < 8; k++) x |= BigInt(b[at + k] ?? 0) << BigInt(k * 8); return x }, U = x => BigInt.asUintN(64, x)
+  const last = n >= 8 ? word(n - 8) : 0n
+  return Number(U((word(0) ^ U(last << 1n | last >> 63n) ^ BigInt(n)) * 0x9e3779b97f4a7c15n) >> 32n)
+}
 const single = s => s.replace(/ies$/, 'y').replace(/(x|sh|ch)es$/, '$1').replace(/s$/, '')
 
 export function types(folder) {

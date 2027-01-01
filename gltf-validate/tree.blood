@@ -3,7 +3,7 @@ namespace gltf_validate
 // Nodes, scenes, skins, cameras and lights
 
 /// Finds the parent of every node, and who is above whom
-priv fn trees(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
+priv fn trees(mut c: Check, d: Option<gltf.JsonValue>, mut m: Model) {
     let all = get(d, "nodes")
     let n = m.nodes.len()
     for i in 0..n {
@@ -50,11 +50,11 @@ priv fn trees(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
 priv fn above(m: Model, a: u64, b: u64) -> bool { m.nodes[a].begin <= m.nodes[b].begin && m.nodes[b].begin < m.nodes[a].end }
 
 /// Whether a list of numbers is what it would be without it
-priv fn usual(v: Option<view std.json.Value>, normal: [f64]) -> bool { for i in 0..count(v) { if i < normal.len() { if (real_at(v, i)) != normal[i] { return false } } }; true }
+priv fn usual(v: Option<gltf.JsonValue>, normal: [f64]) -> bool { for i in 0..count(v) { if i < normal.len() { if (real_at(v, i)) != normal[i] { return false } } }; true }
 const UNIT: [f64; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
 
 /// Whether a matrix is what translation, rotation and scale can make
-priv fn splits(v: Option<view std.json.Value>) -> bool {
+priv fn splits(v: Option<gltf.JsonValue>) -> bool {
     let a = [0.0f64; 16]
     for i in 0..16u64 { a[i] = (real_at(v, i)).to_f32().to_f64() }
     if a[3] != 0.0 || a[7] != 0.0 || a[11] != 0.0 || a[15] != 1.0 { return false }
@@ -80,7 +80,7 @@ priv fn splits(v: Option<view std.json.Value>) -> bool {
     true
 }
 
-priv fn nodes(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
+priv fn nodes(mut c: Check, d: Option<gltf.JsonValue>, mut m: Model) {
     let (all, bones) = (get(d, "nodes"), get(d, "skins"))
     let joint: Vec<bool> = Vec.filled(m.nodes.len(), false)
     for i in 0..count(bones) { let list = get(item(bones, i), "joints"); for k in 0..count(list) { let x = whole_of(item(list, k)); if x != NONE { joint[x] = true } } }
@@ -122,16 +122,17 @@ priv fn nodes(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
     for i in 0..m.meshes.len() { if m.meshes[i].weights && m.meshes[i].nodes > 0 && m.meshes[i].plain == 0 { c.note_at("UNUSED_MESH_WEIGHTS", "/meshes/$i/weights", "Every node with this mesh has weights of its own") } }
 }
 /// The attributes of EXT_mesh_gpu_instancing
-priv fn instances(mut c: Check, v: Option<view std.json.Value>, m: Model) {
-    if get(v, "attributes") is .Some(.Object { keys, values }) {
+priv fn instances(mut c: Check, v: Option<gltf.JsonValue>, m: Model) {
+    if get(v, "attributes") is .Some(all) {
         let first = NONE
-        for i in 0..keys.len() {
-            let a = whole_of(.Some(values[i]))
+        let f = all.fields()
+        while f.next() is .Some(e) {
+            let a = whole_of(.Some(e.value))
             if a == NONE { continue }
             let x = m.accessors[a]
-            let was = c.enter("extensions"); let _ = c.enter("EXT_mesh_gpu_instancing"); let _ = c.enter("attributes"); let _ = c.enter(keys[i])
-            let f = x.component is .F32 && x.columns == 1
-            let ok = if keys[i] == "TRANSLATION" || keys[i] == "SCALE" { f && x.parts == 3 } else if keys[i] == "ROTATION" { x.parts == 4 && x.columns == 1 && (f || x.component is .I8 | .I16 && x.normalized) } else { true }
+            let was = c.enter("extensions"); let _ = c.enter("EXT_mesh_gpu_instancing"); let _ = c.enter("attributes"); let _ = c.enter_key(e.key())
+            let float = x.component is .F32 && x.columns == 1
+            let ok = if e.is("TRANSLATION") || e.is("SCALE") { float && x.parts == 3 } else if e.is("ROTATION") { x.parts == 4 && x.columns == 1 && (float || x.component is .I8 | .I16 && x.normalized) } else { true }
             if !ok { c.note("MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT", "The attribute can't have ${format(x)}") }
             if x.count != NONE { if first == NONE { first = x.count } else if first != x.count { c.note("MESH_PRIMITIVE_UNEQUAL_ACCESSOR_COUNT", "This has ${x.count} elements, but others $first") } }
             c.leave(was)
@@ -139,7 +140,7 @@ priv fn instances(mut c: Check, v: Option<view std.json.Value>, m: Model) {
     }
 }
 
-priv fn scenes(mut c: Check, d: Option<view std.json.Value>, m: Model) {
+priv fn scenes(mut c: Check, d: Option<gltf.JsonValue>, m: Model) {
     let (all, bones) = (get(d, "scenes"), get(d, "skins"))
     // Nodes with a skinned mesh by the root that they hang on, with a joint of the skin
     let skinned: Vec<Vec<(u64, u64)>> = Vec.filled(m.nodes.len(), [])
@@ -167,7 +168,7 @@ priv fn scenes(mut c: Check, d: Option<view std.json.Value>, m: Model) {
     }
 }
 
-priv fn skins(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
+priv fn skins(mut c: Check, d: Option<gltf.JsonValue>, mut m: Model) {
     let all = get(d, "skins")
     let top = c.enter("skins")
     for i in 0..count(all) {
@@ -199,7 +200,7 @@ priv fn skins(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
     c.leave(top)
 }
 
-priv fn cameras(mut c: Check, d: Option<view std.json.Value>) {
+priv fn cameras(mut c: Check, d: Option<gltf.JsonValue>) {
     let all = get(d, "cameras")
     for i in 0..count(all) {
         let v = item(all, i)
@@ -215,7 +216,7 @@ priv fn cameras(mut c: Check, d: Option<view std.json.Value>) {
     }
 }
 
-priv fn lights(mut c: Check, d: Option<view std.json.Value>) {
+priv fn lights(mut c: Check, d: Option<gltf.JsonValue>) {
     let all = get(extension(d, "KHR_lights_punctual"), "lights")
     for i in 0..count(all) {
         let v = item(all, i)

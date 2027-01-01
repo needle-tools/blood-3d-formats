@@ -2,7 +2,7 @@ namespace gltf_validate
 
 // What belongs together, by the numbers that things refer to each other with
 
-priv fn links(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
+priv fn links(mut c: Check, d: Option<gltf.JsonValue>, mut m: Model) {
     general(mut c, d, mut m)
     views(mut c, d, m)
     accessors(mut c, d, mut m)
@@ -28,14 +28,14 @@ priv fn links(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
 
 /// Capital letters or digits, an underscore, and a name
 priv fn well_named(s: str) -> bool {
-    let b = std.bytes.of_str(s)
+    let b = raw(s)
     let i = 0u64
     while i < b.len() && (b[i] >= 65u8 && b[i] <= 90u8 || b[i] >= 48u8 && b[i] <= 57u8) { i += 1 }
     if i == 0 || i + 1 >= b.len() || b[i] != 95u8 { return false }
     for x in b[i..] { if !(x >= 65u8 && x <= 90u8 || x >= 97u8 && x <= 122u8 || x >= 48u8 && x <= 57u8 || x == 95u8) { return false } }
     true
 }
-priv fn general(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
+priv fn general(mut c: Check, d: Option<gltf.JsonValue>, mut m: Model) {
     let a = get(d, "asset")
     let version = version_of(text(a, "version"))
     if version is .Some(v) {
@@ -77,13 +77,13 @@ priv fn use_accessor(mut c: Check, mut m: Model, a: u64, role: Role, use: Use) {
 priv fn strided(m: Model, a: u64) -> bool { let v = m.accessors[a].view; v < m.views.len() && m.views[v].stride != NONE }
 
 /// Whether from..from + length fits into `room` bytes
-priv fn inside(mut c: Check, from: u64, length: u64, room: u64, code: str, what: str, short: str) -> bool {
+priv fn inside(mut c: Check, from: u64, length: u64, room: u64, code: str, short: str, what: || -> str) -> bool {
     if from == NONE { return false }
-    if room == NONE || from > room { let was = c.enter("byteOffset"); c.note(code, what); c.leave(was); return false }
-    if length > room - from { let was = c.path.len(); if short.len() > 0 { let _ = c.enter(short) }; c.note(code, what); c.leave(was); return false }
+    if room == NONE || from > room { let was = c.enter("byteOffset"); c.note(code, what()); c.leave(was); return false }
+    if length > room - from { let was = c.path.len(); if short.len() > 0 { let _ = c.enter(short) }; c.note(code, what()); c.leave(was); return false }
     true
 }
-priv fn views(mut c: Check, d: Option<view std.json.Value>, m: Model) {
+priv fn views(mut c: Check, d: Option<gltf.JsonValue>, m: Model) {
     let (all, buffers) = (get(d, "bufferViews"), get(d, "buffers"))
     let top = c.enter("bufferViews")
     for i in 0..m.views.len() {
@@ -96,14 +96,15 @@ priv fn views(mut c: Check, d: Option<view std.json.Value>, m: Model) {
             c.leave(at)
         }
         let size = whole(item(buffers, v.buffer), "byteLength")
-        if v.buffer != NONE && size != NONE { let _ = inside(mut c, v.from, if v.length == NONE { 0 } else { v.length }, size, "BUFFER_VIEW_TOO_LONG", "The buffer has only $size bytes", "byteLength") }
+        if v.buffer != NONE && size != NONE { let _ = inside(mut c, v.from, if v.length == NONE { 0 } else { v.length }, size, "BUFFER_VIEW_TOO_LONG", "byteLength") { => "The buffer has only $size bytes" } }
+        if !has(item(all, i), "extensions") { c.leave(was); continue }
         for name in ["KHR_meshopt_compression", "EXT_meshopt_compression"] {
             let x = extension(item(all, i), name)
             if !is_object(x) { continue }
             let at = c.enter("extensions")
             let _ = c.enter(name)
             let (most, long) = (whole(item(buffers, whole(x, "buffer")), "byteLength"), whole(x, "byteLength"))
-            if most != NONE && long != NONE { let _ = inside(mut c, begins(x), long, most, "BUFFER_VIEW_TOO_LONG", "The buffer has only $most bytes", "byteLength") }
+            if most != NONE && long != NONE { let _ = inside(mut c, begins(x), long, most, "BUFFER_VIEW_TOO_LONG", "byteLength") { => "The buffer has only $most bytes" } }
             let (mode, stride) = (text(x, "mode"), whole(x, "byteStride"))
             if stride != NONE && (mode == "ATTRIBUTES" && stride % 4 != 0 || mode != "ATTRIBUTES" && stride != 2 && stride != 4) { let _ = c.enter("byteStride"); c.note("VALUE_NOT_IN_RANGE", "A stride of $stride isn't possible with $mode") }
             c.leave(at)
@@ -114,7 +115,7 @@ priv fn views(mut c: Check, d: Option<view std.json.Value>, m: Model) {
 }
 
 /// One of min and max. Answers if it can be used
-priv fn bound(mut c: Check, a: Acc, list: Option<view std.json.Value>, key: str) -> bool {
+priv fn bound(mut c: Check, a: Acc, list: Option<gltf.JsonValue>, key: str) -> bool {
     if !is_list(list) || a.parts == 0 || a.component is .Other { .. } { return false }
     let was = c.enter(key)
     let ok = true
@@ -141,11 +142,12 @@ priv fn placed(mut c: Check, m: Model, p: Part, size: u64, each: u64, last: u64,
     if (v.from + p.from) % size != 0 { c.note("ACCESSOR_TOTAL_OFFSET_ALIGNMENT", "The data begins at ${v.from + p.from}, which is not a multiple of $size"); ok = false }
     if count == NONE { return false }
     let length = each * (count - 1) + last
-    inside(mut c, p.from, length, v.length, "ACCESSOR_TOO_LONG", "$length bytes at ${p.from} don't fit into buffer view ${p.view}", "") && ok
+    let fits = inside(mut c, p.from, length, v.length, "ACCESSOR_TOO_LONG", "") { => "$length bytes at ${p.from} don't fit into buffer view ${p.view}" }
+    fits && ok
 }
 priv fn aligned(mut c: Check, from: u64, size: u64) { if from != NONE && size > 0 && from % size != 0 { let was = c.enter("byteOffset"); c.note("ACCESSOR_OFFSET_ALIGNMENT", "$from is not a multiple of $size"); c.leave(was) } }
 
-priv fn accessors(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
+priv fn accessors(mut c: Check, d: Option<gltf.JsonValue>, mut m: Model) {
     let all = get(d, "accessors")
     let top = c.enter("accessors")
     for i in 0..m.accessors.len() {
@@ -190,7 +192,7 @@ priv fn format(a: Acc) -> str { let kind = if a.columns > 1 { "matrices of ${a.c
 
 // ---- textures and materials
 
-priv fn images(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
+priv fn images(mut c: Check, d: Option<gltf.JsonValue>, mut m: Model) {
     let all = get(d, "images")
     for i in 0..count(all) {
         let v = whole(item(all, i), "bufferView")
@@ -203,9 +205,9 @@ priv fn images(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
 }
 /// Which texture coordinates a texture uses. KHR_texture_transform can name others
 /// The answer is what counts, then what the texture itself says
-priv fn coordinates(info: Option<view std.json.Value>) -> (u64, u64) { let (own, other) = (whole(info, "texCoord"), whole(extension(info, "KHR_texture_transform"), "texCoord")); let base = if own != NONE { own } else { 0 }; (if other != NONE { other } else { base }, base) }
+priv fn coordinates(info: Option<gltf.JsonValue>) -> (u64, u64) { let (own, other) = (whole(info, "texCoord"), whole(extension(info, "KHR_texture_transform"), "texCoord")); let base = if own != NONE { own } else { 0 }; (if other != NONE { other } else { base }, base) }
 /// All textures of a material and of its extensions
-priv fn textures(mut c: Check, v: Option<view std.json.Value>, kind: u64, mut p: Paint) {
+priv fn textures(mut c: Check, v: Option<gltf.JsonValue>, kind: u64, mut p: Paint) {
     for i in KINDS[kind].from..KINDS[kind].to {
         let s = SHAPES[FIELDS[i].shape]
         if s.is != .Object { continue }
@@ -215,15 +217,17 @@ priv fn textures(mut c: Check, v: Option<view std.json.Value>, kind: u64, mut p:
         if s.of == TEXTURE_INFO || s.of == NORMAL_TEXTURE_INFO || s.of == OCCLUSION_TEXTURE_INFO { let (n, base) = coordinates(x); p.textures.push((c.here(), n, base)) } else { textures(mut c, x, s.of, mut p) }
         c.leave(was)
     }
+    let all = get(v, "extensions")
+    if all is .None { return }
     for i in KINDS[kind].place..KINDS[kind].places {
-        let x = extension(v, PLACES[i].name)
+        let x = get(all, PLACES[i].name)
         if !is_object(x) { continue }
         let was = c.enter("extensions"); let _ = c.enter(PLACES[i].name)
         textures(mut c, x, PLACES[i].kind, mut p)
         c.leave(was)
     }
 }
-priv fn materials(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
+priv fn materials(mut c: Check, d: Option<gltf.JsonValue>, mut m: Model) {
     let all = get(d, "materials")
     let top = c.enter("materials")
     for i in 0..count(all) {
@@ -231,7 +235,8 @@ priv fn materials(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
         let was = c.enter_at(i)
         let p = Paint { normal: has(v, "normalTexture") }
         textures(mut c, v, MATERIAL, mut p)
-        if has(v, "alphaCutoff") && text(v, "alphaMode") != "MASK" { let at = c.enter("alphaCutoff"); c.note("MATERIAL_ALPHA_CUTOFF_INVALID_MODE", "This is only used with the mode MASK"); c.leave(at) }
+        if has(v, "alphaCutoff") && !says(v, "alphaMode", "MASK") { let at = c.enter("alphaCutoff"); c.note("MATERIAL_ALPHA_CUTOFF_INVALID_MODE", "This is only used with the mode MASK"); c.leave(at) }
+        if !has(v, "extensions") { c.leave(was); m.paints.push(move p); continue }
         let here = c.enter("extensions")
         let (coat, grain) = (extension(v, "KHR_materials_clearcoat"), extension(v, "KHR_materials_anisotropy"))
         p.others = has(coat, "clearcoatNormalTexture") || has(grain, "anisotropyTexture")
@@ -272,16 +277,15 @@ priv fn materials(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
 
 @derive(Copy, Eq) priv enum Semantic { Position, Normal, Tangent, Coordinates, Color, Joints, Weights, Own, Unknown }
 /// What an attribute is by its name, its number, and if the name is a good one
-priv fn semantic(name: str, morph: bool) -> (Semantic, u64, bool) {
-    if name.starts_with("_") { return (.Own, 0, true) }
-    if name == "POSITION" { return (.Position, 0, true) }
-    if name == "NORMAL" { return (.Normal, 0, true) }
-    if name == "TANGENT" { return (.Tangent, 0, true) }
-    let b = std.bytes.of_str(name)
+priv fn semantic(b: [u8], morph: bool) -> (Semantic, u64, bool) {
+    if b.len() > 0 && b[0] == 95u8 { return (.Own, 0, true) }
+    if b == raw("POSITION") { return (.Position, 0, true) }
+    if b == raw("NORMAL") { return (.Normal, 0, true) }
+    if b == raw("TANGENT") { return (.Tangent, 0, true) }
     let line = 0u64
     while line < b.len() && b[line] != 95u8 { line += 1 }
     let word = b[..line]
-    let s: Semantic = if word == std.bytes.of_str("TEXCOORD") { .Coordinates } else if word == std.bytes.of_str("COLOR") { .Color } else if word == std.bytes.of_str("JOINTS") { .Joints } else if word == std.bytes.of_str("WEIGHTS") { .Weights } else { .Unknown }
+    let s: Semantic = if word == raw("TEXCOORD") { .Coordinates } else if word == raw("COLOR") { .Color } else if word == raw("JOINTS") { .Joints } else if word == raw("WEIGHTS") { .Weights } else { .Unknown }
     let (n, digits) = (0u64, b.len() - line)
     if digits < 2 || digits > 10 || digits > 2 && b[line + 1] == 48u8 { return (s, 0, false) }
     for x in b[line + 1..] { if x < 48u8 || x > 57u8 { return (s, 0, false) }; n = n * 10 + (x - 48u8).to_u64() }
@@ -321,7 +325,7 @@ priv fn attribute(mut c: Check, mut m: Model, i: u64, s: Semantic, morph: bool) 
 }
 priv fn formula(kind: Semantic) -> str { match kind { .Coordinates => "TEXCOORD", .Color => "COLOR", .Joints => "JOINTS", _ => "WEIGHTS" } }
 
-priv fn meshes(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
+priv fn meshes(mut c: Check, d: Option<gltf.JsonValue>, mut m: Model) {
     let all = get(d, "meshes")
     let top = c.enter("meshes")
     for i in 0..count(all) {
@@ -345,7 +349,7 @@ priv fn meshes(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
     c.leave(top)
 }
 /// Answers if the primitive has joints and weights
-priv fn primitive(mut c: Check, p: Option<view std.json.Value>, mut m: Model, mesh: u64, restart: bool) -> bool {
+priv fn primitive(mut c: Check, p: Option<gltf.JsonValue>, mut m: Model, mesh: u64, restart: bool) -> bool {
     let attributes = get(p, "attributes")
     let splats = is_object(extension(p, "KHR_gaussian_splatting"))
     let vertices = NONE
@@ -354,15 +358,15 @@ priv fn primitive(mut c: Check, p: Option<view std.json.Value>, mut m: Model, me
     // Texture coordinates by their number, and those whose accessor is there
     let (coordinates, usable): (Vec<u64>, Vec<u64>) = ([], [])
     let here = c.enter("attributes")
-    if attributes is .Some(.Object { keys, values }) {
-        for i in 0..keys.len() {
-            let name: view str = keys[i]
-            let (s, n, ok) = semantic(name, false)
-            let was = c.enter(name)
-            if !ok && !(splats && name.starts_with("KHR_gaussian_splatting:")) { c.note("MESH_PRIMITIVE_INVALID_ATTRIBUTE", "No attribute has this name") }
+    if attributes is .Some(all) { if all.is_object() {
+        let f = all.fields()
+        while f.next() is .Some(e) {
+            let (s, n, ok) = semantic(e.key(), false)
+            let was = c.enter_key(e.key())
+            if !ok && !(splats && e.text().starts_with("KHR_gaussian_splatting:")) { c.note("MESH_PRIMITIVE_INVALID_ATTRIBUTE", "No attribute has this name") }
             if ok { let k: u64 = match s { .Coordinates => 0, .Color => 1, .Joints => 2, .Weights => 3, _ => 4 }; if k < 4 { seen[k] += 1; most[k] = std.num.max(most[k], n + 1) } }
             if ok && s == .Coordinates { coordinates.push(n) }
-            let a = whole_of(.Some(values[i]))
+            let a = whole_of(.Some(e.value))
             if a != NONE {
                 if ok && s == .Coordinates { usable.push(n) }
                 attribute(mut c, mut m, a, s, false)
@@ -379,10 +383,10 @@ priv fn primitive(mut c: Check, p: Option<view std.json.Value>, mut m: Model, me
             c.leave(was)
         }
         for k in 0..4u64 { if seen[k] != most[k] { let s: Semantic = if k == 0 { .Coordinates } else if k == 1 { .Color } else if k == 2 { .Joints } else { .Weights }; c.note("MESH_PRIMITIVE_INDEXED_SEMANTIC_CONTINUITY", "The numbers of ${formula(s)} go up to ${most[k] - 1}, but there are only ${seen[k]}") } }
-        if keys.len() > 0 && !has(attributes, "POSITION") { c.note("MESH_PRIMITIVE_NO_POSITION", "There's no POSITION") }
+        if all.len() > 0 && !has(attributes, "POSITION") { c.note("MESH_PRIMITIVE_NO_POSITION", "There's no POSITION") }
         if has(attributes, "TANGENT") && !has(attributes, "NORMAL") { let was = c.enter("TANGENT"); c.note("MESH_PRIMITIVE_TANGENT_WITHOUT_NORMAL", "Tangents need a NORMAL"); c.leave(was) }
         if seen[2] != seen[3] { c.note("MESH_PRIMITIVE_JOINTS_WEIGHTS_MISMATCH", "There are ${seen[2]} JOINTS, but ${seen[3]} WEIGHTS") }
-    }
+    } }
     c.leave(here)
     bones.pointer = c.here()
     let skinned = seen[2] > 0 && seen[2] == seen[3]
@@ -426,21 +430,22 @@ priv fn primitive(mut c: Check, p: Option<view std.json.Value>, mut m: Model, me
 
     // morph targets
     let targets = get(p, "targets")
-    let size = if attributes is .Some(x) { x.len() } else { 0 }
+    let size = 0u64
+    if count(targets) > 0 { if attributes is .Some(x) { let f = x.fields(); while f.next() is .Some(_) { size += 1 } } }
     for k in 0..count(targets) {
         let was = c.enter("targets"); let _ = c.enter_at(k)
-        if item(targets, k) is .Some(.Object { keys, values }) {
-            for j in 0..keys.len() {
-                let name: view str = keys[j]
-                let (s, _, ok) = semantic(name, true)
-                let at = c.enter(name)
+        if item(targets, k) is .Some(all) {
+            let f = all.fields()
+            while f.next() is .Some(e) {
+                let (s, _, ok) = semantic(e.key(), true)
+                let at = c.enter_key(e.key())
                 if !ok { c.note("MESH_PRIMITIVE_INVALID_ATTRIBUTE", "No attribute of a morph target has this name") }
-                let a = whole_of(.Some(values[j]))
+                let a = whole_of(.Some(e.value))
                 if a != NONE {
                     if !c.may(size) { break }
-                    let base = whole(attributes, name)
+                    let base = same_key(attributes, e)
                     attribute(mut c, mut m, a, s, true)
-                    if base == NONE { c.note("MESH_PRIMITIVE_MORPH_TARGET_NO_BASE_ACCESSOR", "The primitive itself has no $name") }
+                    if base == NONE { c.note("MESH_PRIMITIVE_MORPH_TARGET_NO_BASE_ACCESSOR", "The primitive itself has no ${e.text()}") }
                     else if m.accessors[base].count != m.accessors[a].count { c.note("MESH_PRIMITIVE_MORPH_TARGET_INVALID_ATTRIBUTE_COUNT", "The primitive itself has another number of elements") }
                 }
                 c.leave(at)
@@ -451,17 +456,19 @@ priv fn primitive(mut c: Check, p: Option<view std.json.Value>, mut m: Model, me
 
     // What is compressed by Draco has to be in the primitive too
     let draco = get(extension(p, "KHR_draco_mesh_compression"), "attributes")
-    if draco is .Some(.Object { keys, .. }) { for i in 0..keys.len() { let k = keys[i].clone(); if !has(attributes, k) { let was = c.enter("extensions"); let _ = c.enter("KHR_draco_mesh_compression"); let _ = c.enter("attributes"); let _ = c.enter(k); c.note("MESH_PRIMITIVE_INVALID_ATTRIBUTE", "The primitive itself has no $k"); c.leave(was) } } }
+    if draco is .Some(all) { let f = all.fields(); while f.next() is .Some(e) { if !has(attributes, e.text()) { let k = e.text(); let was = c.enter("extensions"); let _ = c.enter("KHR_draco_mesh_compression"); let _ = c.enter("attributes"); let _ = c.enter(k); c.note("MESH_PRIMITIVE_INVALID_ATTRIBUTE", "The primitive itself has no $k"); c.leave(was) } } }
     let v = whole(extension(p, "KHR_draco_mesh_compression"), "bufferView")
     if v != NONE { let was = c.enter("extensions"); let _ = c.enter("KHR_draco_mesh_compression"); let _ = c.enter("bufferView"); use_view(mut c, mut m, v, .Other); c.leave(was) }
     skinned
 }
+/// The number that another object has for the same key, or NONE
+priv fn same_key(v: Option<gltf.JsonValue>, e: gltf.JsonField) -> u64 { let .Some(x) = v else { return NONE }; let f = x.fields(); let r = NONE; while f.next() is .Some(y) { if y.hash() == e.hash() && y.key() == e.key() { r = whole_of(.Some(y.value)) } }; r }
 /// Joints and weights with the same number belong together
 priv fn pair(mut b: Bones, joints: bool, n: u64, a: u64) {
     while b.joints.len() <= n { b.joints.push(NONE); b.weights.push(NONE) }
     if joints { b.joints[n] = a } else { b.weights[n] = a }
 }
-priv fn unique_variants(mut c: Check, mappings: Option<view std.json.Value>) {
+priv fn unique_variants(mut c: Check, mappings: Option<gltf.JsonValue>) {
     let seen: Vec<u64> = []
     for k in 0..count(mappings) {
         let list = get(item(mappings, k), "variants")

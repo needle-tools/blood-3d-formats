@@ -31,9 +31,9 @@ fn severity_of(code: str) -> Severity { if code == "BUFFER_VIEW_TARGET_MISSING" 
 
 const NONE: u64 = 0xffffffffffffffff
 
-/// Everything that the stages share. path: the JSON pointer to where the check is. there, used: for each kind of `gltf.Kind`, which things are objects, and which something refers to. has_list: whether the extension with the list is there.
+/// Everything that the stages share. path: the JSON pointer to where the check is. trail, slots: for schema.blood. there, used: for each kind of `gltf.Kind`, which things are objects, and which something refers to. has_list: whether the extension with the list is there.
 /// names: extensionsUsed in order. lost: a kind without its list, while an object is read. work: steps left for checks that damaged files could make endless. Issues take some too
-struct Check { options: Options, report: Report = Report {}, path: Vec<u8> = [], there: Vec<Vec<bool>> = [], used: Vec<Vec<bool>> = [], has_list: Vec<bool> = [], names: Vec<str> = [], lost: u64 = NONE, glb: bool = false, work: u64 = 200000000 }
+struct Check { options: Options, report: Report = Report {}, path: Vec<u8> = [], trail: Vec<u64> = [], slots: Vec<u64> = [], there: Vec<Vec<bool>> = [], used: Vec<Vec<bool>> = [], has_list: Vec<bool> = [], names: Vec<str> = [], lost: u64 = NONE, glb: bool = false, work: u64 = 200000000 }
 
 fn Check.put(mut c: Check, code: str, pointer: str, offset: Option<u64>, message: str) {
     if among(c.options.ignore, code) { return }
@@ -48,13 +48,22 @@ fn Check.note(mut c: Check, code: str, message: str) { let p = c.here(); c.put(c
 fn Check.note_at(mut c: Check, code: str, pointer: str, message: str) { c.put(code, pointer, .None, message) }
 fn Check.here(c: Check) -> str { str.from_utf8_lossy(c.path.view_of()) }
 /// Goes one step down. `leave` goes back with the answer
-fn Check.enter(mut c: Check, key: str) -> u64 {
+fn Check.enter(mut c: Check, key: str) -> u64 { let b: [u8] = key; c.enter_key(b) }
+fn Check.enter_key(mut c: Check, key: [u8]) -> u64 {
     let was = c.path.len()
     c.path.push(47u8)
-    for b in std.bytes.of_str(key) { if b == 126u8 { c.path.push(126u8); c.path.push(48u8) } else if b == 47u8 { c.path.push(126u8); c.path.push(49u8) } else { c.path.push(b) } }
+    for b in key { if b == 126u8 { c.path.push(126u8); c.path.push(48u8) } else if b == 47u8 { c.path.push(126u8); c.path.push(49u8) } else { c.path.push(b) } }
     was
 }
-fn Check.enter_at(mut c: Check, i: u64) -> u64 { c.enter("$i") }
+@overflow(wrap)
+fn Check.enter_at(mut c: Check, i: u64) -> u64 {
+    let was = c.path.len()
+    c.path.push(47u8)
+    let most = 1u64
+    while i / most > 9 { most = most * 10 }
+    while most > 0 { c.path.push(48u8 + (i / most % 10).to_u8()); most = most / 10 }
+    was
+}
 fn Check.leave(mut c: Check, was: u64) { c.path.truncate(was) }
 /// Takes `n` steps from what's left, or says no
 fn Check.may(mut c: Check, n: u64) -> bool { if c.work < n { c.report.partial = true; false } else { c.work -= n; true } }
@@ -74,11 +83,11 @@ impl std.Default for Report { fn default() -> Report { Report {} } }
 priv fn document(mut c: Check, file: [u8], g: Container, external: [gltf.ExternalFile], each: |Accessors| -> Vec<Found> from {}) {
     let json = file[g.text.0..g.text.0 + g.text.1]
     if json.len() > 2 && json[0] == 0xefu8 && json[1] == 0xbbu8 && json[2] == 0xbfu8 { c.note_at("INVALID_JSON", "", "There's a byte order mark before the JSON"); return }
-    let doc = try { std.json.Value.parse_bytes(json)? } catch { std.json.Bad { .. } => { c.note_at("INVALID_JSON", "", "The JSON can't be read"); return } }
-    if !doc.is_object() { c.note_at("TYPE_MISMATCH", "/", "The JSON is not an object"); return }
-    survey(mut c, .Some(doc))
-    let .Some(root) = object(mut c, move doc, GLTF) else { return }
-    let good: Option<view std.json.Value> = .Some(root)
+    let doc = try { gltf.parse_json(json)? } catch { gltf.JsonError { .. } => { c.note_at("INVALID_JSON", "", "The JSON can't be read"); return } }
+    if !doc.root().is_object() { c.note_at("TYPE_MISMATCH", "/", "The JSON is not an object"); return }
+    survey(mut c, .Some(doc.root()))
+    fields(mut c, mut doc, 0, GLTF)
+    let good: Option<gltf.JsonValue> = .Some(doc.root())
     let m = Model.of(good)
     links(mut c, good, mut m)
     let addresses = addresses(mut c, good)
@@ -92,23 +101,25 @@ priv fn document(mut c: Check, file: [u8], g: Container, external: [gltf.Externa
 
 // Whatever isn't there has nothing in it, so that one can ask for things inside of things
 
-priv fn get(v: Option<view std.json.Value>, key: str) -> Option<view std.json.Value> from { v } { let .Some(x) = v else { return .None }; x.get_view(key) }
-priv fn item(v: Option<view std.json.Value>, i: u64) -> Option<view std.json.Value> from { v } { let .Some(x) = v else { return .None }; x.at_view(i) }
-priv fn has(v: Option<view std.json.Value>, key: str) -> bool { get(v, key) is .Some(_) }
-priv fn extension(v: Option<view std.json.Value>, name: str) -> Option<view std.json.Value> from { v } { let .Some(x) = v else { return .None }; let .Some(e) = x.get_view("extensions") else { return .None }; e.get_view(name) }
-priv fn is_object(v: Option<view std.json.Value>) -> bool { v is .Some(.Object { .. }) }
-priv fn is_list(v: Option<view std.json.Value>) -> bool { v is .Some(.List { .. }) }
-priv fn is_text(v: Option<view std.json.Value>) -> bool { v is .Some(.Str { .. }) }
-/// Whether an object has any keys
-priv fn full(v: Option<view std.json.Value>) -> bool { if v is .Some(x) { x.is_object() && x.len() > 0 } else { false } }
+@inline priv fn get(v: Option<gltf.JsonValue>, key: str) -> Option<gltf.JsonValue> from { v } { gltf.json_get(v, key) }
+@inline priv fn item(v: Option<gltf.JsonValue>, i: u64) -> Option<gltf.JsonValue> from { v } { gltf.json_at(v, i) }
+@inline priv fn has(v: Option<gltf.JsonValue>, key: str) -> bool { get(v, key) is .Some(_) }
+@inline priv fn extension(v: Option<gltf.JsonValue>, name: str) -> Option<gltf.JsonValue> from { v } { gltf.json_extension(v, name) }
+priv fn is_object(v: Option<gltf.JsonValue>) -> bool { if v is .Some(x) { x.is_object() } else { false } }
+priv fn is_list(v: Option<gltf.JsonValue>) -> bool { if v is .Some(x) { x.is_list() } else { false } }
+priv fn is_text(v: Option<gltf.JsonValue>) -> bool { if v is .Some(x) { x.is_text() } else { false } }
+/// Whether an object has any keys, also those that the first stage has left out
+priv fn full(v: Option<gltf.JsonValue>) -> bool { if v is .Some(x) { x.is_object() && x.len() > 0 } else { false } }
 /// How many things are in a list. Objects have none
-priv fn count(v: Option<view std.json.Value>) -> u64 { if v is .Some(.List { items }) { items.len() } else { 0 } }
+priv fn count(v: Option<gltf.JsonValue>) -> u64 { if v is .Some(x) { if x.is_list() { x.len() } else { 0 } } else { 0 } }
 /// Whole numbers can be written as 9.0. Very large ones become 2^53
-priv fn whole_of(v: Option<view std.json.Value>) -> u64 { let .Some(x) = v else { return NONE }; match x.as_f64() { .Some(f) => if f >= 0.0 && f == f.floor() { f.min(9007199254740992.0).to_u64() } else { NONE }, .None => NONE } }
-priv fn whole(v: Option<view std.json.Value>, key: str) -> u64 { whole_of(get(v, key)) }
-priv fn real(v: Option<view std.json.Value>, key: str) -> Option<f64> { let .Some(x) = get(v, key) else { return .None }; x.as_f64() }
-priv fn real_at(v: Option<view std.json.Value>, i: u64) -> f64 { let .Some(x) = item(v, i) else { return 0.0 }; x.as_f64() ?? 0.0 }
-priv fn text(v: Option<view std.json.Value>, key: str) -> str { let .Some(x) = get(v, key) else { return "" }; x.as_str() ?? "" }
-priv fn text_at(v: Option<view std.json.Value>, i: u64) -> str { let .Some(x) = item(v, i) else { return "" }; x.as_str() ?? "" }
-priv fn seen_at(v: Option<view std.json.Value>, i: u64) -> str { let .Some(x) = item(v, i) else { return "nothing" }; shown(x) }
-priv fn truth(v: Option<view std.json.Value>, key: str) -> bool { let .Some(x) = get(v, key) else { return false }; x.as_bool() ?? false }
+priv fn whole_of(v: Option<gltf.JsonValue>) -> u64 { let .Some(x) = v else { return NONE }; match x.as_f64() { .Some(f) => if f >= 0.0 && f == f.floor() { f.min(9007199254740992.0).to_u64() } else { NONE }, .None => NONE } }
+priv fn whole(v: Option<gltf.JsonValue>, key: str) -> u64 { whole_of(get(v, key)) }
+priv fn real(v: Option<gltf.JsonValue>, key: str) -> Option<f64> { let .Some(x) = get(v, key) else { return .None }; x.as_f64() }
+priv fn real_at(v: Option<gltf.JsonValue>, i: u64) -> f64 { let .Some(x) = item(v, i) else { return 0.0 }; x.as_f64() ?? 0.0 }
+priv fn text(v: Option<gltf.JsonValue>, key: str) -> str { let .Some(x) = get(v, key) else { return "" }; x.as_str() ?? "" }
+/// Whether the value of a key is this text
+priv fn says(v: Option<gltf.JsonValue>, key: str, what: str) -> bool { let .Some(x) = get(v, key) else { return false }; x.is_str(what) }
+priv fn text_at(v: Option<gltf.JsonValue>, i: u64) -> str { let .Some(x) = item(v, i) else { return "" }; x.as_str() ?? "" }
+priv fn seen_at(v: Option<gltf.JsonValue>, i: u64) -> str { let .Some(x) = item(v, i) else { return "nothing" }; shown(x) }
+priv fn truth(v: Option<gltf.JsonValue>, key: str) -> bool { let .Some(x) = get(v, key) else { return false }; x.as_bool() ?? false }

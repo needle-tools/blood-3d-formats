@@ -78,3 +78,28 @@ test "pointers of animations" {
     assert aimed("/materials/0/alphaCutoff") == "ANIMATION_SAMPLER_OUTPUT_ACCESSOR_INVALID_FORMAT /animations/0/channels/0/sampler, $unused"
     assert aimed("/materials/1/emissiveFactor") == "UNRESOLVED_REFERENCE /animations/0/channels/0/target/extensions/KHR_animation_pointer/pointer, $unused"
 }
+/// The issues of an accessor with these bytes, each at the end of its pointer. `how` goes into the accessor, `use` into the JSON
+priv fn data_issues(data: std.bytes.Bytes, how: str, more: str) -> str {
+    found(gltf.join_glb("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":${data.len()}}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":${data.len()}}],\"accessors\":[{\"bufferView\":0,$how}]$more}", data.view_of()), [])
+}
+priv fn floats(n: u64, at: u64, x: f32) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); for i in 0..n { b.push_u32_le((if i == at { x } else { 1.0f32 }).to_bits()) }; b }
+test "a wrong number is found wherever it is" {
+    let how = "\"componentType\":5126,\"count\":21,\"type\":\"VEC3\""
+    assert data_issues(floats(63, 99, 0.0), how, "") == "UNUSED_OBJECT /accessors/0"
+    for i in 0..63u64 {
+        assert data_issues(floats(63, i, f32.from_bits(0x7fc00000)), how, "") == "UNUSED_OBJECT /accessors/0, ACCESSOR_INVALID_FLOAT /accessors/0"
+        assert data_issues(floats(63, i, f32.from_bits(0xff800000)), how, "") == "UNUSED_OBJECT /accessors/0, ACCESSOR_INVALID_FLOAT /accessors/0"
+        // two is more than max says, for this component only
+        assert data_issues(floats(63, i, 2.0), "$how,\"min\":[1,1,1],\"max\":[1,1,1]", "") == "UNUSED_OBJECT /accessors/0, ACCESSOR_MAX_MISMATCH /accessors/0/max/${i % 3}, ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND /accessors/0/max/${i % 3}"
+    }
+}
+test "an index that is too large is found wherever it is" {
+    for wide in [false, true] { for i in 0..60u64 {
+        let b = std.bytes.Bytes.new()
+        for _k in 0..9u64 { b.push_u32_le(0) }
+        for k in 0..60u64 { let x: u32 = if k == i { 3 } else { (k % 3).to_u32() }; if wide { b.push_u32_le(x) } else { b.push_byte(x.to_u8()); b.push_byte(0u8) } }
+        let (size, kind) = (b.len() - 36, if wide { 5125u32 } else { 5123 })
+        let text = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":${b.len()}}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36,\"target\":34962},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":$size,\"target\":34963}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[0,0,0]},{\"bufferView\":1,\"componentType\":$kind,\"count\":60,\"type\":\"SCALAR\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}],\"nodes\":[{\"mesh\":0}],\"scenes\":[{\"nodes\":[0]}]}"
+        assert found(gltf.join_glb(text, b.view_of()), []) == "ACCESSOR_INDEX_OOB /meshes/0/primitives/0/indices"
+    } }
+}

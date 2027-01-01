@@ -79,27 +79,33 @@ priv struct Use { image: u64, texture: u32, srgb: bool, alpha: bool, more: bool,
 priv struct Step { node: u64, world: [f64; 16], depth: u32, parent: u32, moves: bool }
 
 /// A number without anything behind the point, however it is written: 3, 3.0 and 30e-1 are the same
-priv fn whole(x: std.json.Value) -> Option<u64> {
+priv fn whole(x: gltf.JsonValue) -> Option<u64> {
     if x.as_u64() is .Some(n) { return .Some(n) }
     match x.as_f64() { .Some(f) => if f >= 0.0 && f < 9007199254740992.0 && f == f.floor() { .Some(f.to_u64()) } else { .None }, .None => .None }
 }
-priv fn number(v: std.json.Value, key: str) -> Option<u64> { match v.get_view(key) { .Some(x) => whole(x), .None => .None } }
-priv fn number_or(v: std.json.Value, key: str, other: u64) -> u64 { match number(v, key) { .Some(x) => x, .None => other } }
+priv fn number(v: gltf.JsonValue, key: str) -> Option<u64> { match v.get(key) { .Some(x) => whole(x), .None => .None } }
+priv fn number_or(v: gltf.JsonValue, key: str, other: u64) -> u64 { match number(v, key) { .Some(x) => x, .None => other } }
 /// The number under `key`, or `other`.
-pub fn json_f32(v: std.json.Value, key: str, other: f32) -> f32 { match v.get_view(key) { .Some(x) => match x.as_f64() { .Some(f) => f.to_f32(), .None => other }, .None => other } }
-priv fn length(v: std.json.Value, key: str) -> u64 { match v.get_view(key) { .Some(x) => x.len(), .None => 0 } }
-priv fn is_text(v: std.json.Value, key: str, want: str) -> bool { match v.get_view(key) { .Some(x) => match x.as_str_view() { .Some(s) => s == want, .None => false }, .None => false } }
-priv fn is_true(v: std.json.Value, key: str) -> bool { match v.get_view(key) { .Some(x) => match x.as_bool() { .Some(b) => b, .None => false }, .None => false } }
-priv fn item(v: std.json.Value, key: str, i: u64) -> Option<view std.json.Value> from { v } { match v.get_view(key) { .Some(l) => l.at_view(i), .None => .None } }
-priv fn extension(v: std.json.Value, name: str) -> Option<view std.json.Value> from { v } { match v.get_view("extensions") { .Some(e) => e.get_view(name), .None => .None } }
+pub fn json_f32(v: gltf.JsonValue, key: str, other: f32) -> f32 { match v.get(key) { .Some(x) => match x.as_f64() { .Some(f) => f.to_f32(), .None => other }, .None => other } }
+priv fn length(v: gltf.JsonValue, key: str) -> u64 { match v.get(key) { .Some(x) => x.len(), .None => 0 } }
+priv fn is_text(v: gltf.JsonValue, key: str, want: str) -> bool { match v.get(key) { .Some(x) => x.is_str(want), .None => false } }
+priv fn is_true(v: gltf.JsonValue, key: str) -> bool { match v.get(key) { .Some(x) => match x.as_bool() { .Some(b) => b, .None => false }, .None => false } }
+priv fn item(v: gltf.JsonValue, key: str, i: u64) -> Option<gltf.JsonValue> from { v } { v.item(key, i) }
+priv fn extension(v: gltf.JsonValue, name: str) -> Option<gltf.JsonValue> from { v } { v.extension(name) }
 /// Number `i` of the list under `key`.
-pub fn json_f32_at(v: std.json.Value, key: str, i: u64, other: f32) -> f32 { match item(v, key, i) { .Some(x) => match x.as_f64() { .Some(f) => f.to_f32(), .None => other }, .None => other } }
+pub fn json_f32_at(v: gltf.JsonValue, key: str, i: u64, other: f32) -> f32 { match item(v, key, i) { .Some(x) => match x.as_f64() { .Some(f) => f.to_f32(), .None => other }, .None => other } }
+
+priv fn f32_in(l: gltf.JsonValue, i: u64) -> f32 { if l.at(i) is .Some(x) { if x.as_f64() is .Some(f) { return f.to_f32() } }; f32.NAN }
 
 /// A float as a word of the GPU scene.
 pub fn bits(x: f32) -> u32 { x.to_bits() }
 
-/// The same with all its digits
-priv fn exact(v: std.json.Value, key: str, i: u64, other: f64) -> f64 { match item(v, key, i) { .Some(x) => x.as_f64() ?? other, .None => other } }
+/// The first numbers of the list under `key`, with all their digits. What isn't there comes from `other`
+priv fn exact(v: gltf.JsonValue, key: str, other: [f64; 4]) -> [f64; 4] {
+    let r = other
+    if v.get(key) is .Some(l) { for i in 0..4u64 { if l.at(i) is .Some(x) { r[i] = x.as_f64() ?? other[i] } } }
+    r
+}
 priv fn single(a: [f64; 16]) -> [f32; 16] { let r = [0.0f32; 16]; for k in 0..16u64 { r[k] = a[k].to_f32() }; r }
 
 /// a * b, columns first. With 64 bits, as glTF asks for: a large step away and back again would leave nothing of a small one in between
@@ -109,16 +115,12 @@ priv fn times(a: [f64; 16], b: [f64; 16]) -> [f64; 16] {
     r
 }
 
-priv fn local(n: std.json.Value) -> [f64; 16] {
+priv fn local(n: gltf.JsonValue) -> [f64; 16] {
     let r = [0.0f64; 16]
-    if length(n, "matrix") == 16 { for i in 0..16u64 { r[i] = exact(n, "matrix", i, 0.0) }; return r }
-    let x = exact(n, "rotation", 0, 0.0)
-    let y = exact(n, "rotation", 1, 0.0)
-    let z = exact(n, "rotation", 2, 0.0)
-    let w = exact(n, "rotation", 3, 1.0)
-    let a = exact(n, "scale", 0, 1.0)
-    let b = exact(n, "scale", 1, 1.0)
-    let c = exact(n, "scale", 2, 1.0)
+    if n.get("matrix") is .Some(l) { if l.len() == 16 { for i in 0..16u64 { if l.at(i) is .Some(x) { r[i] = x.as_f64() ?? 0.0 } }; return r } }
+    let (turn, size, place) = (exact(n, "rotation", [0.0, 0.0, 0.0, 1.0]), exact(n, "scale", [1.0; 4]), exact(n, "translation", [0.0; 4]))
+    let (x, y, z, w) = (turn[0], turn[1], turn[2], turn[3])
+    let (a, b, c) = (size[0], size[1], size[2])
     r[0] = (1.0 - 2.0 * (y * y + z * z)) * a
     r[1] = 2.0 * (x * y + z * w) * a
     r[2] = 2.0 * (x * z - y * w) * a
@@ -128,33 +130,59 @@ priv fn local(n: std.json.Value) -> [f64; 16] {
     r[8] = 2.0 * (x * z + y * w) * c
     r[9] = 2.0 * (y * z - x * w) * c
     r[10] = (1.0 - 2.0 * (x * x + y * y)) * c
-    for i in 0..3u64 { r[12 + i] = exact(n, "translation", i, 0.0) }
+    for i in 0..3u64 { r[12 + i] = place[i] }
     r[15] = 1.0
     r
 }
 
 priv fn width(component: u32) -> u64 { if component == 5120 || component == 5121 { 1 } else if component == 5122 || component == 5123 { 2 } else { 4 } }
 
+priv const BUFFER_VIEW: u64 = gltf.json_key_hash("bufferView")
+priv const BYTE_OFFSET: u64 = gltf.json_key_hash("byteOffset")
+priv const COMPONENT_TYPE: u64 = gltf.json_key_hash("componentType")
+priv const COUNT: u64 = gltf.json_key_hash("count")
+priv const TYPE: u64 = gltf.json_key_hash("type")
+priv const NORMALIZED: u64 = gltf.json_key_hash("normalized")
+priv const SPARSE: u64 = gltf.json_key_hash("sparse")
+priv const BUFFER: u64 = gltf.json_key_hash("buffer")
+priv const BYTE_LENGTH: u64 = gltf.json_key_hash("byteLength")
+priv const BYTE_STRIDE: u64 = gltf.json_key_hash("byteStride")
+
 /// Accessor `i`, checked against its buffer view.
 @overflow(wrap)
-priv fn access(doc: std.json.Value, i: u64) -> Option<Access> {
+priv fn access(doc: gltf.JsonValue, i: u64) -> Option<Access> {
     let .Some(a) = item(doc, "accessors", i) else { return .None }
-    let size: u64 = if is_text(a, "type", "SCALAR") { 1 } else if is_text(a, "type", "VEC2") { 2 } else if is_text(a, "type", "VEC3") { 3 } else if is_text(a, "type", "VEC4") { 4 } else if is_text(a, "type", "MAT4") { 16 } else { return .None }
-    let component = number_or(a, "componentType", 0).to_u32()
-    if component < 5120 || component > 5126 || component == 5124 { return .None }
-    let count = number_or(a, "count", 0)
-    let sparse = a.get_view("sparse") is .Some(_)
+    // one way through the keys, as these are most of what large files have
+    let (size, component, count, inside, normalized, sparse) = (0u64, 0u32, 0u64, 0u64, false, false)
+    let view_: Option<u64> = .None
+    let f = a.fields()
+    while f.next() is .Some(e) {
+        let (h, x) = (e.hash(), e.value)
+        if h == BUFFER_VIEW && e.is("bufferView") { view_ = whole(x) }
+        else if h == COMPONENT_TYPE && e.is("componentType") { component = (whole(x) ?? 0).to_u32() }
+        else if h == COUNT && e.is("count") { count = whole(x) ?? 0 }
+        else if h == TYPE && e.is("type") { size = if x.is_str("SCALAR") { 1 } else if x.is_str("VEC3") { 3 } else if x.is_str("VEC2") { 2 } else if x.is_str("VEC4") { 4 } else if x.is_str("MAT4") { 16 } else { 0 } }
+        else if h == BYTE_OFFSET && e.is("byteOffset") { inside = whole(x) ?? 0 }
+        else if h == NORMALIZED && e.is("normalized") { normalized = x.as_bool() ?? false }
+        else if h == SPARSE && e.is("sparse") { sparse = true }
+    }
+    if size == 0 || component < 5120 || component > 5126 || component == 5124 { return .None }
     if count == 0 || count > 0x10000000 { return .None }
-    // without a buffer view, all values are zero
-    let .Some(v) = number(a, "bufferView") else { return .Some(Access { buffer: NONE, from: 0, stride: (size * width(component) + 3) & 0xfffffffffffffffcu64, count, component, size, normalized: is_true(a, "normalized"), sparse: true, index: i }) }
-    let .Some(b) = item(doc, "bufferViews", v) else { return .None }
     let one = size * width(component)
-    let stride = number_or(b, "byteStride", one)
-    let inside = number_or(a, "byteOffset", 0)
-    let whole = number_or(b, "byteLength", 0)
-    let start = number_or(b, "byteOffset", 0)
-    if count == 0 || count > 0x10000000 || stride > 65535 || whole > 0xffffffff || start > 0xffffffff || inside > whole || (count - 1) * stride + one > whole - inside { return .None }
-    .Some(Access { buffer: number_or(b, "buffer", 0).to_u32(), from: start + inside, stride, count, component, size, normalized: is_true(a, "normalized"), sparse, index: i })
+    // without a buffer view, all values are zero
+    let .Some(v) = view_ else { return .Some(Access { buffer: NONE, from: 0, stride: (one + 3) & 0xfffffffffffffffcu64, count, component, size, normalized, sparse: true, index: i }) }
+    let .Some(b) = item(doc, "bufferViews", v) else { return .None }
+    let (buffer, stride, all, start) = (0u64, one, 0u64, 0u64)
+    f = b.fields()
+    while f.next() is .Some(e) {
+        let (h, x) = (e.hash(), e.value)
+        if h == BUFFER && e.is("buffer") { buffer = whole(x) ?? 0 }
+        else if h == BYTE_LENGTH && e.is("byteLength") { all = whole(x) ?? 0 }
+        else if h == BYTE_OFFSET && e.is("byteOffset") { start = whole(x) ?? 0 }
+        else if h == BYTE_STRIDE && e.is("byteStride") { stride = whole(x) ?? one }
+    }
+    if stride > 65535 || all > 0xffffffff || start > 0xffffffff || inside > all || (count - 1) * stride + one > all - inside { return .None }
+    .Some(Access { buffer: buffer.to_u32(), from: start + inside, stride, count, component, size, normalized, sparse, index: i })
 }
 
 /// What gets collected on the way through a file. veils: for each node whether it is visible, and its parent, veiled: whether any is hidden. names: the text at the end of the
@@ -172,7 +200,7 @@ priv fn Builder.span(mut b: Builder, a: Access) -> u64 {
 /// The host makes a copy of a sparse accessor with its changes in place. 13 words each: first byte among such copies, values, bytes of one, bytes from one to the
 /// next, then buffer (or NONE), first byte and stride of the original, number of changes, buffer, first byte and type of their indices, buffer and first byte of the values.
 @overflow(wrap)
-priv fn Builder.settle(mut b: Builder, doc: std.json.Value, a: Access, tight: bool = false) -> Access {
+priv fn Builder.settle(mut b: Builder, doc: gltf.JsonValue, a: Access, tight: bool = false) -> Access {
     if !a.sparse { return a }
     let one = a.size * width(a.component)
     // indices have no gaps between them
@@ -196,7 +224,7 @@ priv fn Builder.settle(mut b: Builder, doc: std.json.Value, a: Access, tight: bo
 
 /// These 13 words, except for the first byte and the stride of the copy.
 @overflow(wrap)
-priv fn changes(doc: std.json.Value, a: Access) -> [u32; 13] {
+priv fn changes(doc: gltf.JsonValue, a: Access) -> [u32; 13] {
     let one = a.size * width(a.component)
     let row = [0u32; 13]
     row[1] = a.count.to_u32()
@@ -204,7 +232,7 @@ priv fn changes(doc: std.json.Value, a: Access) -> [u32; 13] {
     row[4] = a.buffer
     row[5] = a.from.to_u32()
     row[6] = a.stride.to_u32()
-    if item(doc, "accessors", a.index) is .Some(x) { if x.get_view("sparse") is .Some(s) { if s.get_view("indices") is .Some(i) { if s.get_view("values") is .Some(v) {
+    if item(doc, "accessors", a.index) is .Some(x) { if x.get("sparse") is .Some(s) { if s.get("indices") is .Some(i) { if s.get("values") is .Some(v) {
         if item(doc, "bufferViews", number_or(i, "bufferView", 0)) is .Some(p) { if item(doc, "bufferViews", number_or(v, "bufferView", 0)) is .Some(q) {
             row[7] = number_or(s, "count", 0).to_u32()
             row[8] = number_or(p, "buffer", 0).to_u32()
@@ -219,7 +247,7 @@ priv fn changes(doc: std.json.Value, a: Access) -> [u32; 13] {
 
 /// Two words: which span, later the first word, and stride in words | values << 8 | type << 12 | normalized << 16.
 @overflow(wrap)
-priv fn Builder.attribute(mut b: Builder, doc: std.json.Value, of: std.json.Value, name: str, count: u64) -> bool {
+priv fn Builder.attribute(mut b: Builder, doc: gltf.JsonValue, of: gltf.JsonValue, name: str, count: u64) -> bool {
     let .Some(i) = number(of, name) else { b.draws.push(NONE); b.draws.push(0); return false }
     let .Some(raw) = access(doc, i) else { b.notes |= NOTE_DAMAGED; b.draws.push(NONE); b.draws.push(0); return false }
     let a = b.settle(doc, raw)
@@ -245,12 +273,12 @@ fn Coords.set(mut c: Coords, n: u32) -> bool {
 
 /// The texture under `key`: its number goes to `slot` of the material, how it is used to the image.
 @overflow(wrap)
-pub fn Builder.texture(mut b: Builder, all: [Extension], doc: std.json.Value, of: std.json.Value, key: str, slot: u64, mut m: [u32; 256], alpha: bool) -> Option<view std.json.Value> from { of } {
-    let .Some(t) = of.get_view(key) else { return .None }
+pub fn Builder.texture(mut b: Builder, all: [Extension], doc: gltf.JsonValue, of: gltf.JsonValue, key: str, slot: u64, mut m: [u32; 256], alpha: bool) -> Option<gltf.JsonValue> from { of } {
+    let .Some(t) = of.get(key) else { return .None }
     let .Some(i) = number(t, "index") else { return .None }
     let .Some(x) = item(doc, "textures", i) else { return .None }
     let found: Option<u64> = .None
-    if x.get_view("extensions") is .Some(_) { for q in all { if q.texture_source && found is .None { if q.of(x) is .Some(e) { found = number(e, "source") } } } }
+    if x.get("extensions") is .Some(_) { for q in all { if q.texture_source && found is .None { if q.of(x) is .Some(e) { found = number(e, "source") } } } }
     if found is .None { found = number(x, "source") }
     let .Some(image) = found else { return .None }
     if image >= length(doc, "images") { return .None }
@@ -264,7 +292,7 @@ pub fn Builder.texture(mut b: Builder, all: [Extension], doc: std.json.Value, of
     if alpha { b.uses[use_].alpha = true }
     if more { b.uses[use_].more = true }
     // of a look: numbers in several channels, which compression would mix
-    if m[SHADER_OFFSET] != 0 { if t.get_view("exact") is .Some(_) { b.uses[use_].exact = true } }
+    if m[SHADER_OFFSET] != 0 { if t.get("exact") is .Some(_) { b.uses[use_].exact = true } }
     // wrap: 0 repeat, 1 clamp, 2 mirror. filters: bit 4 magnify nearest, 5 minify nearest, 6 mips nearest, 7 no mips
     let mode: u32 = 0
     if number(x, "sampler") is .Some(n) { if item(doc, "samplers", n) is .Some(s) {
@@ -284,7 +312,7 @@ pub fn Builder.texture(mut b: Builder, all: [Extension], doc: std.json.Value, of
     m[TEXTURES_OFFSET + slot] = n.to_u32()
     m[13] |= 1 << slot.to_u32()
     let place = TextureTransform { set: number_or(t, "texCoord", 0) }
-    if t.get_view("extensions") is .Some(_) { for q in all { if q.texture_transform is .Some(f) { if q.of(t) is .Some(e) { f(e, mut place) } } } }
+    if t.get("extensions") is .Some(_) { for q in all { if q.texture_transform is .Some(f) { if q.of(t) is .Some(e) { f(e, mut place) } } } }
     let (r, o, s) = (place.turn, place.offset, place.scale)
     if b.coords.set(if place.set < 8 { place.set.to_u32() } else { 0 }) { m[14] |= 1 << slot.to_u32() }
     let at = 36 + slot * 8
@@ -311,7 +339,7 @@ priv const RETRO: u32 = 4096 // some light goes back to where it comes from
 /// textures, 224 textures, 207, 208 brush, 209-212 film, 213-216 diffuse transmission and its colour, 217 dispersion, 218-220 colour of what is scattered inside, 221 how much of it goes ahead, 222 how much is
 /// reflected back to where it comes from
 @overflow(wrap)
-priv fn Builder.material(mut b: Builder, all: [Extension], doc: std.json.Value, v: Option<view std.json.Value>, mut out: Vec<u32>) {
+priv fn Builder.material(mut b: Builder, all: [Extension], doc: gltf.JsonValue, v: Option<gltf.JsonValue>, mut out: Vec<u32>) {
     let m = [0u32; 256]
     let one = bits(1.0)
     b.coords = Coords {}
@@ -332,7 +360,7 @@ priv fn Builder.material(mut b: Builder, all: [Extension], doc: std.json.Value, 
         if blended { m[12] |= 2 }
         if cut { m[12] |= 1; m[7] = bits(json_f32(x, "alphaCutoff", 0.5)) }
         if is_true(x, "doubleSided") { m[12] |= 4 }
-        if !b.other_base(all, doc, x, mut m, blended || cut) { if x.get_view("pbrMetallicRoughness") is .Some(p) {
+        if !b.other_base(all, doc, x, mut m, blended || cut) { if x.get("pbrMetallicRoughness") is .Some(p) {
             for k in 0..4u64 { m[k] = bits(json_f32_at(p, "baseColorFactor", k, 1.0)) }
             m[8] = bits(json_f32(p, "metallicFactor", 1.0))
             m[9] = bits(json_f32(p, "roughnessFactor", 1.0))
@@ -379,17 +407,17 @@ pub const SPLATS_LINEAR: u32 = 1
 priv const SPLAT_NAMES: [str; 4] = ["POSITION", "KHR_gaussian_splatting:ROTATION", "KHR_gaussian_splatting:SCALE", "KHR_gaussian_splatting:OPACITY"]
 
 /// Whether a primitive is splats of the kind that is known here. Others are points, as the specification says
-priv fn is_splats(p: std.json.Value, e: std.json.Value) -> bool {
+priv fn is_splats(p: gltf.JsonValue, e: gltf.JsonValue) -> bool {
     number_or(p, "mode", 4) == 0 && is_text(e, "kernel", "ellipse") && (is_text(e, "colorSpace", "srgb_rec709_display") || is_text(e, "colorSpace", "lin_rec709_display"))
-        && (e.get_view("projection") is .None || is_text(e, "projection", "perspective")) && (e.get_view("sortingMethod") is .None || is_text(e, "sortingMethod", "cameraDistance"))
+        && (e.get("projection") is .None || is_text(e, "projection", "perspective")) && (e.get("sortingMethod") is .None || is_text(e, "sortingMethod", "cameraDistance"))
 }
 /// The name of a coefficient. i: 0 to 15 over all degrees
 priv fn harmonic(i: u64) -> str { let d: u64 = if i == 0 { 0 } else if i < 4 { 1 } else if i < 9 { 2 } else { 3 }; "KHR_gaussian_splatting:SH_DEGREE_${d}_COEF_${i - d * d}" }
 
 /// A cloud of splats. False: something is missing or wrong, and nothing was added
 @overflow(wrap)
-fn Builder.splats(mut b: Builder, doc: std.json.Value, p: std.json.Value, e: std.json.Value, index: u64) -> bool {
-    let .Some(at) = p.get_view("attributes") else { return false }
+fn Builder.splats(mut b: Builder, doc: gltf.JsonValue, p: gltf.JsonValue, e: gltf.JsonValue, index: u64) -> bool {
+    let .Some(at) = p.get("attributes") else { return false }
     let r = [0u32; 88]
     for k in 0..20u64 { r[8 + k * 4] = NONE }
     let (count, degree): (u64, u32) = (0, 0)
@@ -428,9 +456,9 @@ fn Builder.splats(mut b: Builder, doc: std.json.Value, p: std.json.Value, e: std
 
 /// Everything a primitive needs, for one node that shows it.
 @overflow(wrap)
-priv fn Builder.primitive(mut b: Builder, all: [Extension], doc: std.json.Value, mesh: std.json.Value, p: std.json.Value, node: std.json.Value, index: u64, world: [f32; 16], materials: u64) {
-    if p.get_view("extensions") is .Some(_) { for x in all { if x.primitive is .Some(f) { if x.of(p) is .Some(e) { if f(mut b, doc, p, e, index) == .Taken { return } } } } }
-    let .Some(at) = p.get_view("attributes") else { b.notes |= NOTE_DAMAGED; return }
+priv fn Builder.primitive(mut b: Builder, all: [Extension], doc: gltf.JsonValue, mesh: gltf.JsonValue, p: gltf.JsonValue, node: gltf.JsonValue, index: u64, world: [f32; 16], materials: u64) {
+    if p.get("extensions") is .Some(_) { for x in all { if x.primitive is .Some(f) { if x.of(p) is .Some(e) { if f(mut b, doc, p, e, index) == .Taken { return } } } } }
+    let .Some(at) = p.get("attributes") else { b.notes |= NOTE_DAMAGED; return }
     let .Some(pi) = number(at, "POSITION") else { return }
     let mode = number_or(p, "mode", 4)
     if mode > 6 { b.notes |= NOTE_DAMAGED; return }
@@ -462,7 +490,7 @@ priv fn Builder.primitive(mut b: Builder, all: [Extension], doc: std.json.Value,
         flags |= SKINNED
         let n = length(k, "joints")
         let nodes = length(doc, "nodes")
-        if at.get_view("JOINTS_1") is .Some(_) { if at.get_view("WEIGHTS_1") is .Some(_) {
+        if at.get("JOINTS_1") is .Some(_) { if at.get("WEIGHTS_1") is .Some(_) {
             flags |= EIGHT
             let words = b.draws.len()
             let _ = b.attribute(doc, at, "JOINTS_1", pa.count)
@@ -552,7 +580,10 @@ priv fn Builder.primitive(mut b: Builder, all: [Extension], doc: std.json.Value,
     let lo = [0.0f32; 3]
     let hi = [0.0f32; 3]
     let known = false
-    if item(doc, "accessors", pi) is .Some(x) { for k in 0..3u64 { lo[k] = json_f32_at(x, "min", k, 0.0) * unit(pa); hi[k] = json_f32_at(x, "max", k, 0.0) * unit(pa) }; known = length(x, "min") == 3 && length(x, "max") == 3; for k in 0..3u64 { if !(json_f32_at(x, "min", k, f32.NAN) <= json_f32_at(x, "max", k, f32.NAN)) { known = false } } }
+    if item(doc, "accessors", pi) is .Some(x) { if x.get("min") is .Some(l) { if x.get("max") is .Some(h) {
+        known = l.len() == 3 && h.len() == 3
+        for k in 0..3u64 { let (p, q) = (f32_in(l, k), f32_in(h, k)); if !(p <= q) { known = false }; lo[k] = p * unit(pa); hi[k] = q * unit(pa) }
+    } } }
     // the host measures it then
     if !known { lo = [0.0f32; 3]; hi = [0.0f32; 3] }
     // room for all that the targets could do
@@ -623,7 +654,7 @@ priv fn Builder.word(b: Builder, span: u32) -> u32 { if span == NONE { NONE } el
 /// 16 words: type (0 directional, 1 point, 2 spot), colour times intensity, position, range (0: none), direction to where it comes from, cosines of the outer
 /// and the inner angle, node.
 @overflow(wrap)
-priv fn lamp(l: std.json.Value, world: [f32; 16], node: u64, mut out: Vec<u32>) {
+priv fn lamp(l: gltf.JsonValue, world: [f32; 16], node: u64, mut out: Vec<u32>) {
     let kind: u32 = if is_text(l, "type", "directional") { 0 } else if is_text(l, "type", "point") { 1 } else if is_text(l, "type", "spot") { 2 } else { return }
     let r = [0u32; 16]
     let strong = json_f32(l, "intensity", 1.0)
@@ -635,7 +666,7 @@ priv fn lamp(l: std.json.Value, world: [f32; 16], node: u64, mut out: Vec<u32>) 
         r[8 + k] = bits(if long > 0.0 { world[8 + k] / long } else { 0.0 })
     }
     r[7] = bits(json_f32(l, "range", 0.0))
-    if l.get_view("spot") is .Some(s) {
+    if l.get("spot") is .Some(s) {
         r[11] = bits(json_f32(s, "outerConeAngle", 0.7853982).to_f64().cos().to_f32())
         r[12] = bits(json_f32(s, "innerConeAngle", 0.0).to_f64().cos().to_f32())
     } else { r[11] = bits(0.70710678); r[12] = bits(1.0) }
@@ -668,18 +699,18 @@ priv fn above(joints: [u32], veils: [u32]) -> u32 {
     }
     chain[best]
 }
-/// The accessors that say where the instances of a node are
-priv fn instances_of(all: [Extension], n: std.json.Value) -> Option<view std.json.Value> from { n } {
-    if n.get_view("extensions") is .Some(_) { for x in all { if x.instances { if x.of(n) is .Some(e) { return e.get_view("attributes") } } } }
+/// The extension whose `attributes` say where the instances of a node are
+priv fn instances_of(all: [Extension], n: gltf.JsonValue) -> Option<gltf.JsonValue> from { n } {
+    if n.get("extensions") is .Some(_) { for x in all { if x.instances { if x.of(n) is .Some(e) { return .Some(e) } } } }
     .None
 }
-priv fn mirrors(doc: std.json.Value, at: std.json.Value) -> bool {
+priv fn mirrors(doc: gltf.JsonValue, at: gltf.JsonValue) -> bool {
     let .Some(i) = number(at, "SCALE") else { return false }
     let .Some(x) = item(doc, "accessors", i) else { return false }
     length(x, "min") != 3 || json_f32_at(x, "min", 0, 0.0) < 0.0 || json_f32_at(x, "min", 1, 0.0) < 0.0 || json_f32_at(x, "min", 2, 0.0) < 0.0
 }
 /// kind: 0, or INSTANCES_NOT_MIRRORED for those that aren't mirrored, or INSTANCES_MIRRORED for those that are. The host leaves the others out
-priv fn Builder.instances(mut b: Builder, doc: std.json.Value, at: std.json.Value, first: u64, kind: u32) -> u64 {
+priv fn Builder.instances(mut b: Builder, doc: gltf.JsonValue, at: gltf.JsonValue, first: u64, kind: u32) -> u64 {
     let r = [NONE; 18]
     let many: u64 = 0
     for k in 0..3u64 {
@@ -703,23 +734,23 @@ priv fn Builder.instances(mut b: Builder, doc: std.json.Value, at: std.json.Valu
 }
 
 /// Puts words into the text and notes where they are
-priv fn say(mut names: Vec<u8>, v: Option<view std.json.Value>, mut out: Vec<u32>) -> bool {
+priv fn say(mut names: Vec<u8>, v: Option<gltf.JsonValue>, mut out: Vec<u32>) -> bool {
     out.push(names.len().to_u32())
     let before = names.len()
-    if v is .Some(x) { if x.as_str_view() is .Some(s) { names.push_str(s) } }
+    if v is .Some(x) { if x.as_bytes() is .Some(s) { names.push_bytes(s) } }
     out.push((names.len() - before).to_u32())
     names.len() != before
 }
 
 /// The material of a part: its own, or the one that an extension has for it
-priv fn worn(all: [Extension], p: std.json.Value, variant: Option<u64>, other: u64) -> u64 {
-    if p.get_view("extensions") is .Some(_) { for x in all { if x.primitive_material is .Some(f) { if x.of(p) is .Some(e) { if f(p, e, variant) is .Some(m) { return if m == NONE.to_u64() { other } else { m } } } } } }
+priv fn worn(all: [Extension], p: gltf.JsonValue, variant: Option<u64>, other: u64) -> u64 {
+    if p.get("extensions") is .Some(_) { for x in all { if x.primitive_material is .Some(f) { if x.of(p) is .Some(e) { if f(p, e, variant) is .Some(m) { return if m == NONE.to_u64() { other } else { m } } } } } }
     number_or(p, "material", other)
 }
 
 /// Marks what a node and those below it wear
 @overflow(wrap)
-priv fn wears(all: [Extension], doc: std.json.Value, scene: std.json.Value, variant: Option<u64>, kinds: u64, mut seen: Vec<bool>) {
+priv fn wears(all: [Extension], doc: gltf.JsonValue, scene: gltf.JsonValue, variant: Option<u64>, kinds: u64, mut seen: Vec<bool>) {
     let known = Vec.filled<bool>(length(doc, "nodes"), false)
     let todo: Vec<u64> = []
     for i in 0..length(scene, "nodes") { if item(scene, "nodes", i) is .Some(x) { if whole(x) is .Some(q) { todo.push(q) } } }
@@ -733,13 +764,13 @@ priv fn wears(all: [Extension], doc: std.json.Value, scene: std.json.Value, vari
         if number(n, "mesh") is .Some(m) { if item(doc, "meshes", m) is .Some(x) { mesh_wears(all, x, variant, kinds, mut seen) } }
     }
 }
-priv fn mesh_wears(all: [Extension], x: std.json.Value, variant: Option<u64>, kinds: u64, mut seen: Vec<bool>) {
+priv fn mesh_wears(all: [Extension], x: gltf.JsonValue, variant: Option<u64>, kinds: u64, mut seen: Vec<bool>) {
     for k in 0..length(x, "primitives") { if item(x, "primitives", k) is .Some(q) { let w = worn(all, q, variant, kinds); if w < kinds { seen[w] = true } } }
 }
 
 /// Whether the file uses an extension that has to know where everything comes from
-priv fn asks(all: [Extension], doc: std.json.Value) -> bool {
-    for i in 0..length(doc, "extensionsUsed") { if item(doc, "extensionsUsed", i) is .Some(x) { if x.as_str_view() is .Some(s) { for y in all { if y.keeps_source_indices && y.name == s { return true } } } } }
+priv fn asks(all: [Extension], doc: gltf.JsonValue) -> bool {
+    for i in 0..length(doc, "extensionsUsed") { if item(doc, "extensionsUsed", i) is .Some(x) { if x.as_str() is .Some(s) { for y in all { if y.keeps_source_indices && y.name == s { return true } } } } }
     false
 }
 
@@ -748,26 +779,27 @@ priv fn asks(all: [Extension], doc: std.json.Value) -> bool {
 /// more: extensions of your program. One with the name of a built-in extension replaces it. sun: another light, by the direction to where it comes from and how strong it is
 @overflow(wrap)
 pub fn build_gpu_scene(json: [u8], variant: Option<u64> = .None, scene: Option<u64> = .None, more: Vec<Extension> = no_more(), sun: Option<[f32; 4]> = .None) -> Vec<u32> fails { Error } {
-    let doc = try { std.json.Value.parse_bytes(json)? } catch { std.json.Bad { .. } => { fail .InvalidJson } }
-    let .Some(asset) = doc.get_view("asset") else { fail .UnsupportedVersion }
-    let .Some(version) = asset.get_view("version") else { fail .UnsupportedVersion }
-    let .Some(text) = version.as_str_view() else { fail .UnsupportedVersion }
+    let parsed = try { gltf.parse_json(json)? } catch { gltf.JsonError { .. } => { fail .InvalidJson } }
+    let doc = parsed.root()
+    let .Some(asset) = doc.get("asset") else { fail .UnsupportedVersion }
+    let .Some(version) = asset.get("version") else { fail .UnsupportedVersion }
+    let .Some(text) = version.as_str() else { fail .UnsupportedVersion }
     if !text.starts_with("2.") { fail .UnsupportedVersion }
     // the oldest version that a program has to know
-    if asset.get_view("minVersion") is .Some(v) { if v.as_str_view() is .Some(t) { if t != "2.0" { fail .UnsupportedVersion } } }
+    if asset.get("minVersion") is .Some(v) { if v.as_str() is .Some(t) { if t != "2.0" { fail .UnsupportedVersion } } }
     let all = with_known(more)
     let far = 3.0e38f32
     let b = Builder { notes: 0, variant, spans: Vec.with_capacity<Span>(256), uses: Vec.with_capacity<Use>(32), textures: Vec.with_capacity<u32>(64), draws: Vec.with_capacity<u32>(4096), joints: Vec.with_capacity<u32>(64), late: Vec.new<u64>(), morphs: Vec.with_capacity<u32>(16), widen: Vec.with_capacity<u32>(16), wide: 0, patches: Vec.with_capacity<u32>(16), loose: 0, settled: Map.new<u64, u64>(), widened: Map.new<u64, u64>(), crowds: Vec.with_capacity<u32>(16), crowd: 0, crowd_low: [far; 3], crowd_high: [0.0 - far; 3], boxes: Vec.with_capacity<u32>(256), low: [far; 3], high: [0.0 - far; 3], motion: still() }
     Builder.animations(mut b, all, doc)
-    for i in 0..length(doc, "extensionsRequired") { if item(doc, "extensionsRequired", i) is .Some(x) { if x.as_str_view() is .Some(s) { let there = false; for y in all { if y.name == s { there = true } }; if !there { fail .UnsupportedExtension(s.to_owned()) } } } }
+    for i in 0..length(doc, "extensionsRequired") { if item(doc, "extensionsRequired", i) is .Some(x) { if x.as_str() is .Some(s) { let there = false; for y in all { if y.name == s { there = true } }; if !there { fail .UnsupportedExtension(s) } } } }
 
-    let materials: Vec<u32> = Vec.with_capacity<u32>(4096)
     let kinds = length(doc, "materials")
+    let materials: Vec<u32> = Vec.with_capacity<u32>((kinds + 1) * MATERIAL_WORDS)
     let wanted = match scene { .Some(i) => i, .None => number_or(doc, "scene", 0) }
     b.scene = wanted
     // what no part wears, such as the materials of other variants and scenes, needs no images
     let seen = Vec.filled<bool>(kinds + 1, false)
-    let several = if length(doc, "scenes") > 1 { item(doc, "scenes", wanted) } else { Option<view std.json.Value>.None }
+    let several = if length(doc, "scenes") > 1 { item(doc, "scenes", wanted) } else { Option<gltf.JsonValue>.None }
     if several is .Some(s) { wears(all, doc, s, variant, kinds, mut seen) }
     else { for i in 0..length(doc, "meshes") { if item(doc, "meshes", i) is .Some(x) { mesh_wears(all, x, variant, kinds, mut seen) } } }
     for i in 0..kinds { b.material(all, doc, if seen[i] { item(doc, "materials", i) } else { .None }, mut materials) }
@@ -807,11 +839,11 @@ pub fn build_gpu_scene(json: [u8], variant: Option<u64> = .None, scene: Option<u
         let moves = Motion.pass(mut b.motion, t.node, t.parent, t.moves, single(here))
         for k in 0..16u64 { nodes[t.node * 16 + k] = bits(world[k].to_f32()) }
         b.veils[t.node * 2 + 1] = t.parent
-        if n.get_view("extensions") is .Some(_) { for x in all { if x.node is .Some(f) { if x.of(n) is .Some(e) { f(mut b, doc, e, PlacedNode { node: t.node, world: single(world), moves }) } } } }
+        if n.get("extensions") is .Some(_) { for x in all { if x.node is .Some(f) { if x.of(n) is .Some(e) { f(mut b, doc, e, PlacedNode { node: t.node, world: single(world), moves }) } } } }
         if number(n, "camera") is .Some(q) { if item(doc, "cameras", q) is .Some(c) { camera(mut b.motion, c, q, t.node, n, mut cameras, mut words) } }
         let kids = length(n, "children")
         for i in 0..kids { if item(n, "children", kids - 1 - i) is .Some(x) { if whole(x) is .Some(q) { todo.push(Step { node: q, world, depth: t.depth + 1, parent: t.node.to_u32(), moves }) } } }
-        if n.get_view("mesh") is .Some(_) { shown.push(Step { node: t.node, world, depth: 0, parent: NONE, moves }) }
+        if n.get("mesh") is .Some(_) { shown.push(Step { node: t.node, world, depth: 0, parent: NONE, moves }) }
     }
     let sourced = asks(all, doc)
     for i in 0..shown.len() {
@@ -822,7 +854,8 @@ pub fn build_gpu_scene(json: [u8], variant: Option<u64> = .None, scene: Option<u
         b.motion.moves = t.moves
         // mirrored triangles turn the other way, so mirrored instances are drawn on their own
         let halves: u64 = 1
-        let at_ = instances_of(all, n)
+        let crowd = instances_of(all, n)
+        let at_ = gltf.json_get(crowd, "attributes")
         if at_ is .Some(at) { if mirrors(doc, at) { halves = 2 } }
         for half in 0..halves {
             b.crowd = 0
@@ -896,14 +929,14 @@ pub fn build_gpu_scene(json: [u8], variant: Option<u64> = .None, scene: Option<u
         images.push(flags)
         images.push(b.names.len().to_u32())
         let before = b.names.len()
-        if x.get_view("uri") is .Some(s) { if s.as_str_view() is .Some(t) { b.names.push_str(t) } }
+        if x.get("uri") is .Some(s) { if s.as_bytes() is .Some(t) { b.names.push_bytes(t) } }
         images.push((b.names.len() - before).to_u32())
     }
     let buffers: Vec<u32> = Vec.with_capacity<u32>(4)
     for i in 0..length(doc, "buffers") {
         buffers.push(b.names.len().to_u32())
         let before = b.names.len()
-        if item(doc, "buffers", i) is .Some(x) { if x.get_view("uri") is .Some(s) { if s.as_str_view() is .Some(t) { b.names.push_str(t) } } }
+        if item(doc, "buffers", i) is .Some(x) { if x.get("uri") is .Some(s) { if s.as_bytes() is .Some(t) { b.names.push_bytes(t) } } }
         buffers.push((b.names.len() - before).to_u32())
     }
 
@@ -911,9 +944,9 @@ pub fn build_gpu_scene(json: [u8], variant: Option<u64> = .None, scene: Option<u
     b.names.append_copy(b.motion.names)
     for i in 0..cameras.len() / CAMERA_WORDS { cameras[i * CAMERA_WORDS + 6] += b.names.len().to_u32() }
     b.names.append_copy(words)
-    if doc.get_view("extensions") is .Some(_) { for x in all { if x.finish is .Some(f) { if x.of(doc) is .Some(e) { f(mut b, doc, e) } } } }
+    if doc.get("extensions") is .Some(_) { for x in all { if x.finish is .Some(f) { if x.of(doc) is .Some(e) { f(mut b, doc, e) } } } }
     let scenes: Vec<u32> = Vec.with_capacity<u32>(8)
-    for i in 0..length(doc, "scenes") { if item(doc, "scenes", i) is .Some(s) { let _ = say(mut b.names, s.get_view("name"), mut scenes) } }
+    for i in 0..length(doc, "scenes") { if item(doc, "scenes", i) is .Some(s) { let _ = say(mut b.names, s.get("name"), mut scenes) } }
 
     let out: Vec<u32> = Vec.with_capacity<u32>(HEADER_WORDS + nodes.len() + b.draws.len() + materials.len() + 4096)
     for i in 0..HEADER_WORDS { out.push(0) }
@@ -952,7 +985,10 @@ pub fn build_gpu_scene(json: [u8], variant: Option<u64> = .None, scene: Option<u
     out[22] = out.len().to_u32()
     out[23] = b.names.len().to_u32()
     while (b.names.len() & 3) != 0 { b.names.push(0) }
-    for i in 0..b.names.len() / 4 { out.push(std.bytes.load_u32_le(b.names, i * 4)) }
+    out.reserve(b.names.len() / 4 + 1024)
+    let words: Vec<u32> = Vec.filled(b.names.len() / 4, 0u32)
+    for i in 0..words.len() { words[i] = std.bytes.load_u32_le(b.names, i * 4) }
+    out.append_copy(words)
     if sun is .Some(s) {
         let l = [0u32; 16]
         for k in 0..3u64 { l[1 + k] = bits(s[3]); l[8 + k] = bits(s[k]) }
@@ -1021,7 +1057,7 @@ pub const IMAGE_LIGHT_WORDS: u64 = 34
 /// The light of EXT_lights_image_based: pixels along a face, levels, then as floats its intensity, its rotation and nine coefficients for red, green and blue. After that, five words
 /// for each of the six images of each level: buffer (or NONE), first byte, bytes, and its URI in the text: first byte, bytes. Nothing if something is missing
 @overflow(wrap)
-priv fn image_light(doc: std.json.Value, of: Option<view std.json.Value>, mut names: Vec<u8>) -> Vec<u32> {
+priv fn image_light(doc: gltf.JsonValue, of: Option<gltf.JsonValue>, mut names: Vec<u8>) -> Vec<u32> {
     let .Some(l) = of else { return [] }
     let (size, levels) = (number_or(l, "specularImageSize", 0), length(l, "specularImages"))
     if size == 0 || size > 16384 || levels == 0 || levels > 16 || length(l, "irradianceCoefficients") < 9 { return [] }
@@ -1031,11 +1067,11 @@ priv fn image_light(doc: std.json.Value, of: Option<view std.json.Value>, mut na
     for k in 0..4u64 { q[k] = json_f32_at(l, "rotation", k, if k == 3 { 1.0 } else { 0.0 }); long = long + q[k] * q[k] }
     long = long.sqrt()
     for k in 0..4u64 { r.push(bits(if long > 0.0 { q[k] / long } else if k == 3 { 1.0 } else { 0.0 })) }
-    for i in 0..9u64 { let .Some(c) = item(l, "irradianceCoefficients", i) else { return [] }; for k in 0..3u64 { r.push(bits(match c.at_view(k) { .Some(x) => match x.as_f64() { .Some(f) => f.to_f32(), .None => 0.0 }, .None => 0.0 })) } }
+    for i in 0..9u64 { let .Some(c) = item(l, "irradianceCoefficients", i) else { return [] }; for k in 0..3u64 { r.push(bits(match c.at(k) { .Some(x) => match x.as_f64() { .Some(f) => f.to_f32(), .None => 0.0 }, .None => 0.0 })) } }
     for i in 0..levels {
         let .Some(faces) = item(l, "specularImages", i) else { return [] }
         for k in 0..6u64 {
-            let .Some(n) = faces.at_view(k) else { return [] }
+            let .Some(n) = faces.at(k) else { return [] }
             let .Some(at) = whole(n) else { return [] }
             let .Some(x) = item(doc, "images", at) else { return [] }
             let (from, before) = ([NONE, 0u32, 0], names.len())
@@ -1045,7 +1081,7 @@ priv fn image_light(doc: std.json.Value, of: Option<view std.json.Value>, mut na
             }
             for j in 0..3u64 { r.push(from[j]) }
             r.push(before.to_u32())
-            if x.get_view("uri") is .Some(s) { if s.as_str_view() is .Some(t) { names.push_str(t) } }
+            if x.get("uri") is .Some(s) { if s.as_str() is .Some(t) { names.push_str(t) } }
             r.push((names.len() - before).to_u32())
         }
     }
@@ -1054,14 +1090,14 @@ priv fn image_light(doc: std.json.Value, of: Option<view std.json.Value>, mut na
 
 /// A camera of the file
 @overflow(wrap)
-priv fn camera(mut m: Motion, c: std.json.Value, which: u64, node: u64, n: std.json.Value, mut out: Vec<u32>, mut words: Vec<u8>) {
+priv fn camera(mut m: Motion, c: gltf.JsonValue, which: u64, node: u64, n: gltf.JsonValue, mut out: Vec<u32>, mut words: Vec<u8>) {
     let flat = is_text(c, "type", "orthographic")
-    let .Some(v) = c.get_view(if flat { "orthographic" } else { "perspective" }) else { return }
+    let .Some(v) = c.get(if flat { "orthographic" } else { "perspective" }) else { return }
     let at = out.len()
     out.push(node.to_u32())
     out.push(if flat { 1 } else { 0 })
     for k in 0..4u64 { out.push(bits(json_f32(v, optics(flat)[k], 0.0))) }
-    if !say(mut words, c.get_view("name"), mut out) { out.truncate(at + 6); let _ = say(mut words, n.get_view("name"), mut out) }
+    if !say(mut words, c.get("name"), mut out) { out.truncate(at + 6); let _ = say(mut words, n.get("name"), mut out) }
     Motion.camera(mut m, at.to_u32() + 2, which)
 }
 /// What a camera is made of, in the order of its words

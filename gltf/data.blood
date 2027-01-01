@@ -19,6 +19,18 @@ pub fn Gltf.buffer_view_bytes(g: Gltf, id: BufferViewId) -> Option<[u8]> from { 
     .Some(g.bin.view_of()[from..from + size])
 }
 
+/// Where the elements of an accessor are in `bin`, if they have no gaps and no sparse values
+@overflow(wrap)
+fn Gltf.accessor_range(g: Gltf, id: AccessorId) -> Option<(u64, u64)> {
+    let a: view Accessor = g.accessors[id.at]
+    let each = a.element_byte_len()
+    let .Some(v) = a.buffer_view else { return .None }
+    if each == 0 || a.count == 0 || a.sparse is .Some(_) || padding(a.kind, a.component_type.byte_len()) != 0 { return .None }
+    let .Some(d) = g.buffer_view_bytes(v) else { return .None }
+    if (g.buffer_views[v.at].byte_stride ?? each) != each || a.byte_offset > d.len() || (d.len() - a.byte_offset) / each < a.count { return .None }
+    .Some((g.buffer_views[v.at].byte_offset + a.byte_offset, a.count * each))
+}
+
 /// The elements of an accessor without gaps, with sparse values applied. None if the data is missing or compressed
 @overflow(wrap)
 pub fn Gltf.accessor_bytes(g: Gltf, id: AccessorId) -> Option<Vec<u8>> {
@@ -34,7 +46,7 @@ pub fn Gltf.accessor_bytes(g: Gltf, id: AccessorId) -> Option<Vec<u8>> {
         let stride = g.buffer_views[v.at].byte_stride ?? each
         if stride < each || a.byte_offset > d.len() || d.len() - a.byte_offset < used || (d.len() - a.byte_offset - used) / stride < a.count - 1 { return .None }
         if stride == each && used == each { out = d[a.byte_offset..a.byte_offset + a.count * each].to_vec() }
-        else { out = Vec.with_capacity(a.count * each); for i in 0..a.count { let p = a.byte_offset + i * stride; for k in 0..each { out.push(if k < used { d[p + k] } else { 0u8 }) } } }
+        else { out = Vec.with_capacity(a.count * each); for i in 0..a.count { let p = a.byte_offset + i * stride; out.push_bytes(d[p..p + used]); for _k in used..each { out.push(0u8) } } }
     } else {
         // a small file can't ask for any number of zeros
         if a.count > (g.bin.len() + 65536) * 64 / each { return .None }; out = Vec.filled(a.count * each, 0u8) }
@@ -56,9 +68,19 @@ priv fn whole_at(d: [u8], p: u64, c: ComponentType) -> u32 { match c { .U8 | .I8
 /// The values of an accessor as floats. Normalized integers become -1 to 1, and sparse values are applied
 @overflow(wrap)
 pub fn Gltf.accessor_f32(g: Gltf, id: AccessorId) -> Option<Vec<f32>> {
-    let .Some(d) = g.accessor_bytes(id) else { return .None }
-    let a: view Accessor = g.accessors[id.at]
+    if id.at >= g.accessors.len() { return .None }
+    // without a copy, if the bytes are what is asked for
+    if g.accessor_range(id) is .Some(r) { return .Some(floats(g.accessors[id.at], g.bin.view_of()[r.0..r.0 + r.1])) }
+    match g.accessor_bytes(id) { .Some(d) => .Some(floats(g.accessors[id.at], d)), .None => .None }
+}
+@overflow(wrap)
+priv fn floats(a: Accessor, d: [u8]) -> Vec<f32> {
     let (c, size) = (a.component_type, a.component_type.byte_len())
+    if c is .F32 && a.kind.component_count() * 4 == a.element_byte_len() {
+        let all: Vec<f32> = Vec.filled(d.len() / 4, 0.0f32)
+        for i in 0..all.len() { all[i] = f32.from_bits(std.bytes.load_u32_le(d, i * 4)) }
+        return all
+    }
     let (rows, bytes) = column(a.kind, size)
     let out: Vec<f32> = Vec.with_capacity(a.count * a.kind.component_count())
     for i in 0..d.len() / bytes { for k in 0..rows {
@@ -72,15 +94,25 @@ pub fn Gltf.accessor_f32(g: Gltf, id: AccessorId) -> Option<Vec<f32>> {
             _ => whole_at(d, p, c).to_f32()
         })
     } }
-    .Some(move out)
+    out
 }
 /// The values of an accessor with unsigned integers, such as indices and joints
 pub fn Gltf.accessor_u32(g: Gltf, id: AccessorId) -> Option<Vec<u32>> {
-    let .Some(d) = g.accessor_bytes(id) else { return .None }
+    if id.at >= g.accessors.len() { return .None }
     let c = g.accessors[id.at].component_type
     if !(c is .U8 | .U16 | .U32) { return .None }
-    let size = c.byte_len()
-    .Some([whole_at(d, i * size, c) for i in 0..d.len() / size])
+    if g.accessor_range(id) is .Some(r) { return .Some(integers(c, g.bin.view_of()[r.0..r.0 + r.1])) }
+    match g.accessor_bytes(id) { .Some(d) => .Some(integers(c, d)), .None => .None }
+}
+@overflow(wrap)
+priv fn integers(c: ComponentType, d: [u8]) -> Vec<u32> {
+    let r: Vec<u32> = Vec.filled(d.len() / c.byte_len(), 0u32)
+    match c {
+        .U8 => { for i in 0..r.len() { r[i] = d[i].to_u32() } }
+        .U16 => { for i in 0..r.len() { r[i] = std.bytes.load_u16_le(d, i * 2).to_u32() } }
+        _ => { for i in 0..r.len() { r[i] = std.bytes.load_u32_le(d, i * 4) } }
+    }
+    r
 }
 
 /// Appends bytes to `bin`, with a buffer view for them

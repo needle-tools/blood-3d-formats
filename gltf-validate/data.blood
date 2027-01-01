@@ -9,11 +9,10 @@ priv struct Address { good: bool = false, inline: bool = false, data: Vec<u8> = 
 priv struct Addresses { buffers: Vec<Address>, images: Vec<Address> }
 
 /// Whether an address has the data itself. Schemes can have capital letters
-priv fn inlined(u: str) -> bool { let b = std.bytes.of_str(u); b.len() > 4 && small(str.from_utf8_lossy(b[..5])) == "data:" }
+priv fn inlined(b: [u8]) -> bool { b.len() > 4 && small(str.from_utf8_lossy(b[..5])) == "data:" }
 /// Splits an address. What isn't one gives an issue at the current place
-priv fn address(mut c: Check, u: str) -> Address {
-    let b = std.bytes.of_str(u)
-    if inlined(u) {
+priv fn address(mut c: Check, b: [u8]) -> Address {
+    if inlined(b) {
         let comma = 0u64
         while comma < b.len() && b[comma] != 44u8 { comma += 1 }
         if comma == b.len() { c.note("INVALID_URI", "This data address has no comma"); return Address {} }
@@ -38,7 +37,7 @@ priv fn address(mut c: Check, u: str) -> Address {
     if !relative { c.note("NON_RELATIVE_URI", "Addresses should be relative to the file") }
     Address { good: true }
 }
-priv fn small(s: str) -> str { let o: Vec<u8> = []; for x in std.bytes.of_str(s) { o.push(if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }) }; str.from_utf8_lossy(o.view_of()) }
+priv fn small(s: str) -> str { let o: Vec<u8> = []; for x in raw(s) { o.push(if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }) }; str.from_utf8_lossy(o.view_of()) }
 priv fn letter(x: u8) -> bool { x >= 65u8 && x <= 90u8 || x >= 97u8 && x <= 122u8 }
 /// Whether what comes after // has a host and a port that can be read
 priv fn host(b: [u8]) -> bool {
@@ -50,17 +49,18 @@ priv fn host(b: [u8]) -> bool {
     if i < end { for x in b[i + 1..end] { if x < 48u8 || x > 57u8 { return false } } }
     true
 }
-priv fn addresses(mut c: Check, d: Option<view std.json.Value>) -> Addresses {
+priv fn addresses(mut c: Check, d: Option<gltf.JsonValue>) -> Addresses {
     let r = Addresses { buffers: [], images: [] }
     for k in 0..2u64 {
         let list = get(d, if k == 0 { "buffers" } else { "images" })
         for i in 0..count(list) {
             let v = item(list, i)
             let a = Address {}
+            let uri: [u8] = if get(v, "uri") is .Some(u) { u.as_bytes() ?? [] } else { [] }
             if is_text(get(v, "uri")) {
                 let was = c.enter(if k == 0 { "buffers" } else { "images" }); let _ = c.enter_at(i); let _ = c.enter("uri")
-                a = address(mut c, text(v, "uri"))
-                if c.glb { c.note("URI_GLB", "This GLB needs other files"); if inlined(text(v, "uri")) { c.note("DATA_URI_GLB", "Data in the JSON of a GLB belongs into its binary chunk") } }
+                a = address(mut c, uri)
+                if c.glb { c.note("URI_GLB", "This GLB needs other files"); if inlined(uri) { c.note("DATA_URI_GLB", "Data in the JSON of a GLB belongs into its binary chunk") } }
                 if a.inline {
                     if k == 0 && a.mime != "application/octet-stream" && a.mime != "application/gltf-buffer" { c.note("BUFFER_DATA_URI_MIME_TYPE_INVALID", "Buffers are application/octet-stream or application/gltf-buffer, not ${a.mime}") }
                     if k == 1 { let is = kind_of(a.data); if is != a.mime { c.note("INVALID_URI", if is.is_empty() { "The data is not a picture that is known here" } else { "The address says ${a.mime}, but this is $is" }); a.inline = false; a.good = false } }
@@ -93,7 +93,7 @@ fn Files.view(f: Files, m: Model, i: u64) -> Option<[u8]> from { f } {
     .Some(b[v.from..v.from + std.num.min(v.length, b.len() - v.from)])
 }
 priv fn side_of(external: [gltf.ExternalFile], uri: str) -> u64 { for i in 0..external.len() { if external[i].uri == uri { return i } }; NONE }
-priv fn resources(mut c: Check, d: Option<view std.json.Value>, m: Model, move f: Files, mut kinds: Vec<str>, each: |Accessors| -> Vec<Found> from {}) {
+priv fn resources(mut c: Check, d: Option<gltf.JsonValue>, m: Model, move f: Files, mut kinds: Vec<str>, each: |Accessors| -> Vec<Found> from {}) {
     let buffers = get(d, "buffers")
     for i in 0..count(buffers) {
         let v = item(buffers, i)
@@ -200,7 +200,7 @@ priv fn changes(mut c: Check, m: Model, f: Files, i: u64) -> Changes {
 }
 
 /// The accessors of a file whose numbers are left to check. Each can be checked on its own, also by several threads at once
-pub struct Accessors { priv d: Option<view std.json.Value>, priv m: view Model, priv f: view Files, priv new: view Vec<Changes>, priv jobs: view Vec<Vec<u64>>, priv options: view Options, priv work: u64 }
+pub struct Accessors { priv d: Option<gltf.JsonValue>, priv m: view Model, priv f: view Files, priv new: view Vec<Changes>, priv jobs: view Vec<Vec<u64>>, priv options: view Options, priv work: u64 }
 /// What's wrong with one accessor. work: how many steps it took
 pub struct Found { priv report: Report, priv work: u64 }
 
@@ -211,8 +211,7 @@ pub fn Accessors.size(a: Accessors, i: u64) -> u64 { let x = a.m.accessors[i]; i
 /// Checks accessor `i`
 pub fn Accessors.check(a: Accessors, i: u64) -> Found {
     let c = Check { options: a.options.to_owned(), work: a.work }
-    // no more room than its numbers need
-    let block: Vec<f64> = Vec.filled(std.num.min(BLOCK, a.m.accessors[i].count) * 16, 0.0)
+    let block: Vec<f64> = []
     accessor(mut c, a, i, mut block)
     Found { report: std.mem.take(mut c.report), work: a.work - c.work }
 }
@@ -220,7 +219,7 @@ pub fn Accessors.check(a: Accessors, i: u64) -> Found {
 priv fn accessor(mut c: Check, a: Accessors, i: u64, mut block: Vec<f64>) {
     if move reader(a.m, a.f, i, a.new[i]) is .Some(r) {
         if !c.may(r.acc.count) { return }
-        bounds(mut c, a.f, a.m, mut r, item(get(a.d, "accessors"), i), i, mut block)
+        bounds(mut c, a.f, a.m, mut r, if r.acc.low || r.acc.high { item(get(a.d, "accessors"), i) } else { .None }, i, mut block)
         for j in a.jobs[i] {
             if !c.may(r.acc.count) { break }
             r.changes.next = 0
@@ -230,7 +229,7 @@ priv fn accessor(mut c: Check, a: Accessors, i: u64, mut block: Vec<f64>) {
 }
 
 /// each: what `Accessors.check` finds for all of them, in order. With nothing, they are checked here
-priv fn numbers(mut c: Check, d: Option<view std.json.Value>, m: Model, f: Files, each: |Accessors| -> Vec<Found> from {}) {
+priv fn numbers(mut c: Check, d: Option<gltf.JsonValue>, m: Model, f: Files, each: |Accessors| -> Vec<Found> from {}) {
     let new: Vec<Changes> = []
     for i in 0..m.accessors.len() { new.push(changes(mut c, m, f, i)) }
     let jobs: Vec<Vec<u64>> = Vec.filled(m.accessors.len(), [])
@@ -243,7 +242,7 @@ priv fn numbers(mut c: Check, d: Option<view std.json.Value>, m: Model, f: Files
     for x in found { work += std.num.min(x.work, c.work); partial = partial || x.report.partial }
     // if they took more steps than there are left together, it has to end where it would have ended one after the other
     if found.len() != a.len() || partial || work > c.work {
-        let block: Vec<f64> = Vec.filled(BLOCK * 16, 0.0)
+        let block: Vec<f64> = []
         for i in 0..a.len() { accessor(mut c, a, i, mut block) }
     } else { for x in found { c.add(x) } }
     for b in m.bones { bones(mut c, d, m, f, new, b) }
@@ -257,16 +256,23 @@ fn Check.add(mut c: Check, x: Found) {
     for i in x.report.issues { if c.options.max_issues == 0 || c.report.issues.len() < c.options.max_issues { c.report.issues.push(i.clone()) } }
 }
 
+/// Room for the numbers of a block, no more than there are
+priv fn ready(mut block: Vec<f64>, count: u64) { let n = std.num.min(BLOCK, count) * 16; while block.len() < n { block.push(0.0) } }
+
 /// Infinity, NaN, and whether min and max are what they should be
-priv fn bounds(mut c: Check, f: Files, m: Model, mut r: Reader, v: Option<view std.json.Value>, i: u64, mut block: Vec<f64>) {
+priv fn bounds(mut c: Check, f: Files, m: Model, mut r: Reader, v: Option<gltf.JsonValue>, i: u64, mut block: Vec<f64>) {
     let (a, parts) = (r.acc, r.acc.parts)
     let (least, most) = ([0.0f64; 16], [0.0f64; 16])
     let (low, high, under, over) = ([0.0f64; 16], [0.0f64; 16], [0u64; 16], [0u64; 16])
     let float = a.component is .F32
+    let min: Option<gltf.JsonValue> = if a.low { get(v, "min") } else { .None }
+    let max: Option<gltf.JsonValue> = if a.high { get(v, "max") } else { .None }
     for k in 0..parts {
-        if a.low { let x = real_at(get(v, "min"), k); low[k] = if float { x.to_f32().to_f64() } else { x } } else { low[k] = f64.NEG_INFINITY }
-        if a.high { let x = real_at(get(v, "max"), k); high[k] = if float { x.to_f32().to_f64() } else { x } } else { high[k] = f64.INFINITY }
+        if a.low { let x = real_at(min, k); low[k] = if float { x.to_f32().to_f64() } else { x } } else { low[k] = f64.NEG_INFINITY }
+        if a.high { let x = real_at(max, k); high[k] = if float { x.to_f32().to_f64() } else { x } } else { high[k] = f64.INFINITY }
     }
+    if a.sparse is .None { if f.view(m, r.base) is .Some(b) { if settled(b, a, r.stride, low, high) { return } } }
+    ready(mut block, a.count)
     let at = 0u64
     while at < a.count {
         let n = std.num.min(BLOCK, a.count - at)
@@ -298,8 +304,25 @@ priv fn job(mut c: Check, f: Files, m: Model, mut r: Reader, t: Todo, mut block:
     let (before, corners, same) = (0.0f64, [NONE; 3], 0u64)
     // The largest number of a type starts a new strip, so it can't be a vertex
     let end = match a.component { .U8 => 255.0, .U16 => 65535.0, _ => 4294967295.0 }
+    ready(mut block, a.count)
+    let quick = a.sparse is .None && !(t.job is .Turns { cubic: true }) && if t.job is .Indices { .. } { a.component is .U16 | .U32 } else { a.component is .F32 }
+    let plain: Option<[u8]> = if quick { f.view(m, r.base) } else { .None }
     while at < a.count {
         let n = std.num.min(BLOCK, a.count - at)
+        if plain is .Some(b) {
+            let next = right_until(b, a, r.stride, t.job, at, mut same)
+            if next > at {
+                at = next
+                // what the loop below would remember of the numbers before
+                numbers_at(b, a.from + (at - 3) * r.stride, r.stride, 3, a, mut block, 0)
+                before = block[parts * 2]
+                if t.job is .Indices { .. } { for k in 0..3u64 { corners[k] = block[k].to_u64() } }
+                if at == a.count { break }
+            }
+            n = std.num.min(24, a.count - at)
+            // the first time has none before it
+            if at == 0 && t.job == .Times { n = 1 }
+        }
         r.fill(f, m, at, n, mut block)
         if by != 1.0 { for i in 0..n * parts { block[i] = if signed { (block[i] / by).max(-1.0) } else { block[i] / by } } }
         for e in 0..n {
@@ -336,7 +359,7 @@ priv fn job(mut c: Check, f: Files, m: Model, mut r: Reader, t: Todo, mut block:
 }
 
 /// Joints and weights of a primitive, with the skins that its mesh is used with
-priv fn bones(mut c: Check, d: Option<view std.json.Value>, m: Model, f: Files, new: Vec<Changes>, b: Bones) {
+priv fn bones(mut c: Check, d: Option<gltf.JsonValue>, m: Model, f: Files, new: Vec<Changes>, b: Bones) {
     let skins: Vec<u64> = [count(get(item(get(d, "skins"), s), "joints")) for s in m.meshes[b.mesh].skins if count(get(item(get(d, "skins"), s), "joints")) > 0]
     if skins.len() == 0 { return }
     let (joints, weights): (Vec<Reader>, Vec<Reader>) = ([], [])
@@ -359,8 +382,17 @@ priv fn bones(mut c: Check, d: Option<view std.json.Value>, m: Model, f: Files, 
     let base = b.pointer.clone()
     let seen: Vec<f64> = []
     let at = 0u64
+    let plain = sets == 1 && joints[0].acc.sparse is .None && weights[0].acc.sparse is .None
     while at < many {
         let n = std.num.min(BLOCK, many - at)
+        if plain {
+            if f.view(m, joints[0].base) is .Some(jb) { if f.view(m, weights[0].base) is .Some(wb) {
+                let (x, y) = (joints[0].acc, weights[0].acc)
+                while at < many { if !right_vertex(jb, x.from + at * joints[0].stride, x.component, wb, y.from + at * weights[0].stride, y.component, least) { break }; at += 1 }
+            } }
+            if at == many { break }
+            n = std.num.min(8, many - at)
+        }
         for s in 0..sets { joints[s].fill(f, m, at, n, mut js[s]); weights[s].fill(f, m, at, n, mut ws[s]) }
         for e in 0..n {
             let (sum, used) = (0.0f64, 0u64)

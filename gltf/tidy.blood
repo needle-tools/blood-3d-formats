@@ -46,51 +46,115 @@ pub fn Gltf.dedup(mut g: Gltf, allow_unknown: [str]) fails { UnknownExtensions }
     refuse(m, allow_unknown)?
     // what others are made of comes first
     for k in [Kind.Accessor, .Image, .Sampler, .Texture, .Material, .Mesh] {
-        let seen: std.Map<Vec<u8>, u64> = std.Map.new<Vec<u8>, u64>()
-        let into: Vec<u64> = Vec.filled(g.count(k), REMOVED)
+        let n = g.count(k)
+        let into: Vec<u64> = Vec.filled(n, REMOVED)
         let to = Renumbering.of(g)
         let some = false
-        // the numbers in the pointers of animations as they are now
-        let now = References.of(g)
-        if k is .Material | .Mesh | .Texture { see_all(g, mut now, []) }
-        for i in 0..into.len() {
-            if now.pointed.contains((k.at(), i)) { continue }
-            let .Some(text) = g.about(k, i) else { continue }
-            if seen.get_view(text) is .Some(j) { into[i] = j.to_owned(); drop(mut to, k, i); some = true } else { seen.insert(move text, i) }
+        let found = Lookup { all: Vec.with_capacity(n), first: std.Map.with_capacity<u64, u64>(n) }
+        // what the pointers of animations lead to, by the numbers as they are now
+        let fixed: Vec<bool> = Vec.filled(n, false)
+        if m.pointed.len() > 0 && k is .Material | .Mesh | .Texture {
+            let now = References.of(g)
+            see_all(g, mut now, [])
+            for p in now.pointed { if p.0 == k.at() && p.1 < n { fixed[p.1] = true } }
+        }
+        for i in 0..n {
+            if fixed[i] { continue }
+            let same = found.add(mut g, k, i)
+            if same != i { into[i] = same; drop(mut to, k, i); some = true }
         }
         if !some { continue }
         count_again(mut to, k, into)
         let _ = move_all(mut g, to)
     }
 }
-/// Everything that makes a thing what it is. None if it can't be joined with others
-priv fn Gltf.about(g: Gltf, k: Kind, i: u64) -> Option<Vec<u8>> {
-    let o = std.bytes.Bytes.with_capacity(256)
+
+/// What makes a thing what it is: its JSON at `from` in `Lookup.text`, and its data, in `Gltf.bin` or behind the JSON. hash: of all the data once somebody needed it, or 0
+@derive(Copy) priv struct About { thing: u64, from: u64, size: u64, data: u64, data_size: u64, own: bool, hash: u64 = 0, before: u64 = REMOVED }
+/// Different things of a kind. first: the newest one by a hash of its JSON and of some of its data, from which `About.before` leads to the others
+priv struct Lookup { all: Vec<About>, first: std.Map<u64, u64>, text: Out = Out { b: std.bytes.Bytes.new() } }
+
+/// Several numbers at a time. Only for finding things that could be the same
+@overflow(wrap)
+priv fn hash_bytes(b: [u8], start: u64) -> u64 {
+    let K: u64 = 0x9e3779b97f4a7c15
+    let (p, q, r, s) = (start ^ b.len(), start + K, start ^ K, start + 1)
+    let i = 0u64
+    while i + 32 <= b.len() {
+        p = (p ^ std.bytes.load_u64_le(b, i)) * K; p = p ^ p >> 32
+        q = (q ^ std.bytes.load_u64_le(b, i + 8)) * K; q = q ^ q >> 32
+        r = (r ^ std.bytes.load_u64_le(b, i + 16)) * K; r = r ^ r >> 32
+        s = (s ^ std.bytes.load_u64_le(b, i + 24)) * K; s = s ^ s >> 32
+        i += 32
+    }
+    while i + 8 <= b.len() { p = (p ^ std.bytes.load_u64_le(b, i)) * K; p = p ^ p >> 32; i += 8 }
+    while i < b.len() { q = (q ^ b[i].to_u64()) * K; q = q ^ q >> 32; i += 1 }
+    p = (p ^ q) * K; p = p ^ p >> 29
+    r = (r ^ s) * K; r = r ^ r >> 31
+    (p ^ r) * K ^ p >> 32
+}
+priv fn Lookup.data(l: Lookup, g: Gltf, a: About) -> [u8] from { l, g } { if a.own { l.text.b.view_of()[a.data..a.data + a.data_size] } else { g.bin.view_of()[a.data..a.data + a.data_size] } }
+/// The number of a thing that is the same, or `i` if this is the first one
+@overflow(wrap)
+priv fn Lookup.add(mut l: Lookup, mut g: Gltf, k: Kind, i: u64) -> u64 {
+    let a = l.about(mut g, k, i)
+    let key = hash_bytes(l.text.b.view_of()[a.from..a.from + a.size], a.data_size)
+    // a few places of the data tell most things apart
+    if a.data_size >= 8 { let d = l.data(g, a); let step = (d.len() - 8) / 15; for x in 0..16u64 { key = (key ^ std.bytes.load_u64_le(d, x * step)) * 0x9e3779b97f4a7c15; key = key ^ key >> 32 } }
+    if l.first.lookup(key) is .Some(newest) {
+        a.before = newest
+        if a.data_size > 0 { a.hash = hash_bytes(l.data(g, a), 1) | 1 }
+        let x = newest
+        while x != REMOVED {
+            let (at, o) = (x, l.all[x])
+            x = o.before
+            if o.size != a.size || o.data_size != a.data_size { continue }
+            if o.data_size > 0 && o.hash == 0 { o.hash = hash_bytes(l.data(g, o), 1) | 1; l.all[at].hash = o.hash }
+            if o.hash == a.hash && l.text.b.view_of()[o.from..o.from + o.size] == l.text.b.view_of()[a.from..a.from + a.size] && l.data(g, o) == l.data(g, a) { l.text.b.truncate(a.from); return o.thing }
+        }
+    }
+    l.first.insert(key, l.all.len())
+    l.all.push(a)
+    i
+}
+/// Writes everything that makes a thing what it is. Names of materials and meshes count, those of others don't
+priv fn Lookup.about(mut l: Lookup, mut g: Gltf, k: Kind, i: u64) -> About {
+    let r = About { thing: i, from: l.text.b.len(), size: 0, data: 0, data_size: 0, own: false }
     match k {
         // The bytes count, not where they are. A view that both would share could need a stride, so views aren't joined themselves. Data that nothing refers to isn't written
         .Accessor => {
-            let a = g.accessors[i].clone()
-            a.name = ""
-            let mine = g.accessor_bytes(AccessorId { at: i })
-            if mine is .Some(_) { if a.buffer_view is .Some(v) { let t = g.buffer_views[v.at].target; if t is .Some(x) { o.push_u64(x.number()) } }; a.buffer_view = .None; a.byte_offset = 0; a.sparse = .None }
-            put_accessor(mut o, a)
-            if mine is .Some(d) { o.push_bytes(d) }
+            let where_ = g.accessor_range(AccessorId { at: i })
+            let mine: Option<Vec<u8>> = if where_ is .Some(_) { .None } else { g.accessor_bytes(AccessorId { at: i }) }
+            let (name, from, start, sparse) = (std.mem.take(mut g.accessors[i].name), g.accessors[i].buffer_view, g.accessors[i].byte_offset, g.accessors[i].sparse.clone())
+            if where_ is .Some(_) || mine is .Some(_) {
+                if from is .Some(v) { if g.buffer_views[v.at].target is .Some(t) { l.text.b.push_u64(t.number()) } }
+                g.accessors[i].buffer_view = .None
+                g.accessors[i].byte_offset = 0
+                g.accessors[i].sparse = .None
+            }
+            put_accessor(mut l.text, g.accessors[i])
+            g.accessors[i].name = move name
+            g.accessors[i].buffer_view = from
+            g.accessors[i].byte_offset = start
+            g.accessors[i].sparse = move sparse
+            r.size = l.text.b.len() - r.from
+            if where_ is .Some(w) { r.data = w.0; r.data_size = w.1 }
+            if mine is .Some(d) { r.own = true; r.data = l.text.b.len(); r.data_size = d.len(); l.text.b.push_bytes(d) }
         }
         .Image => {
-            let x = g.images[i].clone()
-            x.name = ""
-            let mine = match x.buffer_view { .Some(v) => g.buffer_view_bytes(v), .None => Option<[u8]>.None }
-            if mine is .Some(_) { x.buffer_view = .None }
-            put_image(mut o, x)
-            if mine is .Some(d) { o.push_bytes(d) }
+            let (name, from) = (std.mem.take(mut g.images[i].name), g.images[i].buffer_view)
+            if from is .Some(v) { if g.buffer_view_bytes(v) is .Some(d) { r.data = g.buffer_views[v.at].byte_offset; r.data_size = d.len(); g.images[i].buffer_view = .None } }
+            put_image(mut l.text, g.images[i])
+            g.images[i].name = move name
+            g.images[i].buffer_view = from
         }
-        .Sampler => { let x = g.samplers[i].clone(); x.name = ""; put_sampler(mut o, x) }
-        .Texture => { let x = g.textures[i].clone(); x.name = ""; put_texture(mut o, x) }
-        .Material => put_material(mut o, g.materials[i])
-        .Mesh => put_mesh(mut o, g.meshes[i])
-        _ => { return .None }
+        .Sampler => { let name = std.mem.take(mut g.samplers[i].name); put_sampler(mut l.text, g.samplers[i]); g.samplers[i].name = move name }
+        .Texture => { let name = std.mem.take(mut g.textures[i].name); put_texture(mut l.text, g.textures[i]); g.textures[i].name = move name }
+        .Material => put_material(mut l.text, g.materials[i])
+        _ => put_mesh(mut l.text, g.meshes[i])
     }
-    .Some(std.bytes.Bytes.into_vec(move o))
+    if r.size == 0 { r.size = l.text.b.len() - r.from }
+    r
 }
 
 /// Removes keyframes that interpolation gives anyway, within `tolerance`

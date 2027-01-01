@@ -83,7 +83,7 @@ priv fn image(mut c: Check, b: [u8], at: str, key: str, said: str) -> str {
 }
 
 /// Whether textures use images of the right kind
-priv fn pictures(mut c: Check, d: Option<view std.json.Value>, kinds: Vec<str>) {
+priv fn pictures(mut c: Check, d: Option<gltf.JsonValue>, kinds: Vec<str>) {
     let all = get(d, "textures")
     for i in 0..count(all) {
         let v = item(all, i)

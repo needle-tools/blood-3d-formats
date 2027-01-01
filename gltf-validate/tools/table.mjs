@@ -1,6 +1,6 @@
 // Makes table.blood, all that the JSON schemas say about types, keys and limits: node gltf-validate/tools/table.mjs <checkout of https://github.com/KhronosGroup/glTF> [file]
 import {writeFileSync} from 'node:fs'
-import {types} from '../../gltf/tools/schemas.mjs'
+import {types, keyHash} from '../../gltf/tools/schemas.mjs'
 if (!process.argv[2]) { console.error('node gltf-validate/tools/table.mjs <checkout of https://github.com/KhronosGroup/glTF> [file]'); process.exit(2) }
 const m = types(process.argv[2]), q = JSON.stringify, typeAt = new Map(m.types.map((t, i) => [t.name, i])), kindAt = new Map(m.lists.map((l, i) => [l[0], i]))
 const shapes = [], known = new Map(), words = [], numbers = [], rules = [], MOST = Number.MAX_VALUE, f64 = x => Number.isInteger(x) && Math.abs(x) < 1e15 ? x + '.0' : String(x).replace('e+', 'e')
@@ -29,17 +29,19 @@ const shape = v => {
 }
 const fields = [], places = [], kinds = []
 for (const [i, t] of m.types.entries()) {
-  const from = fields.length, at = places.length
+  const from = fields.length, at = places.length, first = rules.length
   for (const f of t.fields) fields.push(`Field { key: ${q(f.key)}, shape: ${shape(f.value)}, need: ${f.required} }`)
   for (const e of t.extensions) places.push(`Place { name: ${q(e.ext)}, kind: ${typeAt.get(e.type)} }`)
-  kinds.push(`Kind { name: ${q(t.name)}, from: ${from}, to: ${fields.length}, place: ${at}, places: ${places.length} }`)
-  const add = (how, a, b) => rules.push(`Rule { kind: ${i}, how: Law.${how}, a: ${q(a)}, b: ${q(b)} }`), r = t.rules
+  const bit = k => { const n = t.fields.findIndex(f => f.key === k); return n < 0 ? 0 : 2 ** n }
+  const add = (how, a, b) => rules.push(`Rule { how: Law.${how}, a: ${q(a)}, b: ${q(b)}, first: ${bit(a)}, second: ${bit(b)} }`), r = t.rules
   
   // Without scenes, `scene` is a reference to nothing already
   for (const [a, all] of Object.entries(r.dependentRequired ?? r.dependencies ?? {})) for (const b of all) if (a !== 'scene') add('Needs', a, b)
   if (t.name === 'Gltf') add('Needs', 'extensionsRequired', 'extensionsUsed')
   for (const [how, l] of [['One', r.oneOf], ['Some', r.anyOf]]) if (l) { if (l.length !== 2) throw Error(t.name); add(how, l[0].required[0], l[1].required[0]) }
   for (const x of r.not ? r.not.anyOf ?? [r.not] : []) add('NotBoth', ...x.required)
+  const needed = t.fields.reduce((n, f, k) => f.required ? n + 2 ** k : n, 0)
+  kinds.push(`Kind { name: ${q(t.name)}, from: ${from}, to: ${fields.length}, place: ${at}, places: ${places.length}, rule: ${first}, rules: ${rules.length}, needed: ${needed} }`)
 }
 const list = (name, type, all) => [`const ${name}: [${type}; ${all.length}] = [`, ...all.map(x => '    ' + x + ','), ']'], flat = (name, type, all, put) => {
   const at = [0]; for (const l of all) at.push(at.at(-1) + l.length)
@@ -49,9 +51,9 @@ const out = ['// Made by gltf-validate/tools/table.mjs from the JSON schemas of 
   '@derive(Copy, Eq) priv enum Is { Bool, Number, Int, Text, Id, Local, Object, Any, AnyList, Map, List }', '@derive(Copy, Eq) priv enum Form { Any, Version, Uri, Pointer }',
   '/// of: a type for objects, a shape for what lists and maps have, a kind for ids, a list of choices for text and whole numbers', `@derive(Copy) priv struct Shape { is: Is, of: u64 = NONE, low: f64 = -${MOST}, high: f64 = ${MOST}, above: bool = false, below: bool = false, step: u64 = 0, least: u64 = 0, most: u64 = 0, unique: bool = false, form: Form = Form.Any }`.replaceAll('e+', 'e'),
   'priv struct Field { key: str, shape: u64, need: bool }', 'priv struct Place { name: str, kind: u64 }',
-  '/// Where the fields and the extensions of a type are', 'priv struct Kind { name: str, from: u64, to: u64, place: u64, places: u64 }',
-  '@derive(Copy, Eq) priv enum Law { Needs, One, Some, NotBoth }', 'priv struct Rule { kind: u64, how: Law, a: str, b: str }', '',
+  '/// Where the fields, the extensions and the rules of a type are. needed: a bit for each field that has to be there', 'priv struct Kind { name: str, from: u64, to: u64, place: u64, places: u64, rule: u64, rules: u64, needed: u64 }',
+  '@derive(Copy, Eq) priv enum Law { Needs, One, Some, NotBoth }', '/// first, second: the bits of a and b, as in `Kind.needed`', 'priv struct Rule { how: Law, a: str, b: str, first: u64, second: u64 }', '',
   ...m.types.filter(t => /^(Gltf|Material|TextureInfo|NormalTextureInfo|OcclusionTextureInfo|ExtMeshGpuInstancing|KhrAnimationPointer|BufferView|Accessor)$/.test(t.name)).map(t => `const ${t.name.replace(/(?<=[a-z])[A-Z]/g, '_$&').toUpperCase()}: u64 = ${typeAt.get(t.name)}`),
-  ...list('KINDS', 'Kind', kinds), ...list('FIELDS', 'Field', fields), ...list('PLACES', 'Place', places), ...list('SHAPES', 'Shape', shapes), ...list('RULES', 'Rule', rules), ...flat('WORDS', 'str', words, q), ...flat('NUMBERS', 'u64', numbers, String)]
+  ...list('KINDS', 'Kind', kinds), ...list('FIELDS', 'Field', fields), '/// `gltf.json_key_hash` of the fields', `const HASHES: [u64; ${fields.length}] = [${m.types.flatMap(t => t.fields.map(f => keyHash(f.key))).join(', ')}]`, ...['extensions', 'extras', 'bufferView', 'byteOffset', 'componentType', 'count', 'normalized', 'type', 'sparse', 'buffer', 'byteLength', 'byteStride', 'target'].map(k => `const ${k.replace(/[A-Z]/g, "_$&").toUpperCase()}_HASH: u64 = ${keyHash(k)}`), '/// The extension with the list of each kind in `gltf.KINDS`, or nothing, and the name of the list', `const LISTS: [(str, str); ${m.lists.length}] = [${m.lists.map(l => `(${q(l[2] ?? '')}, ${q(l[1])})`).join(', ')}]`, ...list('PLACES', 'Place', places), ...list('SHAPES', 'Shape', shapes), ...list('RULES', 'Rule', rules), ...flat('WORDS', 'str', words, q), ...flat('NUMBERS', 'u64', numbers, String)]
 writeFileSync(process.argv[3] ?? new URL('../table.blood', import.meta.url), out.join('\n') + '\n')
 console.log(`${kinds.length} types, ${fields.length} keys, ${places.length} places for extensions, ${rules.length} rules`)

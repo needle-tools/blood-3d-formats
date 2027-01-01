@@ -1,0 +1,232 @@
+namespace gltf_validate
+
+// Quick looks at the numbers of accessors. They find out that nothing is wrong, several numbers at a time. Whatever isn't clear is left to data.blood, which reads one number after the other and has the messages
+
+/// Whether an f32 is neither infinite nor NaN, without its sign
+const FINITE: u32 = 0x7f800000
+
+/// Whether all of these f32 are finite
+@overflow(wrap)
+priv fn all_finite(b: [u8]) -> bool {
+    let (i, top, sign) = (0u64, std.simd.u32x4.splat(0), std.simd.u32x4.splat(0x7fffffff))
+    while i + 16 <= b.len() { top = std.simd.u32x4.max(top, std.simd.u32x4.load(b, i) & sign); i += 16 }
+    if std.simd.u32x4.reduce_max(top) >= FINITE { return false }
+    while i + 4 <= b.len() { if std.bytes.load_u32_le(b, i) & 0x7fffffff >= FINITE { return false }; i += 4 }
+    true
+}
+/// The smallest and the largest of each number that an element has
+struct Extent { least: [f64; 4] = [f64.INFINITY; 4], most: [f64; 4] = [f64.NEG_INFINITY; 4] }
+@inline priv fn Extent.add(mut e: Extent, k: u64, low: f64, high: f64) { if low < e.least[k] { e.least[k] = low }; if high > e.most[k] { e.most[k] = high } }
+
+/// How many vectors it takes until elements begin at the start of one again: 1 or 3. 0 if it's more, then one vector is one element
+@inline priv fn period(stride: u64) -> u64 { if 16 % stride == 0 { 1 } else if 48 % stride == 0 { 3 } else { 0 } }
+
+/// Whether nothing is wrong with the numbers of an accessor, and its min and max are right. low, high: what min and max say
+@overflow(wrap)
+priv fn settled(b: [u8], a: Acc, stride: u64, low: [f64; 16], high: [f64; 16]) -> bool {
+    let (float, size, parts) = (a.component is .F32, a.component.byte_len(), a.parts)
+    if !a.low && !a.high {
+        if !float { return true }
+        if stride == parts * 4 { return all_finite(b[a.from..a.from + a.count * stride]) }
+    }
+    if parts > 4 || a.columns > 1 || stride == 0 { return false }
+    let e = Extent {}
+    let (every, end) = (period(stride), a.from + (a.count - 1) * stride + parts * size)
+    let step = if every == 0 { stride } else { every * 16 }
+    // How many bytes are in vectors. The rest comes one by one
+    let room = if every == 0 { 16u64 } else { step }
+    let turns = if end - a.from >= room { (end - a.from - room) / step + 1 } else { 0 }
+    let ok = match a.component {
+        .F32 => floats(b, a.from, turns, step, every, stride / 4, parts, mut e)
+        .U16 | .I16 => { halves(b, a.from, turns, step, every, stride, parts, if a.component is .U16 { -32768i16 } else { 0 }, mut e); true }
+        .U8 | .I8 => { octets(b, a.from, turns, step, every, stride, parts, if a.component is .I8 { 128u8 } else { 0 }, mut e); true }
+        .U32 => { words32(b, a.from, turns, step, every, stride, parts, mut e); true }
+        _ => false
+    }
+    if !ok { return false }
+    for i in turns * step / stride..a.count { for k in 0..parts {
+        let p = a.from + i * stride + k * size
+        let x = match a.component {
+            .F32 => f32.from_bits(std.bytes.load_u32_le(b, p)).to_f64()
+            .U8 => b[p].to_f64()
+            .I8 => ((b[p].to_i32() ^ 128) - 128).to_f64()
+            .U16 => std.bytes.load_u16_le(b, p).to_f64()
+            .I16 => ((std.bytes.load_u16_le(b, p).to_i32() ^ 32768) - 32768).to_f64()
+            _ => std.bytes.load_u32_le(b, p).to_f64()
+        }
+        if float && !(x.abs() < f64.INFINITY) { return false }
+        e.add(k, x, x)
+    } }
+    for k in 0..parts { if a.low && e.least[k] != low[k] || a.high && e.most[k] != high[k] { return false } }
+    true
+}
+@overflow(wrap)
+priv fn floats(b: [u8], from: u64, turns: u64, step: u64, every: u64, wide: u64, parts: u64, mut e: Extent) -> bool {
+    if turns == 0 { return true }
+    let (l0, h0) = (std.simd.f32x4.load(b, from), std.simd.f32x4.load(b, from))
+    let (l1, h1, l2, h2) = (l0, l0, l0, l0)
+    let (t0, sign) = (std.simd.u32x4.splat(0), std.simd.u32x4.splat(0x7fffffff))
+    let (t1, t2) = (t0, t0)
+    let p = from
+    if every == 3 {
+        l1 = std.simd.f32x4.load(b, from + 16); h1 = l1
+        l2 = std.simd.f32x4.load(b, from + 32); h2 = l2
+        for _i in 0..turns {
+            let (x, y, z) = (std.simd.f32x4.load(b, p), std.simd.f32x4.load(b, p + 16), std.simd.f32x4.load(b, p + 32))
+            l0 = std.simd.f32x4.min(l0, x); h0 = std.simd.f32x4.max(h0, x)
+            l1 = std.simd.f32x4.min(l1, y); h1 = std.simd.f32x4.max(h1, y)
+            l2 = std.simd.f32x4.min(l2, z); h2 = std.simd.f32x4.max(h2, z)
+            t0 = std.simd.u32x4.max(t0, std.simd.u32x4.load(b, p) & sign)
+            t1 = std.simd.u32x4.max(t1, std.simd.u32x4.load(b, p + 16) & sign)
+            t2 = std.simd.u32x4.max(t2, std.simd.u32x4.load(b, p + 32) & sign)
+            p += 48
+        }
+    } else {
+        for _i in 0..turns {
+            let x = std.simd.f32x4.load(b, p)
+            l0 = std.simd.f32x4.min(l0, x); h0 = std.simd.f32x4.max(h0, x)
+            t0 = std.simd.u32x4.max(t0, std.simd.u32x4.load(b, p) & sign)
+            p += step
+        }
+    }
+    let (low, high, top) = ([l0.to_array(), l1.to_array(), l2.to_array()], [h0.to_array(), h1.to_array(), h2.to_array()], [t0.to_array(), t1.to_array(), t2.to_array()])
+    for i in 0..(if every == 3 { 12u64 } else { 4 }) {
+        // the rest is padding, or belongs to something else
+        let k = if every == 0 { i } else { i % wide }
+        if k >= parts { continue }
+        if top[i / 4][i % 4] >= FINITE { return false }
+        e.add(k, low[i / 4][i % 4].to_f64(), high[i / 4][i % 4].to_f64())
+    }
+    true
+}
+/// flip: the bit that makes unsigned numbers compare like signed ones
+@overflow(wrap)
+priv fn halves(b: [u8], from: u64, turns: u64, step: u64, every: u64, stride: u64, parts: u64, flip: i16, mut e: Extent) {
+    if turns == 0 { return }
+    let f = std.simd.i16x8.splat(flip)
+    for v in 0..std.num.max(every, 1) {
+        let p = from + v * 16
+        let l = std.simd.i16x8.load(b, p) ^ f
+        let h = l
+        for _i in 0..turns { let x = std.simd.i16x8.load(b, p) ^ f; l = std.simd.i16x8.min(l, x); h = std.simd.i16x8.max(h, x); p += step }
+        let (low, high) = (l.to_array(), h.to_array())
+        for i in 0..8u64 { let k = if every == 0 { i } else { (v * 8 + i) % (stride / 2) }; if k < parts { e.add(k, low[i].to_f64() - flip.to_f64(), high[i].to_f64() - flip.to_f64()) } }
+    }
+}
+/// flip: the other way around, for signed ones
+@overflow(wrap)
+priv fn octets(b: [u8], from: u64, turns: u64, step: u64, every: u64, stride: u64, parts: u64, flip: u8, mut e: Extent) {
+    if turns == 0 { return }
+    let f = std.simd.u8x16.splat(flip)
+    for v in 0..std.num.max(every, 1) {
+        let p = from + v * 16
+        let l = std.simd.u8x16.load(b, p) ^ f
+        let h = l
+        for _i in 0..turns { let x = std.simd.u8x16.load(b, p) ^ f; l = std.simd.u8x16.min(l, x); h = std.simd.u8x16.max(h, x); p += step }
+        let (low, high) = (l.to_array(), h.to_array())
+        for i in 0..16u64 { let k = if every == 0 { i } else { (v * 16 + i) % stride }; if k < parts { e.add(k, low[i].to_f64() - flip.to_f64(), high[i].to_f64() - flip.to_f64()) } }
+    }
+}
+@overflow(wrap)
+priv fn words32(b: [u8], from: u64, turns: u64, step: u64, every: u64, stride: u64, parts: u64, mut e: Extent) {
+    if turns == 0 { return }
+    for v in 0..std.num.max(every, 1) {
+        let p = from + v * 16
+        let l = std.simd.u32x4.load(b, p)
+        let h = l
+        for _i in 0..turns { let x = std.simd.u32x4.load(b, p); l = std.simd.u32x4.min(l, x); h = std.simd.u32x4.max(h, x); p += step }
+        let (low, high) = (l.to_array(), h.to_array())
+        for i in 0..4u64 { let k = if every == 0 { i } else { (v * 4 + i) % (stride / 4) }; if k < parts { e.add(k, low[i].to_f64(), high[i].to_f64()) } }
+    }
+}
+
+@inline(always) priv fn real_in(b: [u8], p: u64) -> f32 { f32.from_bits(std.bytes.load_u32_le(b, p)) }
+
+/// From element `at` on, up to which one everything is right for a job. same: triangles that use a vertex twice, which are counted
+@overflow(wrap)
+priv fn right_until(b: [u8], a: Acc, stride: u64, job: Job, at: u64, mut same: u64) -> u64 {
+    let (n, start) = (a.count, a.from)
+    match job {
+        .Indices { vertices, triangles, .. } => {
+            let size = a.component.byte_len()
+            if stride != size || triangles && at % 3 != 0 { return at }
+            match a.component {
+                .U16 => right_u16(b, start, at, n, std.num.min(vertices, 0xffff), triangles, mut same)
+                .U32 => right_u32(b, start, at, n, std.num.min(vertices, 0xffffffff), triangles, mut same)
+                _ => at
+            }
+        }
+        _ if !(a.component is .F32) => at
+        // The limits are a little narrower than in data.blood, as this counts with less precision
+        .Unit => right_blocks(at, n) { i => let p = start + i * stride; let (x, y, z) = (real_in(b, p), real_in(b, p + 4), real_in(b, p + 8)); let s = x * x + y * y + z * z; s > 0.9868f32 && s < 1.0134f32 }
+        .Tangent => right_blocks(at, n) { i => let p = start + i * stride; let (x, y, z) = (real_in(b, p), real_in(b, p + 4), real_in(b, p + 8)); let s = x * x + y * y + z * z; s > 0.9868f32 && s < 1.0134f32 && std.bytes.load_u32_le(b, p + 12) & 0x7fffffff == 0x3f800000 }
+        .Turns { cubic } => if cubic { at } else { right_blocks(at, n) { i => let p = start + i * stride; let (x, y, z, w) = (real_in(b, p), real_in(b, p + 4), real_in(b, p + 8), real_in(b, p + 12)); let s = x * x + y * y + z * z + w * w; s > 0.9849f32 && s < 1.0152f32 } }
+        .Color => { let wide = a.parts == 4; right_blocks(at, n) { i => let p = start + i * stride; let (x, y, z, w) = (real_in(b, p), real_in(b, p + 4), real_in(b, p + 8), if wide { real_in(b, p + 12) } else { 0.0f32 }); x >= 0.0f32 && x <= 1.0f32 && y >= 0.0f32 && y <= 1.0f32 && z >= 0.0f32 && z <= 1.0f32 && w >= 0.0f32 && w <= 1.0f32 } }
+        .Times => if at == 0 { at } else { right_blocks(at, n) { i => let p = start + i * stride; let x = real_in(b, p); x >= 0.0f32 && real_in(b, p - stride) < x } }
+        .Matrices => right_blocks(at, n) { i => let p = start + i * stride; (std.bytes.load_u32_le(b, p + 12) | std.bytes.load_u32_le(b, p + 28) | std.bytes.load_u32_le(b, p + 44)) & 0x7fffffff == 0 && std.bytes.load_u32_le(b, p + 60) == 0x3f800000 }
+    }
+}
+/// Goes on in steps of 16 as long as all of them are fine
+@inline(always) @overflow(wrap)
+priv fn right_blocks(at: u64, n: u64, fine: |u64| -> bool) -> u64 {
+    let i = at
+    while i + 16 <= n { let bad = 0u64; for k in 0..16u64 { bad = bad | if fine(i + k) { 0 } else { 1 } }; if bad != 0 { return i }; i += 16 }
+    i
+}
+/// Compares each index with the next two, for 8 triangles at a time
+@overflow(wrap)
+priv fn right_u16(b: [u8], start: u64, at: u64, n: u64, limit: u64, triangles: bool, mut same: u64) -> u64 {
+    let i = at
+    let most = std.simd.i16x8.splat((limit.to_i32() - 32768).to_i16())
+    let sign = std.simd.i16x8.splat(-32768)
+    // Which indices are the first, the second and the third of a triangle
+    let o = std.simd.i16x8.splat(0)
+    let (f0, f1, f2) = (std.simd.i16x8.from_array([1, 0, 0, 1, 0, 0, 1, 0]) != o, std.simd.i16x8.from_array([0, 1, 0, 0, 1, 0, 0, 1]) != o, std.simd.i16x8.from_array([0, 0, 1, 0, 0, 1, 0, 0]) != o)
+    while i + 26 <= n {
+        let p = start + i * 2
+        let (x, y, z) = (std.simd.i16x8.load(b, p), std.simd.i16x8.load(b, p + 16), std.simd.i16x8.load(b, p + 32))
+        if (((x ^ sign) >= most) | ((y ^ sign) >= most) | ((z ^ sign) >= most)).any() { return i }
+        if triangles {
+            let (x1, y1, z1) = (x == std.simd.i16x8.load(b, p + 2), y == std.simd.i16x8.load(b, p + 18), z == std.simd.i16x8.load(b, p + 34))
+            let (x2, y2, z2) = (x == std.simd.i16x8.load(b, p + 4), y == std.simd.i16x8.load(b, p + 20), z == std.simd.i16x8.load(b, p + 36))
+            let hit = x1 & (f0 | f1) | x2 & f0 | y1 & (f1 | f2) | y2 & f1 | z1 & (f2 | f0) | z2 & f2
+            if hit.any() { for t in 0..8u64 { let q = p + t * 6; let (u, v, w) = (std.bytes.load_u16_le(b, q), std.bytes.load_u16_le(b, q + 2), std.bytes.load_u16_le(b, q + 4)); if u == v || v == w || u == w { same += 1 } } }
+        }
+        i += 24
+    }
+    i
+}
+@overflow(wrap)
+priv fn right_u32(b: [u8], start: u64, at: u64, n: u64, limit: u64, triangles: bool, mut same: u64) -> u64 {
+    let i = at
+    let most = std.simd.u32x4.splat(limit.to_u32())
+    let o = std.simd.u32x4.splat(0)
+    let (f0, f1, f2) = (std.simd.u32x4.from_array([1, 0, 0, 1]) != o, std.simd.u32x4.from_array([0, 1, 0, 0]) != o, std.simd.u32x4.from_array([0, 0, 1, 0]) != o)
+    while i + 14 <= n {
+        let p = start + i * 4
+        let (x, y, z) = (std.simd.u32x4.load(b, p), std.simd.u32x4.load(b, p + 16), std.simd.u32x4.load(b, p + 32))
+        if ((x >= most) | (y >= most) | (z >= most)).any() { return i }
+        if triangles {
+            let (x1, y1, z1) = (x == std.simd.u32x4.load(b, p + 4), y == std.simd.u32x4.load(b, p + 20), z == std.simd.u32x4.load(b, p + 36))
+            let (x2, y2, z2) = (x == std.simd.u32x4.load(b, p + 8), y == std.simd.u32x4.load(b, p + 24), z == std.simd.u32x4.load(b, p + 40))
+            let hit = x1 & (f0 | f1) | x2 & f0 | y1 & (f2 | f0) | y2 & f2 | z1 & (f1 | f2) | z2 & f1
+            if hit.any() { for t in 0..4u64 { let q = p + t * 12; let (u, v, w) = (std.bytes.load_u32_le(b, q), std.bytes.load_u32_le(b, q + 4), std.bytes.load_u32_le(b, q + 8)); if u == v || v == w || u == w { same += 1 } } }
+        }
+        i += 12
+    }
+    i
+}
+
+/// Whether nothing is wrong with the four joints and weights of a vertex. least: the joints of the smallest skin
+@inline @overflow(wrap)
+priv fn right_vertex(j: [u8], jp: u64, joint: gltf.ComponentType, w: [u8], wp: u64, weight: gltf.ComponentType, least: u64) -> bool {
+    let (js, ws, used, sum) = ([0u64; 4], [0.0f64; 4], 0u64, 0.0f64)
+    for k in 0..4u64 {
+        js[k] = if joint is .U8 { j[jp + k].to_u64() } else { std.bytes.load_u16_le(j, jp + k * 2).to_u64() }
+        ws[k] = match weight { .U8 => w[wp + k].to_f64() / 255.0, .U16 => std.bytes.load_u16_le(w, wp + k * 2).to_f64() / 65535.0, _ => real_in(w, wp + k * 4).to_f64() }
+        if js[k] >= least { return false }
+        if ws[k] > 0.0 { sum = sum + ws[k]; used += 1; for i in 0..k { if js[i] == js[k] && ws[i] > 0.0 { return false } } }
+        else if !(ws[k] == 0.0) || js[k] != 0 { return false }
+    }
+    (sum - 1.0).abs() <= 0.0000002 * used.to_f64()
+}

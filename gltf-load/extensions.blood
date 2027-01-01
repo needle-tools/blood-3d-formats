@@ -15,7 +15,7 @@ pub struct Extension {
     /// Whether numbers and textures take the place of pbrMetallicRoughness
     replaces_metallic_roughness: bool = false,
     /// Comes before numbers and textures, and says whether those count
-    material: Option<fn(mut Builder, std.json.Value, mut [u32; 256], u64) -> MaterialValues> = .None,
+    material: Option<fn(mut Builder, gltf.JsonValue, mut [u32; 256], u64) -> MaterialValues> = .None,
     /// Set in word 12 of a material that has it
     flags: u32 = 0,
     numbers: Vec<MaterialNumber> = [],
@@ -23,23 +23,23 @@ pub struct Extension {
     /// Its `source` is the image of a texture
     texture_source: bool = false,
     /// Moves a texture on a surface
-    texture_transform: Option<fn(std.json.Value, mut TextureTransform)> = .None,
+    texture_transform: Option<fn(gltf.JsonValue, mut TextureTransform)> = .None,
     /// Each node of the scene that has it. The numbers are the node and its matrix
-    node: Option<fn(mut Builder, std.json.Value, std.json.Value, PlacedNode)> = .None,
+    node: Option<fn(mut Builder, gltf.JsonValue, gltf.JsonValue, PlacedNode)> = .None,
     /// Its `attributes` say where the instances of a node are
     instances: bool = false,
     /// A part of a mesh, shown by node `index`
-    primitive: Option<fn(mut Builder, std.json.Value, std.json.Value, std.json.Value, u64) -> PrimitiveHandling> = .None,
+    primitive: Option<fn(mut Builder, gltf.JsonValue, gltf.JsonValue, gltf.JsonValue, u64) -> PrimitiveHandling> = .None,
     /// The material of a part, given the variant that somebody wants. NONE: it needs none
-    primitive_material: Option<fn(std.json.Value, std.json.Value, Option<u64>) -> Option<u64>> = .None,
+    primitive_material: Option<fn(gltf.JsonValue, gltf.JsonValue, Option<u64>) -> Option<u64>> = .None,
     /// Replaces meshes and textures later, so the GPU scene says which ones of the file its parts are. Only for files that name it in extensionsUsed
     keeps_source_indices: bool = false,
     /// What the file has for itself, once everything else is there
-    finish: Option<fn(mut Builder, std.json.Value, std.json.Value)> = .None,
+    finish: Option<fn(mut Builder, gltf.JsonValue, gltf.JsonValue)> = .None,
     /// Where the values of an animation go, from what its target has
-    target: Option<fn(mut Builder, [Extension], std.json.Value, std.json.Value) -> Option<Goal>> = .None,
+    target: Option<fn(mut Builder, [Extension], gltf.JsonValue, gltf.JsonValue) -> Option<Goal>> = .None,
     /// The same for a pointer to one of its properties, if those aren't in `numbers`
-    pointer: Option<fn(mut Builder, [Extension], std.json.Value, str) -> Option<Goal>> = .None
+    pointer: Option<fn(mut Builder, [Extension], gltf.JsonValue, str) -> Option<Goal>> = .None
 }
 /// Read: the numbers and textures of the extension go into the material. Ignore: they don't
 @derive(Copy, Eq)
@@ -109,17 +109,17 @@ priv fn with_known(more: Vec<Extension>) -> Vec<Extension> {
 priv fn no_more() -> Vec<Extension> { [] }
 
 /// The JSON of this extension in a glTF object
-pub fn Extension.of(x: Extension, v: std.json.Value) -> Option<view std.json.Value> from { v } { match v.get_view("extensions") { .Some(e) => e.get_view(x.name), .None => .None } }
+pub fn Extension.of(x: Extension, v: gltf.JsonValue) -> Option<gltf.JsonValue> from { v } { v.extension(x.name) }
 
 // ---- materials
 
 /// A number of a material that is above zero, or that a clip changes. Without that, most extensions do nothing
-fn Builder.on(b: Builder, e: std.json.Value, key: str, word: u64) -> bool { json_f32(e, key, 0.0) > 0.0 || Motion.live(b.motion, AS_IS, word) }
+fn Builder.on(b: Builder, e: gltf.JsonValue, key: str, word: u64) -> bool { json_f32(e, key, 0.0) > 0.0 || Motion.live(b.motion, AS_IS, word) }
 
 /// Reads what the extensions of a material say
 @overflow(wrap)
-fn Builder.extend(mut b: Builder, all: [Extension], doc: std.json.Value, v: std.json.Value, mut m: [u32; 256], at: u64) {
-    if v.get_view("extensions") is .None { return }
+fn Builder.extend(mut b: Builder, all: [Extension], doc: gltf.JsonValue, v: gltf.JsonValue, mut m: [u32; 256], at: u64) {
+    if v.get("extensions") is .None { return }
     for x in all {
         if x.flags == 0 && x.material is .None && x.numbers.len() == 0 && x.textures.len() == 0 || x.replaces_metallic_roughness { continue }
         let .Some(e) = x.of(v) else { continue }
@@ -128,13 +128,13 @@ fn Builder.extend(mut b: Builder, all: [Extension], doc: std.json.Value, v: std.
     }
 }
 /// The same for one that takes the place of pbrMetallicRoughness. False: there is none. alpha: whether that of the base colour is read
-fn Builder.other_base(mut b: Builder, all: [Extension], doc: std.json.Value, v: std.json.Value, mut m: [u32; 256], alpha: bool) -> bool {
-    if v.get_view("extensions") is .None { return false }
+fn Builder.other_base(mut b: Builder, all: [Extension], doc: gltf.JsonValue, v: gltf.JsonValue, mut m: [u32; 256], alpha: bool) -> bool {
+    if v.get("extensions") is .None { return false }
     for x in all { if x.replaces_metallic_roughness { if x.of(v) is .Some(e) { m[8] = 0; b.take(all, doc, x, e, mut m, alpha); return true } } }
     false
 }
 /// Flags, numbers and textures as an extension lists them
-fn Builder.take(mut b: Builder, all: [Extension], doc: std.json.Value, x: Extension, e: std.json.Value, mut m: [u32; 256], alpha: bool) {
+fn Builder.take(mut b: Builder, all: [Extension], doc: gltf.JsonValue, x: Extension, e: gltf.JsonValue, mut m: [u32; 256], alpha: bool) {
     m[12] |= x.flags
     for n in x.numbers { if n.count == 1 { m[n.word] = bits(json_f32(e, n.key, n.default)) } else { for k in 0..n.count { m[n.word + k] = bits(json_f32_at(e, n.key, k, n.default)) } } }
     for t in x.textures { if b.texture(all, doc, e, t.key, t.slot, mut m, t.alpha || alpha && t.slot == 0) is .Some(i) { if t.scale != 0 { m[t.scale] = bits(json_f32(i, "scale", 1.0)) } } }
@@ -143,39 +143,39 @@ fn Builder.take(mut b: Builder, all: [Extension], doc: std.json.Value, x: Extens
 /// A material with a shader of its own: `shader` says which one, from 1 on, `numbers` is what it reads. texture0 and texture4 are colours, the others data. A texture with `exact` keeps its numbers, without compression.
 /// across: how many times a texture goes over the object, for NEEDLE_progressive. With atlases that's how many pictures it has in a row
 pub const SHADER_EXTENSION: str = "effect_shader"
-priv fn look(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> MaterialValues {
+priv fn look(mut b: Builder, e: gltf.JsonValue, mut m: [u32; 256], at: u64) -> MaterialValues {
     let which = json_f32(e, "shader", 0.0)
     if !(which >= 1.0 && which < 65536.0) { return .Ignore }
     m[SHADER_OFFSET] = which.to_u32()
     m[SHADER_OFFSET + 1] = b.numbers.len().to_u32()
-    if e.get_view("numbers") is .Some(l) { for i in 0..l.len() { b.numbers.push(bits(json_f32_at(e, "numbers", i, 0.0))) } }
+    if e.get("numbers") is .Some(l) { for i in 0..l.len() { b.numbers.push(bits(json_f32_at(e, "numbers", i, 0.0))) } }
     m[SHADER_OFFSET + 2] = b.numbers.len().to_u32() - m[SHADER_OFFSET + 1]
     m[SHADER_OFFSET + 3] = bits(json_f32(e, "across", 4.0))
     m[STANDS_OFFSET] = json_f32(e, "stands", 0.0).clamp(0.0, 2.0).to_u32()
     .Read
 }
-priv fn emissive_strength(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> MaterialValues {
+priv fn emissive_strength(mut b: Builder, e: gltf.JsonValue, mut m: [u32; 256], at: u64) -> MaterialValues {
     let strong = json_f32(e, "emissiveStrength", 1.0)
     for k in 4..7u64 { m[k] = bits(f32.from_bits(m[k]) * strong) }
     .Read
 }
-priv fn ior(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> MaterialValues {
+priv fn ior(mut b: Builder, e: gltf.JsonValue, mut m: [u32; 256], at: u64) -> MaterialValues {
     m[12] |= 16
     let n = json_f32(e, "ior", 1.5)
     if n >= 1.0 || n == 0.0 { .Read } else { .Ignore }
 }
-priv fn transmission(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> MaterialValues { if b.on(e, "transmissionFactor", at + 17) { m[12] |= 48 }; .Read }
-priv fn specular(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> MaterialValues {
+priv fn transmission(mut b: Builder, e: gltf.JsonValue, mut m: [u32; 256], at: u64) -> MaterialValues { if b.on(e, "transmissionFactor", at + 17) { m[12] |= 48 }; .Read }
+priv fn specular(mut b: Builder, e: gltf.JsonValue, mut m: [u32; 256], at: u64) -> MaterialValues {
     if (m[12] & GLOSS) != 0 { return .Ignore }
     m[12] |= 16
     .Read
 }
-priv fn clearcoat(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> MaterialValues {
+priv fn clearcoat(mut b: Builder, e: gltf.JsonValue, mut m: [u32; 256], at: u64) -> MaterialValues {
     if !b.on(e, "clearcoatFactor", at + 27) { return .Ignore }
     m[12] |= 16
     .Read
 }
-priv fn anisotropy(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> MaterialValues {
+priv fn anisotropy(mut b: Builder, e: gltf.JsonValue, mut m: [u32; 256], at: u64) -> MaterialValues {
     let strong = json_f32(e, "anisotropyStrength", 0.0)
     if !(strong > 0.0 || Motion.live(b.motion, BRUSH, at + 207)) { return .Ignore }
     m[12] |= 80
@@ -184,29 +184,29 @@ priv fn anisotropy(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64
     m[208] = bits(strong * turn.sin().to_f32())
     .Read
 }
-priv fn iridescence(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> MaterialValues {
+priv fn iridescence(mut b: Builder, e: gltf.JsonValue, mut m: [u32; 256], at: u64) -> MaterialValues {
     if !b.on(e, "iridescenceFactor", at + 209) { return .Ignore }
     m[12] |= 144
     .Read
 }
-priv fn dispersion(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> MaterialValues {
+priv fn dispersion(mut b: Builder, e: gltf.JsonValue, mut m: [u32; 256], at: u64) -> MaterialValues {
     if (m[12] & 32) == 0 || !b.on(e, "dispersion", at + 217) { return .Ignore }
     m[12] |= SPREAD
     .Read
 }
-priv fn diffuse_transmission(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> MaterialValues {
+priv fn diffuse_transmission(mut b: Builder, e: gltf.JsonValue, mut m: [u32; 256], at: u64) -> MaterialValues {
     if !b.on(e, "diffuseTransmissionFactor", at + 213) { return .Ignore }
     m[12] |= TRANSLUCENT | 16
     .Read
 }
-priv fn retroreflection(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> MaterialValues {
+priv fn retroreflection(mut b: Builder, e: gltf.JsonValue, mut m: [u32; 256], at: u64) -> MaterialValues {
     if (m[12] & (GLOSS | 8)) != 0 || !b.on(e, "retroreflectionFactor", at + 222) { return .Ignore }
     m[12] |= RETRO | 16
     .Read
 }
 /// The text of the draft says multiscatterColorFactor, its schema and the files multiscatterColor
-priv fn volume_scatter(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at: u64) -> MaterialValues {
-    let key = if e.get_view("multiscatterColorFactor") is .Some(_) { "multiscatterColorFactor" } else { "multiscatterColor" }
+priv fn volume_scatter(mut b: Builder, e: gltf.JsonValue, mut m: [u32; 256], at: u64) -> MaterialValues {
+    let key = if e.get("multiscatterColorFactor") is .Some(_) { "multiscatterColorFactor" } else { "multiscatterColor" }
     let some = Motion.live(b.motion, AS_IS, at + 218)
     for k in 0..3u64 { let c = json_f32_at(e, key, k, 0.0); m[218 + k] = bits(c); if c > 0.0 { some = true } }
     m[221] = bits(json_f32(e, "scatterAnisotropy", 0.0))
@@ -214,7 +214,7 @@ priv fn volume_scatter(mut b: Builder, e: std.json.Value, mut m: [u32; 256], at:
     .Ignore
 }
 
-priv fn transform(e: std.json.Value, mut p: TextureTransform) {
+priv fn transform(e: gltf.JsonValue, mut p: TextureTransform) {
     p.set = number_or(e, "texCoord", p.set)
     p.turn = json_f32(e, "rotation", 0.0)
     for k in 0..2u64 { p.offset[k] = json_f32_at(e, "offset", k, 0.0); p.scale[k] = json_f32_at(e, "scale", k, 1.0) }
@@ -223,18 +223,18 @@ priv fn transform(e: std.json.Value, mut p: TextureTransform) {
 // ---- variants
 
 /// The material that a variant of the file has for a part
-priv fn variant_wears(p: std.json.Value, e: std.json.Value, variant: Option<u64>) -> Option<u64> {
+priv fn variant_wears(p: gltf.JsonValue, e: gltf.JsonValue, variant: Option<u64>) -> Option<u64> {
     let .Some(v) = variant else { return .None }
     for i in 0..length(e, "mappings") { if item(e, "mappings", i) is .Some(m) { for k in 0..length(m, "variants") { if item(m, "variants", k) is .Some(x) { if whole(x) is .Some(q) { if q == v { return .Some(number_or(m, "material", NONE.to_u64())) } } } } } }
     .None
 }
-priv fn variants(mut b: Builder, doc: std.json.Value, e: std.json.Value) {
-    for i in 0..length(e, "variants") { if item(e, "variants", i) is .Some(v) { let _ = say(mut b.names, v.get_view("name"), mut b.variants) } }
+priv fn variants(mut b: Builder, doc: gltf.JsonValue, e: gltf.JsonValue) {
+    for i in 0..length(e, "variants") { if item(e, "variants", i) is .Some(v) { let _ = say(mut b.names, v.get("name"), mut b.variants) } }
 }
 
 // ---- nodes and parts
 
-priv fn light(mut b: Builder, doc: std.json.Value, e: std.json.Value, at: PlacedNode) {
+priv fn light(mut b: Builder, doc: gltf.JsonValue, e: gltf.JsonValue, at: PlacedNode) {
     let .Some(all) = extension(doc, "KHR_lights_punctual") else { return }
     let .Some(i) = number(e, "light") else { return }
     let .Some(l) = item(all, "lights", i) else { return }
@@ -242,19 +242,19 @@ priv fn light(mut b: Builder, doc: std.json.Value, e: std.json.Value, at: Placed
     lamp(l, at.world, at.node, mut b.lamps)
     if b.lamps.len() / 16 > k { Motion.lamp(mut b.motion, k, i, at.node, at.moves) }
 }
-priv fn visibility(mut b: Builder, doc: std.json.Value, e: std.json.Value, at: PlacedNode) {
-    if e.get_view("visible") is .Some(x) { if x.as_bool() is .Some(on) { if !on { b.veils[at.node * 2] = 0; b.veiled = true } } }
+priv fn visibility(mut b: Builder, doc: gltf.JsonValue, e: gltf.JsonValue, at: PlacedNode) {
+    if e.get("visible") is .Some(x) { if x.as_bool() is .Some(on) { if !on { b.veils[at.node * 2] = 0; b.veiled = true } } }
 }
-priv fn cloud(mut b: Builder, doc: std.json.Value, p: std.json.Value, e: std.json.Value, index: u64) -> PrimitiveHandling {
+priv fn cloud(mut b: Builder, doc: gltf.JsonValue, p: gltf.JsonValue, e: gltf.JsonValue, index: u64) -> PrimitiveHandling {
     if !is_splats(p, e) { b.notes |= NOTE_UNKNOWN_SPLATS; return .Left }
     if b.splats(doc, p, e, index) { return .Taken }
     b.notes |= NOTE_DAMAGED
     .Left
 }
-priv fn cloud_wears(p: std.json.Value, e: std.json.Value, variant: Option<u64>) -> Option<u64> { if is_splats(p, e) { .Some(NONE.to_u64()) } else { .None } }
+priv fn cloud_wears(p: gltf.JsonValue, e: gltf.JsonValue, variant: Option<u64>) -> Option<u64> { if is_splats(p, e) { .Some(NONE.to_u64()) } else { .None } }
 
 /// The light that the scene has under EXT_lights_image_based
-priv fn own_light(mut b: Builder, doc: std.json.Value, all: std.json.Value) {
+priv fn own_light(mut b: Builder, doc: gltf.JsonValue, all: gltf.JsonValue) {
     let .Some(s) = item(doc, "scenes", b.scene) else { return }
     let .Some(e) = extension(s, "EXT_lights_image_based") else { return }
     let .Some(i) = number(e, "light") else { return }
@@ -264,13 +264,13 @@ priv fn own_light(mut b: Builder, doc: std.json.Value, all: std.json.Value) {
 
 // ---- what clips change
 
-priv fn pointer(mut b: Builder, all: [Extension], doc: std.json.Value, e: std.json.Value) -> Option<Goal> {
-    let .Some(q) = e.get_view("pointer") else { return .None }
-    let .Some(text) = q.as_str_view() else { return .None }
+priv fn pointer(mut b: Builder, all: [Extension], doc: gltf.JsonValue, e: gltf.JsonValue) -> Option<Goal> {
+    let .Some(q) = e.get("pointer") else { return .None }
+    let .Some(text) = q.as_str() else { return .None }
     b.pointed(all, doc, text)
 }
 @overflow(wrap)
-priv fn transform_goal(mut b: Builder, all: [Extension], doc: std.json.Value, pointer: str) -> Option<Goal> {
+priv fn transform_goal(mut b: Builder, all: [Extension], doc: gltf.JsonValue, pointer: str) -> Option<Goal> {
     let c = cuts(pointer)
     let n = c.len() - 1
     if n < 7 || piece(pointer, c, 1) != "materials" { return .None }
@@ -286,7 +286,7 @@ priv fn transform_goal(mut b: Builder, all: [Extension], doc: std.json.Value, po
 }
 /// Colour and strength of what a material emits. Also for the colour alone, which is no extension
 @overflow(wrap)
-priv fn glow_goal(mut b: Builder, all: [Extension], doc: std.json.Value, pointer: str) -> Option<Goal> {
+priv fn glow_goal(mut b: Builder, all: [Extension], doc: gltf.JsonValue, pointer: str) -> Option<Goal> {
     let c = cuts(pointer)
     if c.len() < 5 || piece(pointer, c, 1) != "materials" { return .None }
     let .Some(i) = index_of(piece(pointer, c, 2)) else { return .None }
@@ -297,7 +297,7 @@ priv fn glow_goal(mut b: Builder, all: [Extension], doc: std.json.Value, pointer
     Goal.named(g, piece(pointer, c, c.len() - 2), ["emissiveFactor", "emissiveStrength"], [3, 1])
 }
 @overflow(wrap)
-priv fn brush_goal(mut b: Builder, all: [Extension], doc: std.json.Value, pointer: str) -> Option<Goal> {
+priv fn brush_goal(mut b: Builder, all: [Extension], doc: gltf.JsonValue, pointer: str) -> Option<Goal> {
     let c = cuts(pointer)
     if c.len() < 5 || piece(pointer, c, 1) != "materials" { return .None }
     let .Some(i) = index_of(piece(pointer, c, 2)) else { return .None }
@@ -310,7 +310,7 @@ priv fn brush_goal(mut b: Builder, all: [Extension], doc: std.json.Value, pointe
     Motion.fill(mut b.motion, g.at + 1, 1, e, "anisotropyRotation", 0.0)
     Goal.named(g, name, ["anisotropyStrength", "anisotropyRotation"], [1, 1])
 }
-priv fn light_goal(mut b: Builder, all: [Extension], doc: std.json.Value, pointer: str) -> Option<Goal> {
+priv fn light_goal(mut b: Builder, all: [Extension], doc: gltf.JsonValue, pointer: str) -> Option<Goal> {
     let c = cuts(pointer)
     let n = c.len() - 1
     if n < 6 || !pointer.starts_with("/extensions/KHR_lights_punctual/lights/") { return .None }
@@ -318,7 +318,7 @@ priv fn light_goal(mut b: Builder, all: [Extension], doc: std.json.Value, pointe
     let .Some(lights) = extension(doc, "KHR_lights_punctual") else { return .None }
     let .Some(l) = item(lights, "lights", i) else { return .None }
     let g = Motion.prop(mut b.motion, LAMP, i, 7)
-    let spot = l.get_view("spot")
+    let spot = l.get("spot")
     Motion.fill(mut b.motion, g.at, 3, .Some(l), "color", 1.0)
     Motion.fill(mut b.motion, g.at + 3, 1, .Some(l), "intensity", 1.0)
     Motion.fill(mut b.motion, g.at + 4, 1, .Some(l), "range", 0.0)
@@ -326,14 +326,14 @@ priv fn light_goal(mut b: Builder, all: [Extension], doc: std.json.Value, pointe
     Motion.fill(mut b.motion, g.at + 6, 1, spot, "innerConeAngle", 0.0)
     Goal.named(g, piece(pointer, c, n - 1), ["color", "intensity", "range", "outerConeAngle", "innerConeAngle"], [3, 1, 1, 1, 1])
 }
-priv fn visibility_goal(mut b: Builder, all: [Extension], doc: std.json.Value, pointer: str) -> Option<Goal> {
+priv fn visibility_goal(mut b: Builder, all: [Extension], doc: gltf.JsonValue, pointer: str) -> Option<Goal> {
     let c = cuts(pointer)
     if c.len() != 7 || piece(pointer, c, 1) != "nodes" || piece(pointer, c, 5) != "visible" { return .None }
     let .Some(i) = index_of(piece(pointer, c, 2)) else { return .None }
     let .Some(q) = item(doc, "nodes", i) else { return .None }
     let g = Motion.prop(mut b.motion, VEIL, i * 2, 1)
     b.motion.values[g.at.to_u64()] = bits(1.0)
-    if extension(q, "KHR_node_visibility") is .Some(e) { if e.get_view("visible") is .Some(x) { if x.as_bool() is .Some(on) { if !on { b.motion.values[g.at.to_u64()] = 0 } } } }
+    if extension(q, "KHR_node_visibility") is .Some(e) { if e.get("visible") is .Some(x) { if x.as_bool() is .Some(on) { if !on { b.motion.values[g.at.to_u64()] = 0 } } } }
     .Some(g)
 }
 

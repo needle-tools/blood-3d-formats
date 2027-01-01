@@ -1,6 +1,6 @@
 // Makes types.blood from the JSON schemas of glTF and its extensions: node gltf/tools/types.mjs <checkout of https://github.com/KhronosGroup/glTF> [file]
 import {writeFileSync} from 'node:fs'
-import {types, snake} from './schemas.mjs'
+import {types, snake, keyHash} from './schemas.mjs'
 if (!process.argv[2]) { console.error('node gltf/tools/types.mjs <checkout of https://github.com/KhronosGroup/glTF> [file]'); process.exit(2) }
 const m = types(process.argv[2]), out = [], enums = new Map(m.enums.map(e => [e.name, e])), byName = new Map(m.types.map(t => [t.name, t]))
 const J = 'std.json.Value', q = JSON.stringify, KINDS = m.lists.map(l => l[0]), kindAt = k => KINDS.indexOf(k)
@@ -54,52 +54,67 @@ const READ = new Set([...m.extensions.map(e => e.ext ?? e).filter(k => k.startsW
 const MADE = new Set([...READ, 'effect_shader', ...['transmission', 'ior', 'volume', 'clearcoat', 'dispersion', 'specular', 'unlit'].map(k => `KHR_materials_${k}`)])
 const rare = (t, k) => t.name === 'Gltf' && ['animations', 'cameras', 'images', 'skins'].includes(k)
 
-// ---- reading. A reader answers a value, and `why` says what's wrong with it. All of them have the same form, so that few functions do the work for all fields: this has to be small as WebAssembly
+// ---- reading. A reader sets `to` and answers whether it could. If not, `why` says what's wrong. Things in lists are read where they stay, as large ones take long to move
 const lists = new Map() // name of a reader for lists and maps -> its code
 const reader = v => {
-  if (!many(v)) return v.is === 'object' ? `read_${snake(v.type)}` : v.is === 'enum' ? `read_${snake(v.type)}` : v.is === 'array' ? `read_array_${v.n}` : v.is === 'id' && v.kind !== 'local' ? `read_id_${snake(v.kind)}` : {bool: 'read_bool', number: 'read_real', int: v.signed ? 'read_signed' : 'read_whole', id: 'read_whole', text: 'read_text', json: 'read_json'}[v.is]
-  const id = T(v).replace(/std\.json\.Value/g, 'json').replace(/\[f64; (\d+)\]/g, 'array$1').replace(/[^A-Za-z0-9]+/g, ' ').trim().split(' ').map(snake).join('_'), name = `read_${v.is}_${id}`
-  if (!lists.has(name)) lists.set(name, `priv fn ${name}(v: ${J}, mut why: str) -> ${T(v)} { read_${v.is}(v, mut why, ${reader(v.of)}) }`)
+  if (!many(v)) return v.is === 'object' || v.is === 'enum' ? `read_${snake(v.type)}` : v.is === 'array' ? 'read_reals' : v.is === 'id' && v.kind !== 'local' ? `read_id_${snake(v.kind)}` : {bool: 'read_bool', number: 'read_real', int: v.signed ? 'read_signed' : 'read_whole', id: 'read_whole', text: 'read_text', json: 'read_json'}[v.is]
+  const id = T(v).replace(/std\.json\.Value/g, 'json').replace(/\[f64; (\d+)\]/g, 'array$1').replace(/[^A-Za-z0-9]+/g, ' ').trim().split(' ').map(snake).join('_'), name = `read_${v.is}_${id}`, inner = v.of
+  if (!lists.has(name)) {
+    lists.set(name, '')
+    const head = `@inline(never) priv fn ${name}(v: JsonValue, mut to: ${T(v)}, mut why: str) -> bool {`, all = `let r: ${T(v)} = Vec.with_capacity(v.len())`
+    const each = inner.is === 'object' ? x => `r.push(${empty(inner.type)}); if !${reader(inner)}(${x}, mut r[i], mut why)` : x => `let y: ${T(inner)} = ${blank(inner)}; if !${reader(inner)}(${x}, mut y, mut why)`
+    lists.set(name, v.is === 'list' ? [head, '    if !v.is_list() { why = WRONG; return false }', `    ${all}`, `    for i in 0..v.len() { let .Some(x) = v.at(i) else { break }; ${each('x')} { why = "/$i$why"; return false }${inner.is === 'object' ? '' : '; r.push(move y)'} }`, '    to = move r', '    true', '}'].join('\n')
+      : [head, '    if !v.is_object() { why = WRONG; return false }', `    ${all}`, `    let f = v.fields()`, `    while f.next() is .Some(x) { let y: ${T(inner)} = ${blank(inner)}; if !${reader(inner)}(x.value, mut y, mut why) { why = "/\${x.text()}$why"; return false }; r.push((x.text(), move y)) }`, '    to = move r', '    true', '}'].join('\n'))
+  }
   return name
 }
-for (const k of KINDS) p(`priv fn read_id_${snake(k)}(v: ${J}, mut why: str) -> ${k}Id { ${k}Id { at: read_whole(v, mut why) } }`)
-for (const e of m.enums) p(`priv fn read_${snake(e.name)}(v: ${J}, mut why: str) -> ${e.name} { ${e.name}.from_${e.number ? 'number(read_whole' : 'name(read_text'}(v, mut why)) }`)
-for (const n of [...new Set(m.types.flatMap(t => t.fields.flatMap(f => { const r = []; for (let v = f.value; v; v = v.of) if (v.is === 'array') r.push(v.n); return r })))]) {
-  p(`priv fn read_array_${n}(v: ${J}, mut why: str) -> [f64; ${n}] { let r = [0.0f64; ${n}]; read_reals(v, mut why, mut r); r }`)
-}
+for (const k of KINDS) p(`@inline priv fn read_id_${snake(k)}(v: JsonValue, mut to: ${k}Id, mut why: str) -> bool { read_whole(v, mut to.at, mut why) }`)
+for (const e of m.enums) p(`priv fn read_${snake(e.name)}(v: JsonValue, mut to: ${e.name}, mut why: str) -> bool { ${e.number ? `let x = 0u64; if !read_whole(v, mut x, mut why) { return false }; to = ${e.name}.from_number(x)` : `let .Some(b) = v.as_bytes() else { why = WRONG; return false }; to = ${e.name}.from_name(str.from_utf8_lossy(b))`}; true }`)
 for (const t of m.types) {
-  const need = t.fields.filter(f => f.required)
-  p(`priv fn read_${snake(t.name)}(v: ${J}, mut why: str) -> ${t.name} {`, `    let r = ${empty(t.name)}`, `    let .Object { keys, values } = v else { why = " has the wrong type"; return r }`)
+  const need = t.fields.filter(f => f.required), rares = t.fields.map(f => rare(t, f.key) ? 'ALL && ' : '')
+  p(`@inline(never) priv fn read_${snake(t.name)}(v: JsonValue, mut r: ${t.name}, mut why: str) -> bool {`, '    if !v.is_object() { why = WRONG; return false }', '    let no = ""')
   if (need.length) p(`    let there = 0u64`)
-  p('    for i in 0..keys.len() {', '        let (k, x): (view str, view std.json.Value) = (keys[i], values[i])')
-  for (const f of t.fields) {
-    const got = f.required ? `there = there | ${2 ** need.indexOf(f)}; ` : '', a = `mut r.${f.name}, x, ${reader(f.value)}`
+  p('    let f = v.fields()', '    while f.next() is .Some(y) {', '        let (h, x) = (y.hash(), y.value)')
+  for (const [i, f] of t.fields.entries()) {
+    const got = f.required ? `there = there | ${2 ** need.indexOf(f)}; ` : '', read = reader(f.value), to = `r.${f.name}`, name = q(f.key)
+    // lists and objects are read apart, as what isn't right may not change the field
+    const direct = plain(f) && f.value.is !== 'object', apart = `let z: ${T(f.value)} = ${blank(f.value)}`, set = `${to} = ${plain(f) ? 'move z' : '.Some(move z)'}`
+    p(`        if ${rares[i]}h == ${keyHash(f.key)} && y.is(${name}) {`)
     // what isn't required and can't be read stays as it is
-    p(`        if ${rare(t, f.key) ? 'ALL && ' : ''}k == ${q(f.key)} ${(f.required || t.name === 'Gltf') && (many(f.value) || f.value.is === 'object') ? `{ if !need(${a}, ${q(f.key)}, mut why) { return r }; ${got}continue }` : `&& ${plain(f) ? 'take' : 'take_some'}(${a}) { ${got}continue }`}`)
+    if ((f.required || t.name === 'Gltf') && (many(f.value) || f.value.is === 'object')) p(direct ? `            if !${read}(x, mut ${to}, mut why) { why = "/${f.key}$why"; return false }` : `            ${apart}; if !${read}(x, mut z, mut why) { why = "/${f.key}$why"; return false }; ${set}`, `            ${got}continue`)
+    else p(direct ? `            if ${read}(x, mut ${to}, mut no) { ${got}continue }` : `            ${apart}; if ${read}(x, mut z, mut no) { ${set}; ${got}continue }`, '            no = ""')
+    p('        }')
   }
-  p(`        if k == "extensions" { if x is .Object { keys: names, values: all } {`, `            for j in 0..names.len() {`)
-  if (t.extensions.length) p(`                let (n, e): (view str, view std.json.Value) = (names[j], all[j])`)
-  for (const e of t.extensions) p(`                if ${READ.has(e.ext) ? '' : 'ALL && '}n == ${q(e.ext)} && take_some(mut r.${e.name}, e, read_${snake(e.type)}) { continue }`)
-  p('                r.untyped.push(kept(.Extension, x, j))', '            }', '            continue', '        } }', '        r.untyped.push(kept(.Key, v, i))', '    }')
-  if (need.length) p(`    missing(there, [${need.map(f => q(f.key)).join(', ')}], mut why)`)
-  p('    r', '}')
+  p(`        if h == ${keyHash('extensions')} && x.is_object() && y.is("extensions") {`, '            let g = x.fields()', '            while g.next() is .Some(e) {')
+  p(`                ${t.extensions.length ? `if !read_${snake(t.name)}_extension(e, mut r) { r.untyped.push(kept(.Extension, e)) }` : 'r.untyped.push(kept(.Extension, e))'}`, '            }', '            continue', '        }', '        r.untyped.push(kept(.Key, y))', '    }')
+  if (need.length) p(`    if there != ${2 ** need.length - 1} { missing(there, [${need.map(f => q(f.key)).join(', ')}], mut why); return false }`)
+  p('    true', '}')
+  if (!t.extensions.length) continue
+  // apart, so that objects without extensions need no room for all of these
+  p(`@inline(never) priv fn read_${snake(t.name)}_extension(e: JsonField, mut r: ${t.name}) -> bool {`, '    let (h, x, no) = (e.hash(), e.value, "")')
+  for (const e of t.extensions) p(`    if ${READ.has(e.ext) ? '' : 'ALL && '}h == ${keyHash(e.ext)} && e.is(${q(e.ext)}) { let z = ${empty(e.type)}; if read_${snake(e.type)}(x, mut z, mut no) { r.${e.name} = .Some(move z); return true }; no = "" }`)
+  p('    false', '}')
 }
 p(...lists.values())
 
 // ---- writing
 let depth = 0
 const put = (v, x) => {
-  const d = depth++, r = ({bool: () => `put(mut o, if ${x} { "true" } else { "false" })`, number: () => `put_real(mut o, ${x})`, int: () => v.signed ? `o.push_str("\${${x}}")` : `put_whole(mut o, ${x})`, text: () => `quoted(mut o, ${x})`, json: () => `put(mut o, ${x}.encode())`,
-    id: () => v.kind === 'local' ? `put_whole(mut o, ${x})` : `put_whole(mut o, ${x}.at)`, enum: () => enums.get(v.type).number ? `put_whole(mut o, ${x}.number())` : `quoted(mut o, ${x}.name())`, object: () => `put_${snake(v.type)}(mut o, ${x})`,
+  const d = depth++, r = ({bool: () => `put(mut o, if ${x} { "true" } else { "false" })`, number: () => `put_real(mut o, ${x})`, int: () => v.signed ? `o.b.push_i64(${x})` : `put_whole(mut o, ${x})`, text: () => `quoted(mut o, ${x})`, json: () => `put_json(mut o, ${x})`,
+    id: () => v.kind === 'local' ? `put_whole(mut o, ${x})` : v.kind === 'BufferView' ? `put_view(mut o, ${x})` : `put_whole(mut o, ${x}.at)`, enum: () => enums.get(v.type).number ? `put_whole(mut o, ${x}.number())` : `quoted(mut o, ${x}.name())`, object: () => `put_${snake(v.type)}(mut o, ${x})`,
     array: () => `put_reals(mut o, ${x})`, list: () => `put(mut o, "["); for i${d} in 0..${x}.len() { if i${d} > 0 { put(mut o, ",") }; ${put(v.of, `${x}[i${d}]`)} }; put(mut o, "]")`,
     map: () => `put(mut o, "{"); for i${d} in 0..${x}.len() { if i${d} > 0 { put(mut o, ",") }; quoted(mut o, ${x}[i${d}].0); put(mut o, ":"); ${put(v.of, `${x}[i${d}].1`)} }; put(mut o, "}")`})[v.is]()
   depth--; return r
 }
 for (const t of m.types) {
-  p(`priv fn put_${snake(t.name)}(mut o: std.bytes.Bytes, x: ${t.name}) {`, '    put(mut o, "{")', '    let n = o.len()')
+  // where the data of a file is changes when it's written
+  const other = f => ({Gltf: ['buffers'], BufferView: ['buffer', 'byte_offset']})[t.name]?.includes(f.name)
+  const place = {BufferView: ', buffer: BufferId, byte_offset: u64', Gltf: ', buffers: Vec<Buffer>'}[t.name] ?? ''
+  p(`priv fn put_${snake(t.name)}(mut o: Out, x: ${t.name}${place}) {`, '    put(mut o, "{")', '    let n = o.b.len()')
   for (const f of t.fields) {
-    const key = `key(mut o, n, ${q(f.key)}); `, a = `x.${f.name}`
+    const key = `key(mut o, n, ${q(`,"${f.key}":`)}); `, a = other(f) ? f.name : `x.${f.name}`
     if (!plain(f)) { p(`    if ${a} is .Some(y) { ${key}${put(f.value, 'y')} }`); continue }
+    if (t.name === 'Gltf' && f.name === 'buffer_views') { p(`    if o.any_views(${a}) { ${key}put_views(mut o, ${a}) }`); continue }
     const cond = f.required || f.keep ? null : many(f.value) ? `${a}.len() > 0` : f.value.is === 'bool' ? (f.default ? `!${a}` : a) : f.value.is === 'text' && f.default === undefined ? `${a}.len() > 0` : `${a} != ${literal(f.value, f.default)}`
     p(cond ? `    if ${rare(t, f.key) ? 'ALL && ' : ''}${cond} { ${key}${put(f.value, a)} }` : `    ${key}${put(f.value, a)}`)
   }
@@ -118,10 +133,10 @@ const see = (v, x) => { const d = depth++, r = v.is === 'id' ? `see(mut m, ${kin
 p('')
 for (const t of m.types) {
   p(`priv fn see_${snake(t.name)}(x: ${t.name}, mut m: References) {`, '    see_rest(mut m, x.untyped)')
-  if (t.name === 'KhrAnimationPointer') p('    if pointed(x.pointer) is .Some(y) { see(mut m, y.0, y.1); m.pointed.push((y.0, y.1)) }')
+  if (t.name === 'KhrAnimationPointer') p('    if pointed(x.pointer) is .Some(y) { see(mut m, y.0, y.1); m.pointed.push((y.0, y.1)); if KINDS[y.0] is .Buffer | .BufferView || "${KINDS[y.0].path()}${y.1}${y.2}" != x.pointer { m.lost = true } }')
   for (const f of t.fields) if (points(f.value) && !(t.name === 'Gltf' && KINDS.some((k, i) => m.lists[i][1] === f.key && !m.lists[i][2]))) p(plain(f) ? `    ${see(f.value, `x.${f.name}`)}` : `    if x.${f.name} is .Some(y) { ${see(f.value, 'y')} }`)
   for (const e of t.extensions) {
-    if (t.name === 'Gltf' && m.lists.some(l => l[2] === e.ext)) p(`    if x.${e.name} is .Some(y) { see_rest(mut m, y.untyped) }`)
+    if (t.name === 'Gltf' && m.lists.some(l => l[2] === e.ext)) p(`    if x.${e.name} is .Some(y) { see_rest(mut m, y.untyped); if y.${snake(m.lists.find(l => l[2] === e.ext)[1])}.len() == 0 { m.lost = true } }`)
     else p(`    if x.${e.name} is .Some(y) { ${m.opaque.includes(e.ext) ? `strange(mut m, ${q(e.ext)})` : `see_${snake(e.type)}(y, mut m)`} }`)
   }
   p('}')
@@ -135,7 +150,11 @@ const move = (v, x, fixed) => {
   else {
     const y = `y${d}`, keep = `k${d}`, inner = v.is === 'map' ? `${y}.1` : y
     const drop = !fixed && !many(v.of)
-    r = [`let ${keep}: ${T(v)} = []; let a${d} = std.mem.take(mut ${x}); for e${d} in move a${d} { let ${y} = move e${d}; ${drop ? `let was${d} = whole; whole = true; ` : ''}${move(v.of, inner, fixed)[0]}; ${drop ? `if whole { ${keep}.push(move ${y}) }; whole = was${d}` : `${keep}.push(move ${y})`} }; ${x} = move ${keep}`]
+    const slow = [`let ${keep}: ${T(v)} = []; let a${d} = std.mem.take(mut ${x}); for e${d} in move a${d} { let ${y} = move e${d}; ${drop ? `let was${d} = whole; whole = true; ` : ''}${move(v.of, inner, fixed)[0]}; ${drop ? `if whole { ${keep}.push(move ${y}) }; whole = was${d}` : `${keep}.push(move ${y})`} }; ${x} = move ${keep}`]
+    // most lists only get other numbers, and stay where they are
+    if (v.of.is === 'id' && v.of.kind !== 'Buffer') { const at = `${x}[i${d}]${v.is === 'map' ? '.1' : ''}`, k = kindAt(v.of.kind); r = [`let gone${d} = false; for i${d} in 0..${x}.len() { if moved(to, ${k}, ${at}.at) == REMOVED { gone${d} = true } }; if gone${d} { ${slow[0]} } else { for i${d} in 0..${x}.len() { ${at} = ${v.of.kind}Id { at: moved(to, ${k}, ${at}.at) } } }`] }
+    else if (v.of.is === 'object' && v.is !== 'map') r = [`let bad${d}: Vec<u64> = []; for i${d} in 0..${x}.len() { if !move_${snake(v.of.type)}(mut ${x}[i${d}], to) { bad${d}.push(i${d}) } }; if bad${d}.len() > 0 { ${fixed ? 'whole = false' : `let i${d} = 0u64; let b${d} = 0u64; ${x}.retain { _ => let out = b${d} < bad${d}.len() && bad${d}[b${d}] == i${d}; if out { b${d} += 1 }; i${d} += 1; !out }`} }`]
+    else r = slow
   }
   depth--; return r
 }
@@ -147,9 +166,10 @@ for (const t of m.types) {
     const fixed = FIXED.has(`${t.name}.${f.name}`)
     if (many(f.value)) { const some = f.required && !fixed; lines.push(`    ${some ? `let had_${f.name} = x.${f.name}.len(); ` : ''}${move(f.value, `x.${f.name}`, fixed)[0]}${some ? `; if had_${f.name} > 0 && x.${f.name}.len() == 0 { whole = false }` : ''}`) }
     else if (plain(f)) lines.push(`    ${move(f.value, `x.${f.name}`)[0]}`)
-    else lines.push(`    if move std.mem.take(mut x.${f.name}) is .Some(e) { let y = move e; let was = whole; whole = true; ${move(f.value, 'y')[0]}; if whole { x.${f.name} = .Some(move y) }; whole = was }`)
+    else if (f.value.is === 'id') lines.push(`    if x.${f.name} is .Some(y) { let n = moved(to, ${kindAt(f.value.kind)}, y.at); x.${f.name} = if n == REMOVED { .None } else { .Some(${f.value.kind}Id { at: n }) } }`)
+    else lines.push(`    if x.${f.name} is .Some(_) { if move std.mem.take(mut x.${f.name}) is .Some(e) { let y = move e; let was = whole; whole = true; ${move(f.value, 'y')[0]}; if whole { x.${f.name} = .Some(move y) }; whole = was } }`)
   }
-  for (const e of t.extensions) lines.push(`    if move std.mem.take(mut x.${e.name}) is .Some(e) { let y = move e; if move_${snake(e.type)}(mut y, to) { x.${e.name} = .Some(move y) } }`)
+  for (const e of t.extensions) lines.push(`    if x.${e.name} is .Some(_) { if move std.mem.take(mut x.${e.name}) is .Some(e) { let y = move e; if move_${snake(e.type)}(mut y, to) { x.${e.name} = .Some(move y) } } }`)
   p(`priv fn move_${snake(t.name)}(mut x: ${t.name}, to: Renumbering) -> bool {`, '    let whole = true', ...lines, '    whole', '}')
 }
 
@@ -161,7 +181,7 @@ for (const w of where) p(`        .${w.k} => ${w.ext ? `match g.${w.ext} { .Some
 p('    }', '}', 'priv fn see_item(g: Gltf, kind: Kind, i: u64, mut m: References) {', '    match kind {')
 for (const w of where) { const s = x => w.of.is === 'object' ? `see_${snake(w.of.type)}(${x}, mut m)` : '{}'; p(`        .${w.k} => ${w.ext ? `if g.${w.ext} is .Some(x) { if i < x.${w.name}.len() { ${s(`x.${w.name}[i]`)} } }` : `if i < g.${w.name}.len() { ${s(`g.${w.name}[i]`)} }`},`) }
 p('    }', '}', '/// Takes out what has no new number, and writes the new numbers everywhere else. Things in a list that can\'t be whole any more are answered, and still there', 'priv fn move_all(mut g: Gltf, to: Renumbering) -> Vec<(u64, u64)> {', '    let broken: Vec<(u64, u64)> = []', '    let whole = true')
-const list = (w, i, x) => { const t = T(w.of), mv = w.of.is === 'object'; return `let keep: Vec<${t}> = Vec.with_capacity(${x}.len()); let all = std.mem.take(mut ${x}); let i = 0u64; for e in move all { if stays(to, ${i}, i) { let y = move e; ${mv ? `if !move_${snake(w.of.type)}(mut y, to) { broken.push((${i}, keep.len())) }; ` : ''}keep.push(move y) }; i += 1 }; ${x} = move keep` }
+const list = (w, i, x) => { const t = T(w.of), mv = w.of.is === 'object'; return `if to.gone[${i}].contains(true) { let i = 0u64; ${x}.retain { _ => i += 1; !to.gone[${i}][i - 1] } }${mv ? `; for i in 0..${x}.len() { if !move_${snake(w.of.type)}(mut ${x}[i], to) { broken.push((${i}, i)) } }` : ''}` }
 where.forEach((w, i) => p(w.ext ? `    if move std.mem.take(mut g.${w.ext}) is .Some(e) { let x = move e; ${list(w, i, `x.${w.name}`)}; if x.${w.name}.len() > 0 { g.${w.ext} = .Some(move x) } }` : `    { ${list(w, i, `g.${w.name}`)} }`))
 { const g = byName.get('Gltf'); for (const f of g.fields) if (f.value.is === 'id') p(`    if g.${f.name} is .Some(y) { let n = moved(to, ${kindAt(f.value.kind)}, y.at); g.${f.name} = if n == REMOVED { .None } else { .Some(${f.value.kind}Id { at: n }) } }`); p('    if !move_asset(mut g.asset, to) { whole = false }') }
 p('    broken', '}')

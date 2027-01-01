@@ -89,7 +89,7 @@ priv fn piece(pointer: str, c: Vec<u64>, i: u64) -> view str from { pointer } { 
 
 /// The weights of a mesh: they count for all nodes that have it and no weights of their own. Those share their values
 @overflow(wrap)
-priv fn Builder.mesh_goal(mut b: Builder, doc: std.json.Value, mesh: u64) -> Option<Goal> {
+priv fn Builder.mesh_goal(mut b: Builder, doc: gltf.JsonValue, mesh: u64) -> Option<Goal> {
     let r: Option<Goal> = .None
     for i in 0..b.motion.trs.len() { if item(doc, "nodes", i) is .Some(q) { if number_or(q, "mesh", NONE.to_u64()) == mesh && length(q, "weights") == 0 {
         if r is .Some(g) { if b.motion.weights[i] == NONE { b.motion.weights[i] = g.at } } else { r = Builder.node_goal(mut b, doc, i, "weights") }
@@ -120,7 +120,7 @@ priv fn apart(m: [f32; 16]) -> [f32; 10] {
 }
 
 @overflow(wrap)
-priv fn Builder.node_goal(mut b: Builder, doc: std.json.Value, node: u64, path: str) -> Option<Goal> {
+priv fn Builder.node_goal(mut b: Builder, doc: gltf.JsonValue, node: u64, path: str) -> Option<Goal> {
     if node >= b.motion.trs.len() { b.notes |= NOTE_DAMAGED; return .None }
     let .Some(n) = item(doc, "nodes", node) else { return .None }
     if path == "weights" {
@@ -160,8 +160,15 @@ priv fn ends_in(pointer: str, name: str) -> bool {
 }
 
 /// The object that parts `i` to `to` of a pointer lead to.
-priv fn follow(v: std.json.Value, pointer: str, c: Vec<u64>, i: u64, to: u64) -> Option<view std.json.Value> from { v } {
-    match v.get_view(piece(pointer, c, i)) { .Some(x) => if i + 1 >= to { .Some(x) } else { follow(x, pointer, c, i + 1, to) }, .None => .None }
+priv fn follow(v: gltf.JsonValue, pointer: str, c: Vec<u64>, i: u64, to: u64) -> Option<gltf.JsonValue> from { v } {
+    let (k, at) = (i, v.cell_index())
+    loop {
+        let .Some(x) = v.of_cell(at).get(piece(pointer, c, k)) else { return .None }
+        at = x.cell_index()
+        k += 1
+        if k >= to { break }
+    }
+    .Some(v.of_cell(at))
 }
 
 /// Properties of materials that belong to no extension, with what they belong to if that matters. Two numbers each: first word in the material, how many words.
@@ -172,7 +179,7 @@ priv const TEXTURE_NAMES: [str; 5] = ["baseColorTexture", "metallicRoughnessText
 
 /// Values at the start: what `v` has under `key`, a number or a list of them.
 @overflow(wrap)
-fn Motion.fill(mut m: Motion, at: u32, size: u64, v: Option<view std.json.Value>, key: str, other: f32) {
+fn Motion.fill(mut m: Motion, at: u32, size: u64, v: Option<gltf.JsonValue>, key: str, other: f32) {
     let .Some(x) = v else { for k in 0..size { m.values[at.to_u64() + k] = bits(other) }; return }
     for k in 0..size { m.values[at.to_u64() + k] = bits(if size == 1 { json_f32(x, key, other) } else { json_f32_at(x, key, k, other) }) }
 }
@@ -186,7 +193,7 @@ fn Goal.named(g: Goal, name: str, names: [str], sizes: [u64]) -> Option<Goal> {
 
 /// What a pointer means. What belongs to an extension, that one knows
 @overflow(wrap)
-fn Builder.pointed(mut b: Builder, all: [Extension], doc: std.json.Value, pointer: str) -> Option<Goal> {
+fn Builder.pointed(mut b: Builder, all: [Extension], doc: gltf.JsonValue, pointer: str) -> Option<Goal> {
     let c = cuts(pointer)
     let n = c.len() - 1
     if n < 4 || c[1] != 1 { return .None }
@@ -199,7 +206,7 @@ fn Builder.pointed(mut b: Builder, all: [Extension], doc: std.json.Value, pointe
     if kind == "cameras" && n == 5 {
         let .Some(q) = item(doc, "cameras", i) else { return .None }
         let flat = piece(pointer, c, 3) == "orthographic"
-        let .Some(v) = q.get_view(if flat { "orthographic" } else { "perspective" }) else { return .None }
+        let .Some(v) = q.get(if flat { "orthographic" } else { "perspective" }) else { return .None }
         let g = Motion.prop(mut b.motion, LENS, i, 4)
         for k in 0..4u64 { Motion.fill(mut b.motion, g.at + k.to_u32(), 1, .Some(v), optics(flat)[k], 0.0) }
         return Goal.named(g, name, optics(flat), [1, 1, 1, 1])
@@ -226,7 +233,7 @@ fn Builder.pointed(mut b: Builder, all: [Extension], doc: std.json.Value, pointe
 
 /// The same for something in an extension: part `at` of the pointer is its name
 @overflow(wrap)
-priv fn Builder.pointed_beyond(mut b: Builder, all: [Extension], doc: std.json.Value, pointer: str, c: Vec<u64>, at: u64) -> Option<Goal> {
+priv fn Builder.pointed_beyond(mut b: Builder, all: [Extension], doc: gltf.JsonValue, pointer: str, c: Vec<u64>, at: u64) -> Option<Goal> {
     let name = piece(pointer, c, at)
     let key: view str = pointer[std.num.min(c[at + 1], pointer.len())..pointer.len()]
     for x in all {
@@ -243,7 +250,7 @@ priv fn Builder.pointed_beyond(mut b: Builder, all: [Extension], doc: std.json.V
 
 /// The row of an accessor with times or values, or NONE.
 @overflow(wrap)
-fn Builder.keys(mut b: Builder, doc: std.json.Value, i: u64) -> u32 {
+fn Builder.keys(mut b: Builder, doc: gltf.JsonValue, i: u64) -> u32 {
     if i >= b.motion.key_of.len() { return NONE }
     if b.motion.key_of[i] != NONE { return b.motion.key_of[i] }
     let .Some(a) = access(doc, i) else { return NONE }
@@ -260,11 +267,11 @@ fn Builder.keys(mut b: Builder, doc: std.json.Value, i: u64) -> u32 {
 }
 
 @overflow(wrap)
-priv fn Builder.channel(mut b: Builder, all: [Extension], doc: std.json.Value, clip: std.json.Value, c: std.json.Value) {
-    let .Some(t) = c.get_view("target") else { b.notes |= NOTE_DAMAGED; return }
+priv fn Builder.channel(mut b: Builder, all: [Extension], doc: gltf.JsonValue, clip: gltf.JsonValue, c: gltf.JsonValue) {
+    let .Some(t) = c.get("target") else { b.notes |= NOTE_DAMAGED; return }
     let .Some(s) = item(clip, "samplers", number_or(c, "sampler", NONE.to_u64())) else { b.notes |= NOTE_DAMAGED; return }
-    let .Some(x) = t.get_view("path") else { b.notes |= NOTE_DAMAGED; return }
-    let .Some(path) = x.as_str_view() else { b.notes |= NOTE_DAMAGED; return }
+    let .Some(x) = t.get("path") else { b.notes |= NOTE_DAMAGED; return }
+    let .Some(path) = x.as_str() else { b.notes |= NOTE_DAMAGED; return }
     let goal: Option<Goal> = .None
     if path == "pointer" {
         for x in all { if x.target is .Some(f) { if x.of(t) is .Some(e) { goal = f(mut b, all, doc, e) } } }
@@ -288,7 +295,7 @@ priv fn Builder.channel(mut b: Builder, all: [Extension], doc: std.json.Value, c
 
 /// Reads all animations. Comes before everything else, because it matters to materials, nodes and draws whether they are animated.
 @overflow(wrap)
-fn Builder.animations(mut b: Builder, all: [Extension], doc: std.json.Value) {
+fn Builder.animations(mut b: Builder, all: [Extension], doc: gltf.JsonValue) {
     let n = length(doc, "animations")
     if n == 0 { return }
     b.motion.trs = Vec.filled<u32>(length(doc, "nodes"), NONE)
@@ -297,7 +304,7 @@ fn Builder.animations(mut b: Builder, all: [Extension], doc: std.json.Value) {
     for i in 0..n { if item(doc, "animations", i) is .Some(a) {
         let before = b.motion.names.len()
         let first = b.motion.channels.len() / 5
-        if a.get_view("name") is .Some(x) { if x.as_str_view() is .Some(s) { b.motion.names.push_str(s) } }
+        if a.get("name") is .Some(x) { if x.as_bytes() is .Some(s) { b.motion.names.push_bytes(s) } }
         for k in 0..length(a, "channels") { if item(a, "channels", k) is .Some(c) { Builder.channel(mut b, all, doc, a, c) } }
         b.motion.clips.push(before.to_u32())
         b.motion.clips.push((b.motion.names.len() - before).to_u32())

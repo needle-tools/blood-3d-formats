@@ -1,0 +1,461 @@
+namespace gltf
+
+// The JSON of a file as one list of cells, in the order of the text. Every value and every key has one. Nothing is copied from the text, except for strings with escapes.
+// `std.json.Value` has an allocation or more for each value, and most of a large file is numbers and short keys.
+
+/// Why JSON can't be read
+pub struct JsonError {}
+
+/// a: kind in 3 bits, flags, and from bit 16 on where the text of it begins (in `plain` with ESCAPED). For lists it is where their elements are in `places`, from 1 on, or 0
+/// b: a number, or how long a string is with the hash of a key above, or how many things are in a list or an object with the cell behind all of them above
+@derive(Copy) priv struct Cell { a: u64, b: u64 }
+
+const NULL: u64 = 0
+const BOOL: u64 = 1
+const NUMBER: u64 = 2
+const TEXT: u64 = 3
+const LIST: u64 = 4
+const OBJECT: u64 = 5
+priv const KIND: u64 = 7
+/// There are cells inside. That stays when something becomes null
+priv const NESTED: u64 = 8
+/// Of a string: its text is in `plain`. Of a number: it has no point and no exponent. Of a list: no lists or objects are in it
+priv const ESCAPED: u64 = 16
+priv const PLAIN_WHOLE: u64 = 16
+priv const FLAT: u64 = 16
+/// Of a number: it's too large for a float
+priv const HUGE: u64 = 32
+/// Nobody finds it any more
+priv const HIDDEN: u64 = 64
+/// Of an object: no key is there twice, apart from hidden ones
+priv const SINGLE: u64 = 128
+priv const DEEPEST: u64 = 128
+
+/// JSON that has been read. The text has to stay where it is. top: where the values at the top are, by the last bits of the hash of their key
+pub struct Json { priv top: [u32; 32] = [0u32; 32], priv text: [u8], priv cells: Vec<Cell>, priv plain: Vec<u8>, priv places: Vec<u32> }
+/// One value of it
+@derive(Copy) pub struct JsonValue { priv doc: view Json, priv at: u64 }
+
+priv const TENS: [f64; 23] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
+
+@inline(always) priv fn byte_at(t: [u8], i: u64) -> u8 { if i < t.len() { t[i] } else { 0u8 } }
+@inline(always) @overflow(wrap) priv fn is_digit(c: u8) -> bool { c - 48u8 < 10u8 }
+/// Behind spaces and line breaks
+@inline(always) priv fn skip_space(t: [u8], from: u64) -> u64 { if byte_at(t, from) > 32u8 { from } else { skip_spaces(t, from) } }
+@inline(never) @overflow(wrap) priv fn skip_spaces(t: [u8], from: u64) -> u64 {
+    let i = from
+    while i < t.len() {
+        while i + 8 <= t.len() { if std.bytes.load_u64_le(t, i) != 0x2020202020202020 { break }; i += 8 }
+        let c = byte_at(t, i)
+        if c != 32u8 && c != 10u8 && c != 13u8 && c != 9u8 { break }
+        i += 1
+    }
+    i
+}
+/// Where the quote, backslash or control character is that comes first from here on, or the end
+@inline(always) @overflow(wrap) priv fn string_stop(t: [u8], from: u64) -> u64 {
+    if from + 8 <= t.len() {
+        let x = std.bytes.load_u64_le(t, from)
+        let (q, b) = (x ^ 0x2222222222222222, x ^ 0x5c5c5c5c5c5c5c5c)
+        let hit = ((q - 0x0101010101010101) & ~q | (b - 0x0101010101010101) & ~b | (x - 0x2020202020202020) & ~x) & 0x8080808080808080
+        if hit != 0 { return from + (hit.trailing_zeros() >> 3) }
+        return long_stop(t, from + 8)
+    }
+    long_stop(t, from)
+}
+@inline(never) @overflow(wrap) priv fn long_stop(t: [u8], from: u64) -> u64 {
+    let i = from
+    let (q, b, s) = (std.simd.u8x16.splat(34u8), std.simd.u8x16.splat(92u8), std.simd.u8x16.splat(32u8))
+    while i + 16 <= t.len() {
+        let x = std.simd.u8x16.load(t, i)
+        let hit = (x == q) | (x == b) | (x < s)
+        if hit.any() { return i + hit.bitmask().trailing_zeros().to_u64() }
+        i += 16
+    }
+    while i < t.len() { if t[i] == 34u8 || t[i] == 92u8 || t[i] < 32u8 { break }; i += 1 }
+    i
+}
+/// A number for a key by its length and its first and last bytes. gltf/tools/schemas.mjs has the same
+@inline(always) @overflow(wrap) priv fn mixed(first: u64, last: u64, n: u64) -> u64 { let h = (first ^ (last << 1 | last >> 63) ^ n) * 0x9e3779b97f4a7c15; h >> 32 }
+@inline(always) @overflow(wrap) priv fn hash_at(t: [u8], from: u64, n: u64) -> u64 {
+    if n >= 8 { return mixed(std.bytes.load_u64_le(t, from), std.bytes.load_u64_le(t, from + n - 8), n) }
+    let x = 0u64
+    if from + 8 <= t.len() { x = std.bytes.load_u64_le(t, from) & ((1u64 << (n * 8)) - 1) } else { for k in 0..n { x = x | t[from + k].to_u64() << (k * 8) } }
+    mixed(x, 0, n)
+}
+/// The hash of a key, as `find` compares it
+@inline pub fn json_key_hash(key: str) -> u64 { let b: [u8] = key; hash_at(b, 0, b.len()) }
+
+/// Reads a number at `from`. The answer is where it ends, or 0
+@inline(always) @overflow(wrap)
+priv fn read_number(t: [u8], from: u64, mut to: Cell) -> u64 {
+    let i = from
+    let minus = byte_at(t, i) == 45u8
+    if minus { i += 1 }
+    let first = i
+    let w = (byte_at(t, i) - 48u8).to_u64()
+    if w > 9 { return 0 }
+    i += 1
+    if w != 0 { while i < t.len() { let d = (t[i] - 48u8).to_u64(); if d > 9 { break }; w = w * 10 + d; i += 1 } }
+    let digits = i - first
+    let c = byte_at(t, i)
+    if c != 46u8 && c != 101u8 && c != 69u8 && digits < 16 {
+        let f = w.to_f64()
+        to = Cell { a: NUMBER | PLAIN_WHOLE | from << 16, b: if minus { (0.0 - f).to_bits() | 1u64 << 63 } else { f.to_bits() } }
+        return i
+    }
+    let down = 0u64
+    if c == 46u8 {
+        i += 1
+        let start = i
+        while i + 8 <= t.len() {
+            let x = std.bytes.load_u64_le(t, i) ^ 0x3030303030303030
+            if (x + 0x7676767676767676 | x) & 0x8080808080808080 != 0 { break }
+            let y = x * 10 + (x >> 8)
+            w = w * 100000000 + (((y & 0x000000ff000000ff) * 0x000f424000000064 + (y >> 16 & 0x000000ff000000ff) * 0x0000271000000001) >> 32)
+            i += 8
+        }
+        while i < t.len() { let d = (t[i] - 48u8).to_u64(); if d > 9 { break }; w = w * 10 + d; i += 1 }
+        down = i - start
+        if down == 0 { return 0 }
+        digits += down
+    }
+    let e = byte_at(t, i) | 32u8
+    if e != 101u8 && digits < 20 && w <= 0x20000000000000 && down < 23 {
+        let f = w.to_f64() / TENS[down]
+        to = Cell { a: (if down == 0 { NUMBER | PLAIN_WHOLE } else { NUMBER }) | from << 16, b: f.to_bits() | (if minus { 1u64 << 63 } else { 0 }) }
+        return i
+    }
+    read_long_number(t, from, i, c == 46u8, mut to)
+}
+/// The same for one with an exponent or many digits, whose digits end at `end`
+@inline(never) @overflow(wrap)
+priv fn read_long_number(t: [u8], from: u64, end: u64, point: bool, mut to: Cell) -> u64 {
+    let i = end
+    let whole = !point
+    if byte_at(t, i) | 32u8 == 101u8 {
+        whole = false
+        i += 1
+        if byte_at(t, i) == 43u8 || byte_at(t, i) == 45u8 { i += 1 }
+        let start = i
+        while is_digit(byte_at(t, i)) { i += 1 }
+        if i == start { return 0 }
+    }
+    let f = try { std.num.parse_f64_bytes(t[from..i])? } catch { _ => { return 0 } }
+    to = Cell { a: NUMBER | (if whole { PLAIN_WHOLE } else { 0 }) | (if f.abs() < f64.INFINITY { 0 } else { HUGE }) | from << 16, b: f.to_bits() }
+    i
+}
+/// Reads a string whose first special character is a backslash at `stop`. The answer is where it ends, behind the quote, or 0
+@inline(never) @overflow(wrap)
+priv fn read_escaped(t: [u8], from: u64, stop: u64, mut plain: Vec<u8>, mut to: Cell) -> u64 {
+    let start = plain.len()
+    let (i, at) = (from, stop)
+    loop {
+        plain.push_bytes(t[i..at])
+        if at >= t.len() { return 0 }
+        if t[at] == 34u8 { break }
+        if t[at] != 92u8 { return 0 }
+        let .Some(e) = std.json.decode_escape_at(t, at, .Replace) else { return 0 }
+        let _ = plain.push_scalar(e.cp)
+        i = e.next
+        at = long_stop(t, i)
+    }
+    to = Cell { a: TEXT | ESCAPED | start << 16, b: plain.len() - start }
+    at + 1
+}
+
+/// Reads JSON. It has to be all that is there, apart from spaces
+@overflow(wrap)
+pub fn parse_json(text: [u8]) -> Json fails { JsonError } {
+    if text.len() >= 0xffffffff || !std.bytes.is_valid_utf8(text) { fail JsonError {} }
+    let t = text
+    let cells: Vec<Cell> = Vec.with_capacity(t.len() / 8 + 16)
+    let plain: Vec<u8> = []
+    let places: Vec<u32> = []
+    // The lists and objects around: their cells, and what they have so far. Things that aren't scalars are counted above
+    let above = [0u32; 129]
+    let counts = [0u64; 129]
+    let met = [0u64; 129]
+    let depth = 0u64
+    let object = false
+    let i = skip_space(t, 0)
+    loop {
+        // a value begins here
+        let c = byte_at(t, i)
+        let cell = Cell { a: 0, b: 0 }
+        if c == 34u8 {
+            let stop = string_stop(t, i + 1)
+            if byte_at(t, stop) == 34u8 { cell = Cell { a: TEXT | (i + 1) << 16, b: stop - i - 1 }; i = stop + 1 }
+            else { i = read_escaped(t, i + 1, stop, mut plain, mut cell); if i == 0 { fail JsonError {} } }
+        } else if c == 123u8 || c == 91u8 {
+            if depth == DEEPEST { fail JsonError {} }
+            i = skip_space(t, i + 1)
+            if byte_at(t, i) == c + 2u8 { cell = Cell { a: (if c == 91u8 { LIST | FLAT } else { OBJECT }) | NESTED, b: cells.len() + 1 << 32 }; i += 1 }
+            else {
+                depth += 1
+                above[depth] = cells.len().to_u32()
+                counts[depth] = 0
+                met[depth] = 0
+                object = c == 123u8
+                cells.push(Cell { a: (if object { OBJECT } else { LIST }) | NESTED, b: 0 })
+                if object { i = read_key(t, i, mut met[depth], mut cells, mut plain); if i == 0 { fail JsonError {} } }
+                continue
+            }
+        } else if c == 45u8 || is_digit(c) {
+            i = read_number(t, i, mut cell)
+            if i == 0 { fail JsonError {} }
+        } else {
+            let word = if i + 4 <= t.len() { std.bytes.load_u32_le(t, i) } else { 0u32 }
+            if word == 0x65757274 { cell = Cell { a: BOOL, b: 1 }; i += 4 }
+            else if word == 0x736c6166 && byte_at(t, i + 4) == 101u8 { cell = Cell { a: BOOL, b: 0 }; i += 5 }
+            else if word == 0x6c6c756e { i += 4 }
+            else { fail JsonError {} }
+        }
+        cells.push(cell)
+        // behind a value: the next one, or the end of what is around
+        loop {
+            if depth == 0 {
+                if skip_space(t, i) != t.len() { fail JsonError {} }
+                let j = Json { text, cells: move cells, plain: move plain, places: move places }
+                j.note_top()
+                return j
+            }
+            counts[depth] += 1
+            i = skip_space(t, i)
+            let c = byte_at(t, i)
+            i += 1
+            if c == 44u8 {
+                i = skip_space(t, i)
+                if object { i = read_key(t, i, mut met[depth], mut cells, mut plain); if i == 0 { fail JsonError {} } }
+                break
+            }
+            if c != (if object { 125u8 } else { 93u8 }) { fail JsonError {} }
+            let at = above[depth].to_u64()
+            let (n, end) = (counts[depth], cells.len())
+            let a = cells[at].a
+            if !object { if end - at - 1 == n { a = a | FLAT } else if n > 4 { a = a | places.len() + 1 << 16; let k = at + 1; while k < end { places.push(k.to_u32()); k = if cells[k].a & NESTED != 0 { cells[k].b >> 32 } else { k + 1 } } } }
+            else if met[depth] != ~0 { a = a | SINGLE }
+            cells[at] = Cell { a, b: end << 32 | n }
+            depth -= 1
+            if depth > 0 { object = cells[above[depth].to_u64()].a & KIND == OBJECT }
+        }
+    }
+}
+/// Notes a key by two bits of its hash. Once both have been there before, all bits are set, as it may be the same key
+@inline(always) @overflow(wrap) priv fn meet(mut met: u64, hash: u64) { let b = 1u64 << (hash & 63) | 1u64 << (hash >> 6 & 63); met = if met & b == b { ~0 } else { met | b } }
+/// Reads a key with its colon. The answer is where its value begins, or 0
+@inline(always) @overflow(wrap)
+priv fn read_key(t: [u8], from: u64, mut met: u64, mut cells: Vec<Cell>, mut plain: Vec<u8>) -> u64 {
+    if byte_at(t, from) != 34u8 { return 0 }
+    let stop = string_stop(t, from + 1)
+    let i = stop + 1
+    let n = stop - from - 1
+    if byte_at(t, stop) == 34u8 { let h = hash_at(t, from + 1, n); meet(mut met, h); cells.push(Cell { a: TEXT | (from + 1) << 16, b: h << 32 | n }) }
+    else {
+        let c = Cell { a: 0, b: 0 }
+        i = read_escaped(t, from + 1, stop, mut plain, mut c)
+        if i == 0 { return 0 }
+        let h = hash_at(plain, c.a >> 16, c.b)
+        meet(mut met, h)
+        cells.push(Cell { a: c.a, b: h << 32 | c.b })
+    }
+    i = skip_space(t, i)
+    if byte_at(t, i) != 58u8 { return 0 }
+    skip_space(t, i + 1)
+}
+
+@overflow(wrap)
+priv fn Json.note_top(mut j: Json) {
+    if j.cells[0].a & (KIND | SINGLE) != OBJECT | SINGLE { return }
+    let w = j.cursor(0)
+    loop { let x = j.next_value(mut w); if x == 0 { break }; j.top[j.key_hash_of(x) & 31] = x.to_u32() }
+}
+
+// ---- cells by their numbers
+
+/// Whether two short texts are the same
+@inline(always) @overflow(wrap) priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() { return false }
+    if n >= 8 { return std.bytes.load_u64_le(a, 0) == std.bytes.load_u64_le(b, 0) && std.bytes.load_u64_le(a, n - 8) == std.bytes.load_u64_le(b, n - 8) && (n <= 16 || a == b) }
+    if n >= 4 { return std.bytes.load_u32_le(a, 0) == std.bytes.load_u32_le(b, 0) && std.bytes.load_u32_le(a, n - 4) == std.bytes.load_u32_le(b, n - 4) }
+    for i in 0..n { if a[i] != b[i] { return false } }
+    true
+}
+
+@inline priv fn Json.behind(j: Json, at: u64) -> u64 { if j.cells[at].a & NESTED != 0 { j.cells[at].b >> 32 } else { at + 1 } }
+/// The text of a string or key
+@inline @overflow(wrap) priv fn Json.bytes(j: Json, at: u64) -> [u8] from { j } {
+    let c = j.cells[at]
+    let (from, n) = (c.a >> 16, c.b & 0xffffffff)
+    if c.a & ESCAPED != 0 { return j.plain.view_of()[from..from + n] }
+    j.text[from..from + n]
+}
+pub fn Json.root(j: Json) -> JsonValue from { j } { JsonValue { doc: j, at: 0 } }
+
+@inline priv fn JsonValue.cell(v: JsonValue) -> Cell { v.doc.cells[v.at] }
+@inline priv fn JsonValue.kind(v: JsonValue) -> u64 { v.cell().a & KIND }
+@inline pub fn JsonValue.is_null(v: JsonValue) -> bool { v.kind() == NULL }
+@inline pub fn JsonValue.is_bool(v: JsonValue) -> bool { v.kind() == BOOL }
+@inline pub fn JsonValue.is_number(v: JsonValue) -> bool { v.kind() == NUMBER }
+@inline pub fn JsonValue.is_text(v: JsonValue) -> bool { v.kind() == TEXT }
+@inline pub fn JsonValue.is_list(v: JsonValue) -> bool { v.kind() == LIST }
+@inline pub fn JsonValue.is_object(v: JsonValue) -> bool { v.kind() == OBJECT }
+/// How many things a list or an object has, or how many bytes a string has. Nothing else has any
+@inline pub fn JsonValue.len(v: JsonValue) -> u64 { let c = v.cell(); if c.a & KIND >= TEXT { c.b & 0xffffffff } else { 0 } }
+/// The value of a key. The last one counts if there are several
+@inline pub fn JsonValue.get(v: JsonValue, key: str) -> Option<JsonValue> from { v } { let at = v.find(key, json_key_hash(key)); if at == 0 { .None } else { .Some(JsonValue { doc: v.doc, at }) } }
+/// Which cell the value of a key is, or 0
+@overflow(wrap)
+priv fn JsonValue.find(v: JsonValue, key: str, hash: u64) -> u64 {
+    let c = v.cell()
+    if c.a & KIND != OBJECT { return 0 }
+    let b: [u8] = key
+    let want = hash << 32 | b.len()
+    if v.at == 0 {
+        let x = v.doc.top[hash & 31].to_u64()
+        if x != 0 { if v.doc.cells[x - 1].b == want && v.doc.cells[x].a & HIDDEN == 0 && same_bytes(v.doc.bytes(x - 1), b) { return x } }
+    }
+    let (i, found) = (v.at + 1, 0u64)
+    for _k in 0..c.b & 0xffffffff {
+        if v.doc.cells[i].b == want { if v.doc.cells[i + 1].a & HIDDEN == 0 && same_bytes(v.doc.bytes(i), b) { found = i + 1; if c.a & SINGLE != 0 { return found } } }
+        i = v.doc.behind(i + 1)
+    }
+    found
+}
+/// Number `i` of the list under a key
+pub fn JsonValue.item(v: JsonValue, key: str, i: u64) -> Option<JsonValue> from { v } {
+    let all = v.find(key, json_key_hash(key))
+    if all == 0 { return .None }
+    let at = JsonValue { doc: v.doc, at: all }.place_of(i)
+    if at == 0 { .None } else { .Some(JsonValue { doc: v.doc, at }) }
+}
+/// What an object has under a name in its "extensions"
+pub fn JsonValue.extension(v: JsonValue, name: str) -> Option<JsonValue> from { v } {
+    let all = v.find("extensions", json_key_hash("extensions"))
+    if all == 0 { return .None }
+    let at = JsonValue { doc: v.doc, at: all }.find(name, json_key_hash(name))
+    if at == 0 { .None } else { .Some(JsonValue { doc: v.doc, at }) }
+}
+/// `get` and `at` for what may not be there, so that one can ask for things inside of things
+@inline pub fn json_get(v: Option<JsonValue>, key: str) -> Option<JsonValue> from { v } { let .Some(x) = v else { return .None }; let at = x.find(key, json_key_hash(key)); if at == 0 { .None } else { .Some(JsonValue { doc: x.doc, at }) } }
+@inline pub fn json_at(v: Option<JsonValue>, i: u64) -> Option<JsonValue> from { v } { let .Some(x) = v else { return .None }; let at = x.place_of(i); if at == 0 { .None } else { .Some(JsonValue { doc: x.doc, at }) } }
+/// What an object has under a name in its "extensions"
+pub fn json_extension(v: Option<JsonValue>, name: str) -> Option<JsonValue> from { v } {
+    let .Some(x) = v else { return .None }
+    let all = x.find("extensions", json_key_hash("extensions"))
+    if all == 0 { return .None }
+    let at = JsonValue { doc: x.doc, at: all }.find(name, json_key_hash(name))
+    if at == 0 { .None } else { .Some(JsonValue { doc: x.doc, at }) }
+}
+/// Number `i` of a list
+@inline pub fn JsonValue.at(v: JsonValue, i: u64) -> Option<JsonValue> from { v } { let at = v.place_of(i); if at == 0 { .None } else { .Some(JsonValue { doc: v.doc, at }) } }
+/// Which cell number `i` of a list is, or 0
+@inline @overflow(wrap)
+priv fn JsonValue.place_of(v: JsonValue, i: u64) -> u64 {
+    let c = v.cell()
+    if c.a & KIND != LIST || i >= c.b & 0xffffffff { return 0 }
+    if c.a & FLAT != 0 { return v.at + 1 + i }
+    let from = c.a >> 16
+    if from != 0 { return v.doc.places[from - 1 + i].to_u64() }
+    let k = v.at + 1
+    for _n in 0..i { k = v.doc.behind(k) }
+    k
+}
+/// The number. None if this is something else, or too large
+@inline pub fn JsonValue.as_f64(v: JsonValue) -> Option<f64> { let c = v.cell(); if c.a & (KIND | HUGE) == NUMBER { .Some(f64.from_bits(c.b)) } else { .None } }
+/// A number from 0 on that is written without a point and exponent
+pub fn JsonValue.as_u64(v: JsonValue) -> Option<u64> {
+    let c = v.cell()
+    if c.a & (KIND | PLAIN_WHOLE) != NUMBER | PLAIN_WHOLE || c.b >> 63 != 0 { return .None }
+    let f = f64.from_bits(c.b)
+    if f < 9007199254740992.0 { return .Some(f.to_u64()) }
+    try { .Some(std.num.parse_u64(str.from_utf8_lossy(v.number_text()))?) } catch { _ => .None }
+}
+pub fn JsonValue.as_i64(v: JsonValue) -> Option<i64> {
+    let c = v.cell()
+    if c.a & (KIND | PLAIN_WHOLE) != NUMBER | PLAIN_WHOLE { return .None }
+    let f = f64.from_bits(c.b)
+    if f.abs() < 9007199254740992.0 { return .Some(f.to_i64()) }
+    try { .Some(std.num.parse_i64_bytes(v.number_text())?) } catch { _ => .None }
+}
+@inline pub fn JsonValue.as_bool(v: JsonValue) -> Option<bool> { let c = v.cell(); if c.a & KIND == BOOL { .Some(c.b != 0) } else { .None } }
+/// The text of a string
+@inline pub fn JsonValue.as_bytes(v: JsonValue) -> Option<[u8]> from { v } { if v.kind() == TEXT { .Some(v.doc.bytes(v.at)) } else { .None } }
+pub fn JsonValue.as_str(v: JsonValue) -> Option<str> { if v.kind() == TEXT { .Some(str.from_utf8_lossy(v.doc.bytes(v.at))) } else { .None } }
+/// Whether this is a string with this text
+@inline pub fn JsonValue.is_str(v: JsonValue, text: str) -> bool { if v.kind() != TEXT { return false }; let b: [u8] = text; v.doc.bytes(v.at) == b }
+/// A number as the file has it
+priv fn JsonValue.number_text(v: JsonValue) -> [u8] from { v } {
+    let from = v.cell().a >> 16
+    let t: [u8] = v.doc.text
+    let i = from
+    while i < t.len() { let c = t[i]; if !(is_digit(c) || c == 45u8 || c == 43u8 || c == 46u8 || c | 32u8 == 101u8) { break }; i += 1 }
+    t[from..i]
+}
+
+/// The keys and values of an object, in order: `let f = v.fields(); while f.next() is .Some(x) { x.key_is("name"); x.value }`
+@derive(Copy) pub struct JsonFields { priv doc: view Json, priv at: u64, priv left: u64 }
+@derive(Copy) pub struct JsonField { priv key_at: u64, value: JsonValue }
+@inline pub fn JsonValue.fields(v: JsonValue) -> JsonFields from { v } { JsonFields { doc: v.doc, at: v.at + 1, left: if v.kind() == OBJECT { v.cell().b & 0xffffffff } else { 0 } } }
+@inline @overflow(wrap) pub fn JsonFields.next(mut f: JsonFields) -> Option<JsonField> from { f } {
+    while f.left > 0 {
+        let at = f.at
+        f.left -= 1
+        f.at = f.doc.behind(at + 1)
+        if f.doc.cells[at + 1].a & HIDDEN == 0 { return .Some(JsonField { key_at: at, value: JsonValue { doc: f.doc, at: at + 1 } }) }
+    }
+    .None
+}
+@inline pub fn JsonField.key(f: JsonField) -> [u8] from { f } { f.value.doc.bytes(f.key_at) }
+/// Whether this is the key
+@inline pub fn JsonField.is(f: JsonField, key: str) -> bool { let b: [u8] = key; same_bytes(f.value.doc.bytes(f.key_at), b) }
+pub fn JsonField.text(f: JsonField) -> str { str.from_utf8_lossy(f.key()) }
+@inline pub fn JsonField.hash(f: JsonField) -> u64 { f.value.doc.cells[f.key_at].b >> 32 }
+
+// ---- changes, for the validator. Values are named by the numbers of their cells, as no one can look at JSON while it changes
+
+/// Where in the list of cells a value is. 0 is the root
+@inline pub fn JsonValue.cell_index(v: JsonValue) -> u64 { v.at }
+/// Another value of the same JSON, by its cell
+@inline pub fn JsonValue.of_cell(v: JsonValue, at: u64) -> JsonValue from { v } { JsonValue { doc: v.doc, at } }
+@inline pub fn Json.value_of(j: Json, at: u64) -> JsonValue from { j } { JsonValue { doc: j, at } }
+/// The key of a value in an object
+@inline pub fn Json.key_of(j: Json, at: u64) -> [u8] from { j } { j.bytes(at - 1) }
+@inline pub fn Json.key_is(j: Json, at: u64, key: str) -> bool { let b: [u8] = key; same_bytes(j.bytes(at - 1), b) }
+@inline pub fn Json.key_hash_of(j: Json, at: u64) -> u64 { j.cells[at - 1].b >> 32 }
+/// Goes through the values of an object while they change
+@derive(Copy) pub struct JsonCursor { priv at: u64, priv left: u64 }
+@inline pub fn Json.cursor(j: Json, at: u64) -> JsonCursor { let c = j.cells[at]; JsonCursor { at: at + 1, left: if c.a & KIND == OBJECT { c.b & 0xffffffff } else { 0 } } }
+/// The next value of an object, with those that are hidden, or 0
+@inline @overflow(wrap) pub fn Json.next_value(j: Json, mut c: JsonCursor) -> u64 { if c.left == 0 { return 0 }; let at = c.at + 1; c.left -= 1; c.at = j.behind(at); at }
+/// Says that no key of an object is there twice, apart from hidden ones, so that `get` can stop at the first one
+@inline pub fn Json.make_single(mut j: Json, at: u64) { j.cells[at].a = j.cells[at].a | SINGLE }
+/// Takes a value out of its object
+@inline pub fn Json.hide(mut j: Json, at: u64) { j.cells[at].a = j.cells[at].a | HIDDEN }
+/// Makes null of a value
+@inline pub fn Json.make_null(mut j: Json, at: u64) { j.cells[at].a = j.cells[at].a & NESTED }
+/// Makes an empty object of a value
+pub fn Json.make_empty(mut j: Json, at: u64) { let c = j.cells[at]; j.cells[at] = Cell { a: c.a & NESTED | OBJECT, b: c.b >> 32 << 32 } }
+
+/// The same as a tree
+pub fn JsonValue.to_value(v: JsonValue) -> std.json.Value {
+    let o = std.bytes.Bytes.new()
+    v.write(mut o)
+    try { std.json.Value.parse_bytes(o.view_of())? } catch { _ => .Null }
+}
+/// Writes the value without spaces
+pub fn JsonValue.write(v: JsonValue, mut o: std.bytes.Bytes) {
+    let c = v.cell()
+    let k = c.a & KIND
+    if k == NUMBER { o.push_bytes(v.number_text()) }
+    else if k == TEXT { std.json.push_str_bytes(mut o, v.doc.bytes(v.at)) }
+    else if k == BOOL { o.push_str(if c.b != 0 { "true" } else { "false" }) }
+    else if k == LIST { o.push_str("["); for i in 0..v.len() { if i > 0 { o.push_str(",") }; if v.at(i) is .Some(x) { x.write(mut o) } }; o.push_str("]") }
+    else if k == OBJECT {
+        o.push_str("{")
+        let (f, first) = (v.fields(), true)
+        while f.next() is .Some(x) { if !first { o.push_str(",") }; first = false; std.json.push_str_bytes(mut o, x.key()); o.push_str(":"); x.value.write(mut o) }
+        o.push_str("}")
+    } else { o.push_str("null") }
+}

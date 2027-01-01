@@ -130,3 +130,61 @@ test "addresses with data in capitals and without padding, and a matrix that end
         assert g.accessor_f32(gltf.AccessorId { at: 0 }) == .Some([1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])
     }
 }
+/// Accessors with the same numbers, in different places and ways
+priv fn copies() -> gltf.Gltf {
+    let g = gltf.Gltf { asset: gltf.Asset { version: "2.0" } }
+    let a: Vec<f32> = [i.to_f32() * 0.5 for i in 0..300u64]
+    let _ = g.add_accessor_f32(a, .Vec3, .None)
+    let _ = g.add_accessor_f32(a, .Vec3, .None)
+    // one number in the middle is different, which a look at a few places misses
+    a[151] = 7.25
+    let _ = g.add_accessor_f32(a, .Vec3, .None)
+    g.accessors[2].min = g.accessors[0].min.clone()
+    g.accessors[2].max = g.accessors[0].max.clone()
+    a[151] = 75.5
+    // with gaps
+    let b = std.bytes.Bytes.new()
+    for i in 0..100u64 { for k in 0..3u64 { b.push_u32_le(a[i * 3 + k].to_bits()) }; b.push_u32_le(0xffffffff) }
+    let v = g.add_buffer_view(b.view_of(), .None)
+    g.buffer_views[v.at].byte_stride = .Some(16)
+    let x = g.accessors[0].clone()
+    x.buffer_view = .Some(v)
+    g.accessors.push(move x)
+    g
+}
+test "equal accessors are joined, wherever their data is" {
+    let g = copies()
+    for i in [1u64, 3] { assert (g.accessor_f32(gltf.AccessorId { at: i }) ?? []) == (g.accessor_f32(gltf.AccessorId { at: 0 }) ?? []) }
+    g.meshes.push(gltf.Mesh { primitives: [gltf.Primitive { attributes: [("POSITION", gltf.AccessorId { at: i })] } for i in 0..4u64] })
+    try { g.dedup([])? } catch { gltf.UnknownExtensions { .. } => { assert false } }
+    assert g.accessors.len() == 2
+    assert [p.attributes[0].1.at for p in g.meshes[0].primitives] == [0u64, 0, 1, 0]
+}
+test "a mesh loses the parts that lost what they need" {
+    let g = copies()
+    g.meshes.push(gltf.Mesh { primitives: [gltf.Primitive { attributes: [("POSITION", gltf.AccessorId { at: i })] } for i in 0..4u64] })
+    g.meshes.push(gltf.Mesh { primitives: [gltf.Primitive { attributes: [("POSITION", gltf.AccessorId { at: 2 })] }] })
+    g.nodes.push(gltf.Node { mesh: .Some(gltf.MeshId { at: 1 }) })
+    try { g.remove(.Accessor, [0, 2], [])? } catch { gltf.UnknownExtensions { .. } => { assert false } }
+    assert g.meshes.len() == 1 && [p.attributes[0].1.at for p in g.meshes[0].primitives] == [0u64, 1]
+    assert g.nodes.len() == 1 && g.nodes[0].mesh is .None
+}
+test "integers and accessors that lie outside" {
+    let g = gltf.Gltf { asset: gltf.Asset { version: "2.0" } }
+    let _ = g.add_indices([5, 6, 70000])
+    let _ = g.add_indices([5, 6, 7])
+    assert (g.accessor_u32(gltf.AccessorId { at: 0 }) ?? []) == [5u32, 6, 70000] && (g.accessor_u32(gltf.AccessorId { at: 1 }) ?? []) == [5u32, 6, 7]
+    assert (g.accessor_f32(gltf.AccessorId { at: 1 }) ?? []) == [5.0f32, 6.0, 7.0]
+    g.accessors[1].count = 4
+    assert g.accessor_u32(gltf.AccessorId { at: 1 }) is .None && g.accessor_f32(gltf.AccessorId { at: 1 }) is .None && g.accessor_u32(gltf.AccessorId { at: 9 }) is .None && g.accessor_f32(gltf.AccessorId { at: 9 }) is .None
+    g.accessors[1].count = 0xffffffffffffffff
+    assert g.accessor_bytes(gltf.AccessorId { at: 1 }) is .None && g.accessor_u32(gltf.AccessorId { at: 1 }) is .None
+    try { g.dedup([])? } catch { gltf.UnknownExtensions { .. } => { assert false } }
+    assert g.accessors.len() == 2
+}
+test "references that lead nowhere are left out when saving" {
+    let g = box_of(BOX.replace("\"mesh\":0,\"skin\":0", "\"mesh\":9,\"skin\":0"))?
+    let again = gltf.open(g.to_glb(), [])?
+    assert again.nodes.len() == 3 && again.nodes[1].mesh == .Some(gltf.MeshId { at: 0 }) && again.nodes[2].mesh is .None && again.nodes[2].skin is .Some(_)
+}
+priv fn box_of(json: str) -> gltf.Gltf fails { gltf.Error } { gltf.open(std.bytes.of_str(json), [])? }

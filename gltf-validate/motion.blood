@@ -6,13 +6,13 @@ namespace gltf_validate
 @derive(Copy, Eq) priv enum Aim { Lost, Unknown, Flag, Turn, Numbers { parts: u64 } }
 
 /// Follows a pointer by the schemas, as a property that isn't in the file can move too
-priv fn aim(d: Option<view std.json.Value>, m: Model, pointer: str) -> Aim {
+priv fn aim(d: Option<gltf.JsonValue>, m: Model, pointer: str) -> Aim {
     let parts = pointer.split("/")
     if parts.len() < 2 { return .Lost }
     step(d, m, parts, 1, GLTF)
 }
 /// Goes on from part `from` in an object of a type
-priv fn step(v: Option<view std.json.Value>, m: Model, parts: Vec<str>, from: u64, kind: u64) -> Aim {
+priv fn step(v: Option<gltf.JsonValue>, m: Model, parts: Vec<str>, from: u64, kind: u64) -> Aim {
     let at = from
     if at < parts.len() {
         let key = parts[at].replace("~1", "/").replace("~0", "~")
@@ -44,15 +44,15 @@ priv fn step(v: Option<view std.json.Value>, m: Model, parts: Vec<str>, from: u6
     }
     .Lost
 }
-priv fn number(s: str) -> u64 { let b = std.bytes.of_str(s); if b.len() == 0 || b.len() > 9 { return NONE }; let n = 0u64; for x in b { if x < 48u8 || x > 57u8 { return NONE }; n = n * 10 + (x - 48u8).to_u64() }; n }
+priv fn number(s: str) -> u64 { let b = raw(s); if b.len() == 0 || b.len() > 9 { return NONE }; let n = 0u64; for x in b { if x < 48u8 || x > 57u8 { return NONE }; n = n * 10 + (x - 48u8).to_u64() }; n }
 
-priv fn animations(mut c: Check, d: Option<view std.json.Value>, mut m: Model) {
+priv fn animations(mut c: Check, d: Option<gltf.JsonValue>, mut m: Model) {
     let all = get(d, "animations")
     let top = c.enter("animations")
     for i in 0..count(all) { let was = c.enter_at(i); animation(mut c, d, item(all, i), mut m); c.leave(was) }
     c.leave(top)
 }
-priv fn animation(mut c: Check, d: Option<view std.json.Value>, v: Option<view std.json.Value>, mut m: Model) {
+priv fn animation(mut c: Check, d: Option<gltf.JsonValue>, v: Option<gltf.JsonValue>, mut m: Model) {
     let (samplers, channels) = (get(v, "samplers"), get(v, "channels"))
     if !is_list(samplers) || !is_list(channels) { return }
     let used: Vec<bool> = Vec.filled(count(samplers), false)
@@ -68,7 +68,7 @@ priv fn animation(mut c: Check, d: Option<view std.json.Value>, v: Option<view s
             if x.parts != 1 || !(x.component is .F32) || x.normalized { c.note("ANIMATION_SAMPLER_INPUT_ACCESSOR_INVALID_FORMAT", "Times have to be single numbers in f32, not ${format(x)}") }
             else if x.good { m.todo.push(Todo { accessor: a, job: .Times, pointer: c.here() }) }
             if !(x.low && x.high) { c.note("ANIMATION_SAMPLER_INPUT_ACCESSOR_WITHOUT_BOUNDS", "Times need min and max") }
-            if text(s, "interpolation") == "CUBICSPLINE" && (x.count < 2 || x.count == NONE) { c.note("ANIMATION_SAMPLER_INPUT_ACCESSOR_TOO_FEW_ELEMENTS", "A cubic spline needs 2 times or more") }
+            if says(s, "interpolation", "CUBICSPLINE") && (x.count < 2 || x.count == NONE) { c.note("ANIMATION_SAMPLER_INPUT_ACCESSOR_TOO_FEW_ELEMENTS", "A cubic spline needs 2 times or more") }
             c.leave(at)
         }
         if b != NONE {
@@ -129,10 +129,10 @@ priv fn animation(mut c: Check, d: Option<view std.json.Value>, v: Option<view s
     for i in 0..used.len() { if !used[i] { let was = c.enter("samplers"); let _ = c.enter_at(i); c.note("UNUSED_OBJECT", "Nothing refers to this"); c.leave(was) } }
 }
 /// The values of a channel, at its sampler
-priv fn output(mut c: Check, s: Option<view std.json.Value>, mut m: Model, to: Aim, path: str) {
+priv fn output(mut c: Check, s: Option<gltf.JsonValue>, mut m: Model, to: Aim, path: str) {
     let (a, b) = (whole(s, "input"), whole(s, "output"))
     if b == NONE { return }
-    let (x, cubic) = (m.accessors[b], text(s, "interpolation") == "CUBICSPLINE")
+    let (x, cubic) = (m.accessors[b], says(s, "interpolation", "CUBICSPLINE"))
     let (f, small) = (x.component is .F32 && !x.normalized, x.normalized && x.component is .I8 | .U8 | .I16 | .U16)
     // Extra weights are a list of single numbers. Properties behind a pointer can be whole numbers too
     let (ok, each) = match to {

@@ -22,17 +22,35 @@ fn Acc.size(a: Acc) -> (u64, u64) {
     let wide = (column + 3) / 4 * 4
     (wide * (a.columns - 1) + column, wide * a.columns)
 }
-fn Acc.of(v: Option<view std.json.Value>) -> Acc {
-    let kind = gltf.ElementType.from_name(text(v, "type"))
-    let columns: u64 = match kind { .Mat2 => 2, .Mat3 => 3, .Mat4 => 4, _ => 1 }
-    let s = get(v, "sparse")
-    let (i, x) = (get(s, "indices"), get(s, "values"))
-    let sparse: Option<Sparse> = if has(s, "count") { .Some(Sparse { count: whole(s, "count"), indices: Part { view: whole(i, "bufferView"), from: begins(i) }, component: component_of(i), values: Part { view: whole(x, "bufferView"), from: begins(x) } }) } else { .None }
-    Acc { view: whole(v, "bufferView"), from: begins(v), component: component_of(v), normalized: truth(v, "normalized"), count: whole(v, "count"), parts: kind.component_count(), rows: kind.component_count() / columns, columns, sparse }
+fn Acc.of(v: Option<gltf.JsonValue>) -> Acc {
+    let r = Acc { view: NONE, from: 0, component: gltf.ComponentType.from_number(0), normalized: false, count: NONE, parts: 0, rows: 0, columns: 1, sparse: .None }
+    let .Some(all) = v else { return r }
+    // Only keys of the schema are left, so that their hashes are enough
+    let f = all.fields()
+    while f.next() is .Some(e) {
+        let (h, x) = (e.hash(), e.value)
+        if h == BUFFER_VIEW_HASH { r.view = whole_of(.Some(x)) }
+        else if h == BYTE_OFFSET_HASH { r.from = whole_of(.Some(x)) }
+        else if h == COMPONENT_TYPE_HASH { r.component = component_of(v) }
+        else if h == NORMALIZED_HASH { r.normalized = x.as_bool() ?? false }
+        else if h == COUNT_HASH { r.count = whole_of(.Some(x)) }
+        else if h == TYPE_HASH {
+            let kind = gltf.ElementType.from_name(x.as_str() ?? "")
+            r.columns = match kind { .Mat2 => 2, .Mat3 => 3, .Mat4 => 4, _ => 1 }
+            r.parts = kind.component_count()
+            r.rows = r.parts / r.columns
+        }
+        else if h == SPARSE_HASH {
+            let s: Option<gltf.JsonValue> = .Some(x)
+            let (i, y) = (get(s, "indices"), get(s, "values"))
+            if has(s, "count") { r.sparse = .Some(Sparse { count: whole(s, "count"), indices: Part { view: whole(i, "bufferView"), from: begins(i) }, component: component_of(i), values: Part { view: whole(y, "bufferView"), from: begins(y) } }) }
+        }
+    }
+    r
 }
-priv fn component_of(v: Option<view std.json.Value>) -> gltf.ComponentType { let n = whole(v, "componentType"); gltf.ComponentType.from_number(if n == NONE { 0 } else { n }) }
+priv fn component_of(v: Option<gltf.JsonValue>) -> gltf.ComponentType { let n = whole(v, "componentType"); gltf.ComponentType.from_number(if n == NONE { 0 } else { n }) }
 /// NONE if the offset is wrong
-priv fn begins(v: Option<view std.json.Value>) -> u64 { if has(v, "byteOffset") { whole(v, "byteOffset") } else { 0 } }
+priv fn begins(v: Option<gltf.JsonValue>) -> u64 { if has(v, "byteOffset") { whole(v, "byteOffset") } else { 0 } }
 
 /// Something that data.blood does with an accessor. The pointer is where its issues are
 @derive(Copy, Eq) priv enum Job { Unit, Tangent, Color, Times, Turns { cubic: bool }, Matrices, Indices { vertices: u64, triangles: bool, restart: bool } }
@@ -47,13 +65,23 @@ priv struct Paint { textures: Vec<(str, u64, u64)> = [], normal: bool = false, o
 @derive(Copy) priv struct Joint { parent: u64 = NONE, root: u64 = NONE, begin: u64 = 0, end: u64 = 0, looped: bool = false, mesh: u64 = NONE, skin: u64 = NONE, matrix: bool = false }
 struct Model { accessors: Vec<Acc>, views: Vec<View>, meshes: Vec<Mesh>, paints: Vec<Paint>, nodes: Vec<Joint>, todo: Vec<Todo> = [], bones: Vec<Bones> = [], quantized: bool = false }
 
-fn Model.of(d: Option<view std.json.Value>) -> Model {
+fn Model.of(d: Option<gltf.JsonValue>) -> Model {
     let (a, v, n) = (get(d, "accessors"), get(d, "bufferViews"), get(d, "nodes"))
-    let views: Vec<View> = []
+    let views: Vec<View> = Vec.with_capacity(count(v))
     for i in 0..count(v) {
-        let x = item(v, i)
-        let target = whole(x, "target")
-        views.push(View { buffer: whole(x, "buffer"), from: begins(x), length: whole(x, "byteLength"), stride: whole(x, "byteStride"), targeted: target != NONE, use: if target == 34962 { .Vertices } else if target == 34963 { .Indices } else { .Free } })
+        let r = View { buffer: NONE, from: 0, length: NONE, stride: NONE, targeted: false, use: .Free }
+        if item(v, i) is .Some(all) {
+            let f = all.fields()
+            while f.next() is .Some(e) {
+                let (h, x) = (e.hash(), whole_of(.Some(e.value)))
+                if h == BUFFER_HASH { r.buffer = x }
+                else if h == BYTE_OFFSET_HASH { r.from = x }
+                else if h == BYTE_LENGTH_HASH { r.length = x }
+                else if h == BYTE_STRIDE_HASH { r.stride = x }
+                else if h == TARGET_HASH { r.targeted = x != NONE; r.use = if x == 34962 { .Vertices } else if x == 34963 { .Indices } else { .Free } }
+            }
+        }
+        views.push(r)
     }
     Model { accessors: [Acc.of(item(a, i)) for i in 0..count(a)], views: move views, meshes: [Mesh {} for i in 0..count(get(d, "meshes"))], paints: [], nodes: [Joint { mesh: whole(item(n, i), "mesh"), skin: whole(item(n, i), "skin"), matrix: has(item(n, i), "matrix") } for i in 0..count(n)] }
 }

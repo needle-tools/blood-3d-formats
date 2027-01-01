@@ -1,0 +1,43 @@
+namespace gltf.json_tests
+
+/// The JSON as `std.json` reads it and as `gltf` does, without spaces. "-" if it can't be read
+priv fn theirs(b: [u8]) -> str { try { std.json.Value.parse_bytes(b)?.encode() } catch { _ => "-" } }
+priv fn ours(b: [u8]) -> str { try { gltf.parse_json(b)?.root().to_value().encode() } catch { _ => "-" } }
+
+test "values are the same as with std.json" {
+    for s in ["{}", "[]", " [ 1 , -2.5e3,0.1, 1e-7, 123456789012345678, -0, 1E400 ] ", "[true,false,null]", "\"\"", "3", "{\"a\":{\"b\":[[],{},[1,[2,3]]]},\"c\":\"d\"}", "[\"\\u00e4\\n\\\\ \\ud83d\\ude00\",\"\u{e4}\"]", "{\"\\u0061\":1}"] {
+        let b: [u8] = s
+        assert ours(b) == theirs(b)
+    }
+}
+test "damaged JSON gives an error" {
+    for s in ["", " ", "{", "[", "[1", "[1,", "[1,]", "{\"a\"", "{\"a\":", "{\"a\":1,}", "{a:1}", "[01]", "[1.]", "[.5]", "[+1]", "[1e]", "[-]", "tru", "\"a", "\"\\x\"", "\"\\u12\"", "[1] 2", "[1}", "\"a\nb\""] {
+        let b: [u8] = s
+        assert ours(b) == "-"
+    }
+    // not UTF-8
+    assert ours([255u8]) == "-" && ours([34u8, 195, 34]) == "-"
+}
+test "every cut and every changed byte is as with std.json" {
+    let text: [u8] = "{\"nodes\":[{\"name\":\"a \\\"b\\\" and more than sixteen\",\"rotation\":[0.5,-0.25,1e-3,1]},{\"mesh\":12,\"extras\":{\"k\":null}}],\"x\":true}"
+    for n in 0..text.len() { assert ours(text[..n]) == theirs(text[..n]) }
+    for i in 0..text.len() { for c in [34u8, 92, 44, 58, 91, 93, 123, 125, 48, 46, 101, 45, 32, 10, 0, 200] {
+        let b = text.to_vec()
+        b[i] = c
+        assert ours(b) == theirs(b)
+    } }
+}
+test "nesting ends in an error" {
+    let deep = std.bytes.Bytes.new()
+    for _i in 0..100000u64 { deep.push_byte(91u8) }
+    assert ours(deep.view_of()) == "-"
+}
+test "the last one of equal keys counts" {
+    let text: [u8] = "{\"accessors\":[1],\"b\":2,\"accessors\":[3,4],\"extensions\":{\"A\":1,\"A\":7}}"
+    let j = try { gltf.parse_json(text)? } catch { gltf.JsonError { .. } => { assert false; return } }
+    let r = j.root()
+    if r.get("accessors") is .Some(x) { assert x.len() == 2 } else { assert false }
+    if r.item("accessors", 0) is .Some(x) { assert x.as_u64() == .Some(3) } else { assert false }
+    if r.extension("A") is .Some(x) { assert x.as_u64() == .Some(7) } else { assert false }
+    assert r.get("c") is .None && r.item("accessors", 2) is .None && r.item("b", 0) is .None
+}
