@@ -1,7 +1,7 @@
 /// `gltf_load.cabi`: `gltf_load` for C and JavaScript. `gltf-load.wasm` is made from it.
 Package {
     name: "gltf_load.cabi"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "."
     caps: []
     deps: [Dep { name: "gltf_load" }]

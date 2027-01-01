@@ -1,7 +1,7 @@
 /// `blood_hdr`: Radiance .hdr files.
 Package {
     name: "blood_hdr"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "."
     test_caps: [.Scheduler]
 }

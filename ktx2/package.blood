@@ -1,7 +1,7 @@
 /// `blood_ktx2`: KTX2 files with UASTC and ETC1S for the GPU, or as pixels.
 Package {
     name: "blood_ktx2"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "."
     test_caps: [.Scheduler]
     deps: [Dep { name: "blood_deflate" }, Dep { name: "blood_zstd", caps: [.Scheduler] }]

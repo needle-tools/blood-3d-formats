@@ -1,7 +1,7 @@
 /// `blood_png.parallel`: decodes one PNG file with several cores. Apart from `blood_png`, because whoever installs it has to grant threads.
 Package {
     name: "blood_png.parallel"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "."
     test_caps: [.Scheduler]
     deps: [Dep { name: "blood_deflate" }, Dep { name: "blood_deflate.parallel", caps: [.Scheduler] }, Dep { name: "blood_png" }]

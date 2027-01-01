@@ -9,7 +9,7 @@ Every format is a small package of its own. Use the packages in Blood, or most o
 ## Quick start
 
 ```sh
-blood pkg add github:needle-tools/blood-3d-formats@v0.2.0 --name=gltf --path=gltf
+blood pkg add github:needle-tools/blood-3d-formats@v0.3.0 --name=gltf --path=gltf
 ```
 
 Open a model, make all materials rough, and write a GLB:
@@ -69,7 +69,7 @@ Add a package with its `--name` and `--path`. Blood adds what it depends on. No 
 Some packages use several CPU cores, marked with ⚡ below. Allow it with `--caps=Scheduler`:
 
 ```sh
-blood pkg add github:needle-tools/blood-3d-formats@v0.2.0 --name=gltf_compress --path=gltf-compress --caps=Scheduler
+blood pkg add github:needle-tools/blood-3d-formats@v0.3.0 --name=gltf_compress --path=gltf-compress --caps=Scheduler
 ```
 
 `blood_ktx2` also needs a grant for the Zstandard package that it uses. Put this line into your `package.blood` before you add it:

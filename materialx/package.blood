@@ -1,7 +1,7 @@
 /// `materialx`: reads MaterialX documents and turns their materials into numbers and WGSL for the shader of `blood-3d-formats`.
 Package {
     name: "materialx"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "."
     caps: []
     test_caps: [.Process, .Stdio, .Fs, .Net, .Clock]

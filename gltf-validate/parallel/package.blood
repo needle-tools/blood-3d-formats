@@ -1,7 +1,7 @@
 /// `gltf_validate.parallel`: checks a glTF file with several cores. Apart from `gltf_validate`, because whoever installs it has to grant threads.
 Package {
     name: "gltf_validate.parallel"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "."
     test_caps: [.Scheduler]
     deps: [Dep { name: "gltf" }, Dep { name: "gltf_validate" }]

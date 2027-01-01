@@ -1,7 +1,7 @@
 /// `gltf_load`: turns the JSON of a glTF 2.0 file into a GPU scene, one buffer that shaders and renderers read.
 Package {
     name: "gltf_load"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "."
     caps: []
     deps: [Dep { name: "gltf" }]

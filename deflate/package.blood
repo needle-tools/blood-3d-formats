@@ -1,7 +1,7 @@
 /// `blood_deflate`: deflate and zlib streams (RFC 1950 and 1951).
 Package {
     name: "blood_deflate"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "."
     caps: []
 }

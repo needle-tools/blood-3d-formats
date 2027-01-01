@@ -1,7 +1,7 @@
 /// `blood_webp.parallel`: decodes one WebP file with two cores. Apart from `blood_webp`, because whoever installs it has to grant threads.
 Package {
     name: "blood_webp.parallel"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "."
     test_caps: [.Scheduler]
     deps: [Dep { name: "blood_webp" }]

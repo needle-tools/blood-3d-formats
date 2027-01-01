@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased – ICC profiles and gain maps
+## 0.3.0 – 2027-01-01 – ICC profiles and gain maps
 
 ### Added
 

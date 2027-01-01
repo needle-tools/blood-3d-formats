@@ -1,7 +1,7 @@
 /// `needle_hull_effect`: draws a hull as ice, flames and nine other effects, for the glTF extension of that name.
 Package {
     name: "needle_hull_effect"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "."
     caps: []
     deps: [Dep { name: "gltf" }, Dep { name: "mesh_effects" }, Dep { name: "materialx" }]

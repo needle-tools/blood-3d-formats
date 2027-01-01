@@ -1,7 +1,7 @@
 /// `blood_icc`: ICC color profiles of images, and pixels converted to sRGB or linear light.
 Package {
     name: "blood_icc"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "."
     caps: []
     deps: [Dep { name: "blood_deflate" }]
