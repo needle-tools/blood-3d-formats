@@ -1,6 +1,6 @@
 # 🩸 blood-3d-formats
 
-Read, edit, validate, compress and write glTF files in [Blood](https://github.com/anomalyco/blood), with decoders and encoders for everything inside: Draco, meshopt, KTX2, WebP, AVIF, HDR environments, Gaussian splats and MaterialX.
+Read, edit, validate, compress and write glTF files in [Blood](https://github.com/anomalyco/blood), with decoders and encoders for everything inside: Draco, meshopt, KTX2, WebP, AVIF, HDR environments, Gaussian splats and MaterialX. ICC profiles and gain maps of ordinary images are supported, too.
 
 Draco meshes decode much faster than with Google's decoder, to exactly the same values. Textures can stay compressed all the way to the GPU. And unknown extensions survive when you edit a file.
 
@@ -103,6 +103,8 @@ grants: [Grant { via: ["blood_ktx2", "blood_zstd"], caps: [.Scheduler] }]
 | `blood_exr` ⚡ | [`exr/`](exr) | OpenEXR. Decoder and encoder |
 | `blood_deflate` | [`deflate/`](deflate) | deflate and zlib. Decoder |
 | `blood_zstd` ⚡ | [`zstd/`](zstd) | Zstandard. Decoder and encoder |
+| `blood_icc` | [`icc/`](icc) | ICC color profiles of PNG, JPEG, WebP, AVIF and HEIF files. Converts RGB, gray and CMYK pixels to sRGB or linear light |
+| `blood_gain_map` | [`gain-map/`](gain-map) | Gain maps of JPEG (Ultra HDR) and AVIF files: an SDR image that turns into HDR on displays that can show it. Reads, applies, makes and writes them |
 | `materialx` | [`materialx/`](materialx) | MaterialX materials as numbers and WGSL |
 
 ### Several cores for one file
@@ -195,7 +197,7 @@ Blood's own `image` package reads and writes ordinary JPEG and PNG pixels. `bloo
 | JPEG | Core | Blood's `image` | `blood_jpeg`: coefficients | Blood's `image` | 12-bit, lossless and arithmetic coding |
 | PNG | Core | Blood's `image` | `blood_png`: rows | Blood's `image` | – |
 | WebP | `EXT_texture_webp` | `blood_webp`: RGBA | `blood_webp`: YUV, if lossy without alpha | Lossless: Blood's `image` | Animations, lossy encoding |
-| AVIF | `EXT_texture_avif` | `blood_avif`: RGBA, half floats | `blood_avif`: YUV and alpha | `blood_avif` | Animations, gain maps, progressive layers, applying ICC profiles |
+| AVIF | `EXT_texture_avif` | `blood_avif`: RGBA, half floats | `blood_avif`: YUV and alpha | `blood_avif` | Animations, progressive layers |
 | KTX2 | `KHR_texture_basisu` | `blood_ktx2` | `blood_ktx2` | `blood_ktx2`, from encoded blocks | Arrays, volumes |
 | ↳ ETC1S | In KTX2 | RGBA | BC7, ETC2 | – | – |
 | ↳ UASTC | In KTX2 | RGBA | BC7, ASTC | – | – |
@@ -205,6 +207,38 @@ Blood's own `image` package reads and writes ordinary JPEG and PNG pixels. `bloo
 | OpenEXR | Environments | `blood_exr`: floats, half floats | `blood_exr`: chunks | `blood_exr` | Multi-part and deep files, encoding tiles |
 | Zstandard | In KTX2 | `blood_zstd` | – | `blood_zstd` | – |
 | deflate, zlib | In PNG, OpenEXR and KTX2 | `blood_deflate` | – | Blood's `std.compress` | – |
+
+### Color profiles and gain maps
+
+Decoders leave ICC profiles and gain maps alone: glTF requires that color profiles in textures are ignored. Use these packages for other images and for environments.
+
+| | PNG | JPEG | WebP | AVIF | Not supported |
+| --- | --- | --- | --- | --- | --- |
+| ICC profiles, `blood_icc` | Read | Read, also CMYK | Read | Read | Perceptual intent, black point compensation |
+| Gain maps, `blood_gain_map` | – | Read and write: ISO 21496-1, Ultra HDR. Read: Apple's older form | – | Read and write: ISO 21496-1 | HEIC |
+
+Convert decoded pixels to sRGB:
+
+```blood
+fn to_srgb(file: [u8], mut pixels: [u8]) fails { blood_icc.Error } {
+    blood_icc.Profile.of_image(file)?.rgba8_to_srgb8(mut pixels)?
+}
+```
+
+Make the HDR image of an AVIF file with a gain map, as linear half floats:
+
+```blood
+fn to_hdr(file: [u8]) -> Vec<u16> needs { std.tasks.Tasks } fails { blood_avif.Error, blood_gain_map.Error } {
+    let image = blood_avif.File.open(file)?
+    let base = image.decode_f16()?
+    let .Some(g) = image.gain_map()? else { return base }
+    let metadata = blood_gain_map.parse_iso(g.metadata)?
+    let map = blood_gain_map.Map.from_f16(g.image.decode_f16()?, g.image.width.to_u32(), g.image.height.to_u32(), 4)
+    let primaries = if metadata.in_base_space { image.primaries } else { g.primaries }
+    let options = blood_gain_map.Options { to_srgb: blood_avif.matrix_to_srgb(primaries) }
+    blood_gain_map.apply(base, image.width.to_u32(), image.height.to_u32(), map, metadata, options)?
+}
+```
 
 ## WebAssembly and C
 
@@ -216,12 +250,15 @@ Blood's own `image` package reads and writes ordinary JPEG and PNG pixels. `bloo
 
 | File | Size | gzip |
 | --- | --: | --: |
-| `avif_write.wasm`, encoder | 486 KB | 175 KB |
-| `avif.wasm`, decoder | 471 KB | 181 KB |
-| `gltf-load.wasm` | 287 KB | 112 KB |
+| `avif.wasm`, decoder | 498 KB | 188 KB |
+| `avif_write.wasm`, encoder | 474 KB | 174 KB |
+| `gltf-load.wasm` | 285 KB | 111 KB |
 | `ktx2.wasm` | 275 KB | 95 KB |
 | `draco.wasm` | 147 KB | 58 KB |
 | `webp.wasm` | 143 KB | 52 KB |
+| `icc.wasm` | 81 KB | 35 KB |
+| `gain-map_write.wasm`, making and writing | 63 KB | 28 KB |
+| `gain-map.wasm`, reading and applying | 51 KB | 22 KB |
 | `jpeg.wasm` | 49 KB | 19 KB |
 | `etc2.wasm` | 46 KB | 14 KB |
 | `meshopt.wasm` | 37 KB | 11 KB |

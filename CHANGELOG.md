@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased – ICC profiles and gain maps
+
+### Added
+
+- `blood_icc` finds the ICC profile in PNG, JPEG, WebP, AVIF and HEIF files, and converts RGB, gray and CMYK pixels to sRGB bytes or to linear half floats that keep colors outside of sRGB. It reads profiles of versions 2 and 4, with curves or lookup tables.
+- `blood_gain_map` reads gain maps of JPEG files with ISO 21496-1, Ultra HDR or Apple's older metadata, makes the HDR image for the headroom of a display, and makes and writes gain maps.
+- `blood_avif.File.gain_map()` and `add_gain_map()` read and write gain maps in AVIF files.
+- `blood_avif.File.decode_rgba16()` for images with more than 8 bits.
+- `icc.wasm`, `gain-map.wasm` and `gain-map_write.wasm`.
+
+### Fixed
+
+- `blood_avif` converts images with BT.2020 constant luminance and with ICtCp to RGB instead of refusing them.
+- Monochrome AVIF images that are written with `full_chroma` have the correct chroma format in their `av1C` box.
+
 ## 0.2.0 – 2027-01-01 – Smaller Draco files, much faster glTF
 
 ### Added
