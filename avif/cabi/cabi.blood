@@ -62,3 +62,34 @@ pub fn halves(src: [u8], used_bytes: u32, mut out: [u16]) -> u32 {
         } catch { _ => 0 }
     }
 }
+
+/// The gain map of a file. `metadata` gets its ISO 21496-1 metadata, for `gain_map_parse_iso`, and `out` up to 11 words: width, height and bits of the gain map; primaries, curve, matrix, whether
+/// the full range is used and bits of the image with the gain map applied, its brightest pixel and mean in candela per square metre, or 0; and whether the file recommends that one.
+/// Returns the bytes of the metadata, and writes none if they don't fit. 0 if there is no gain map, or if it can't be read
+@export("avif_gain_map")
+pub fn gain_map(src: [u8], used_bytes: u32, mut metadata: [u8], mut out: [u32]) -> u32 {
+    try {
+        let f = blood_avif.File.open(src[..std.num.min(used_bytes.to_u64(), src.len())])?
+        let .Some(g) = f.gain_map()? else { return 0 }
+        let (most, mean) = g.light ?? (0u32, 0u32)
+        let v = [g.image.width.to_u32(), g.image.height.to_u32(), g.image.depth, g.primaries, g.transfer, g.matrix, if g.full { 1 } else { 0 }, g.depth, most, mean, if g.preferred { 1 } else { 0 }]
+        for i in 0..v.len() { if i < out.len() { out[i] = v[i] } }
+        if g.metadata.len() <= metadata.len() { put(g.metadata, mut metadata, 0) }
+        g.metadata.len().to_u32()
+    } catch { _ => 0 }
+}
+
+/// The values of the gain map from 0 to 1, as half floats R G B A. `out` has room for width * height * 4 numbers of the gain map. 1 if it worked
+@export("avif_decode_gain_map")
+pub fn gain_map_halves(src: [u8], used_bytes: u32, mut out: [u16]) -> u32 {
+    provide { blood_avif.Alone } {
+        try {
+            let f = blood_avif.File.open(src[..std.num.min(used_bytes.to_u64(), src.len())])?
+            let .Some(g) = f.gain_map()? else { return 0 }
+            if g.image.width * g.image.height * 4 > out.len() { return 0 }
+            let v = g.image.decode_f16()?
+            let _ = std.slice.copy_from(mut out[..v.len()], v[..])
+            1
+        } catch { _ => 0 }
+    }
+}

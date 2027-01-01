@@ -1,0 +1,49 @@
+namespace blood_avif
+
+// Gain maps: an image item `tmap` says how to make the HDR image, or the SDR image, of the picture and a second one.
+
+/// What a file says about its gain map. `blood_gain_map` makes the other rendition with it
+pub struct GainMap {
+    /// The gain map as a picture of its own. `decode_f16` returns its values from 0 to 1 in R, G and B, and `decode_planes` its planes
+    image: File
+    /// ISO 21496-1 metadata, for `blood_gain_map.parse_iso`
+    metadata: Vec<u8>
+    /// Numbers of CICP for the other rendition, the one with the gain map applied. 2 if the file doesn't say them
+    primaries: u32, transfer: u32, matrix: u32, full: bool
+    /// Bits for each number that the other rendition needs, or 0 if the file doesn't say it
+    depth: u32
+    /// Its brightest pixel and brightest mean of a picture, in candela per square metre
+    light: Option<(u32, u32)>
+    /// Where its ICC profile is in the file, if it has one
+    profile: Option<(u64, u64)>
+    /// Whether the file recommends the other rendition over the picture itself, for programs that can use the gain map
+    preferred: bool
+}
+/// The gain map of a file, or nothing if it has none. This needs the whole file
+pub fn File.gain_map(f: File) -> Option<GainMap> from { f } fails { Error } {
+    if f.main.id != f.boxes.primary { return .None }
+    for l in f.boxes.links {
+        // its parts are the picture and then the gain map
+        if l.0 != name4("dimg") || l.2.len() != 2 || l.2[0] != f.main.id || l.2[1] == f.main.id { continue }
+        let .Some(ti) = f.boxes.find(l.1) else { continue }
+        let .Some(mi) = f.boxes.find(l.2[1]) else { continue }
+        let t = f.boxes.items[ti]
+        let m = f.boxes.items[mi]
+        if t.kind != name4("tmap") { continue }
+        if t.strange || m.strange { fail Error { why: "the gain map needs something that isn't known here" } }
+        let data = f.boxes.data(f.bytes, t)?
+        if data.len() < 2 { fail broken("a gain map without metadata") }
+        if data[0] != 0u8 { fail Error { why: "the gain map has a version that isn't known here" } }
+        let image = File.of(f.bytes, Boxes.open(f.bytes)?, m.clone(), .None, false)?
+        // its numbers aren't colors, so they have no curve and no primaries
+        image.primaries = 1
+        image.transfer = 8
+        let c = t.nclx ?? (2u32, 2u32, 2u32, true)
+        let preferred = false
+        for of in f.boxes.choices { for id in of { if id == f.main.id { break }; if id == t.id { preferred = true } } }
+        return .Some(GainMap { image, metadata: data[1..].to_vec(), primaries: c.0, transfer: c.1, matrix: c.2, full: c.3, depth: t.bits, light: t.light, profile: t.icc, preferred })
+    }
+    .None
+}
+/// From linear colors with the primaries of a number of CICP to linear sRGB, a row after the other. Nothing for those of sRGB, and for 2, which doesn't say any
+pub fn matrix_to_srgb(primaries: u32) -> Option<[f32; 9]> { if primaries == 1 || primaries == 2 { .None } else { .Some(times(invert(to_xyz(1)), to_xyz(primaries))) } }

@@ -1,0 +1,107 @@
+namespace blood_avif.gain_map_tests
+
+// Two small files that avifgainmaputil 1.4 made from generated images: one with an SDR base and a gain map of half the size, and one with an HDR base. The checksums are those of the gain map's
+// planes as avifgainmaputil extracts them
+
+const SDR_BASE: str = "AAAAJGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUF0bWFwAAAB3W1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAHBpY3QAAAAAAAAAAAAAAAAAAAAADnBpdG0AAAAAAAEAAAA6aWxvYwAAAABEAAADAAEAAAABAAAC3QAAAKkAAgAAAAEAAAIJAAAAjgADAAAAAQAAApcAAABGAAAAWmlpbmYAAAAAAAMAAAAaaW5mZQIAAAAAAQAAYXYwMUNvbG9yAAAAABlpbmZlAgAAAAACAAB0bWFwR01hcAAAAAAZaW5mZQIAAAEAAwAAYXYwMUdNYXAAAAAAHGlyZWYAAAAAAAAAEGRpbWcAAgACAAEAAwAAAM5pcHJwAAAAoWlwY28AAAAUaXNwZQAAAAAAAAAYAAAAEAAAABBwaXhpAAAAAAMICAgAAAAMYXYxQ4EgAAAAAAATY29scm5jbHgAAQANAAaAAAAAEHBpeGkAAAAAAwwMDAAAABNjb2xybmNseAAJABAACYAAAAAMY2xsaQPoAMgAAAAUaXNwZQAAAAAAAAAMAAAACAAAABNjb2xybmNseAACAAIAAoAAAAAlaXBtYQAAAAAAAAADAAEEAQKDBAACBAEFBgcAAwQIAoMJAAAAJGdycGwAAAAcYWx0cgAAAAAAAAAEAAAAAgAAAAIAAAABAAABhW1kYXQAAAAAAIAAAAAAAAAAAQCtvisAQAAA//GP4wBAAAAArIfjAEAAAAAAAAEAAAABAAAAAQAAAEAAAAABAAAAQP85tZEEAAAAAFQ0OwAgAAAAAAABAAAAAQAAAAEAAABAAAAAAQAAAED/upfxAQAAAABMRJ0AIAAAAAAAAQAAAAEAAAABAAAAQAAAAAEAAABAEgAKBTgMr7RIMjsXgmMEwkkkkygAAADLqPRP8/w/nkG47B56OaTbXzbPDJAeuSQ/tH8hD3rS44bt0nQO7anWLEgA5erSgBIACgg4EO/tICGg0jKaAReCYwTCSSSTKAAAAO6cHzCj1mrmOEPLKaF3btC31E9pTFQJeEOt2GCk5xWkbSL/4XCvB9SbqAroJ4C7Ae8DJV4qOfuHfDrSYdQFOZ5WCllJEajMoXjzdrE6jdJylu1UzvGnEX+LX/lAEK2Emk5tRy7jaG8R4a/Hs8nQ+8BxW1/AQb2oYssu4sdCdEHwd7P1M4jKinkboYiSjuE="
+const HDR_BASE: str = "AAAAJGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUF0bWFwAAABrG1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAHBpY3QAAAAAAAAAAAAAAAAAAAAADnBpdG0AAAAAAAEAAAA6aWxvYwAAAABEAAADAAEAAAABAAAC2wAAAGcAAgAAAAEAAAHYAAAAjgADAAAAAQAAAmYAAAB1AAAAWmlpbmYAAAAAAAMAAAAaaW5mZQIAAAAAAQAAYXYwMUNvbG9yAAAAABlpbmZlAgAAAAACAAB0bWFwR01hcAAAAAAZaW5mZQIAAAEAAwAAYXYwMUdNYXAAAAAAHGlyZWYAAAAAAAAAEGRpbWcAAgACAAEAAwAAAJ1pcHJwAAAAcWlwY28AAAAUaXNwZQAAAAAAAAAYAAAAEAAAABBwaXhpAAAAAAMKCgoAAAAMYXYxQ4EgQAAAAAATY29scm5jbHgACQAQAAmAAAAAE2NvbHJuY2x4AAEADQAGgAAAABNjb2xybmNseAACAAIAAoAAAAAkaXBtYQAAAAAAAAADAAEEAQKDBAACAwECBQADBAECgwYAAAAkZ3JwbAAAABxhbHRyAAAAAAAAAAQAAAACAAAAAgAAAAEAAAFybWRhdAAAAAAAwACub80AQAAAAAAAAAAAAAH/ihBZAgAAAACtORkAQAAAAAAAAQAAAAEAAAABAAAAQAAAAAEAAABA//k7NwAgAAAAVCLLACAAAAAAAAEAAAABAAAAAQAAAEAAAAABAAAAQP+66p8BAAAAAAmJfwAEAAAAAAABAAAAAQAAAAEAAABAAAAAAQAAAEASAAoFOBDv7VIyaheCYwTDDDDDKAAABO6cIXaBwaDFGmE/HCSQR5NFswxuAyJYGaIexyqHJoJ9/8bMetG6FMCIwgKDK3XzlZCUYYEndoiPdUyFm9BjtcA8KWtx9jhky9e6cf2HPO4DixhVwXM/6h56km8X6HASAAoIOBDv7WEiATIyWReCYwTDDDDDKAAABFfWs6TB/yJDwrGMEaIehx9Ti4ViHCdwI3IgLUM3TV2I/KMlEMXgwFPNw61wUzBzLuLPU3WJj5+pObsKnx4yjNn2WOao2yW5pUXwICKj"
+fn bytes_of(s: str) -> Vec<u8> { try { std.enc.base64_decode_vec(std.bytes.of_str(s), .Standard)? } catch { _ => [] } }
+@overflow(wrap)
+fn sum(p: blood_avif.Planes) -> u64 {
+    let s: u64 = 0xcbf29ce484222325
+    for v in [p.y[..], p.u[..], p.v[..], p.a[..]] { for x in v { s = (s ^ x.to_u64()) * 0x100000001b3 } }
+    s
+}
+fn word(x: [u8], at: u64) -> u32 { std.bytes.load_u32_be(x, at) }
+
+test "a gain map is a picture of its own" { provide { std.tasks.PoolTasks } {
+    let b = bytes_of(SDR_BASE)
+    let f = blood_avif.File.open(b)?
+    assert (f.width, f.height, f.primaries, f.transfer) == (24u64, 16u64, 1u32, 13u32)
+    let .Some(g) = f.gain_map()? else { assert false; return }
+    assert (g.image.width, g.image.height, g.image.depth) == (12u64, 8u64, 8u32)
+    assert sum(g.image.decode_planes()?) == 11513650997874605801
+    assert (g.primaries, g.transfer, g.matrix, g.depth) == (9u32, 16u32, 9u32, 12u32) && g.full && g.preferred
+    let (most, mean) = g.light ?? (0u32, 0u32)
+    assert (most, mean) == (1000u32, 200u32)
+    // versions, flags, and a headroom of 0
+    assert g.metadata.len() == 141 && g.metadata[4] == 0x80u8 && word(g.metadata, 5) == 0 && word(g.metadata, 9) == 1
+    // the numbers have no curve: half floats are the bytes divided by 255
+    let (px, halves) = (g.image.decode_rgba8()?, g.image.decode_f16()?)
+    for i in 0..px.len() { assert std.f32.abs(f16.to_f32(f16.from_bits(halves[i])) * 255.0 - px[i].to_f32()) < 0.55 }
+    let b = bytes_of(HDR_BASE)
+    let f = blood_avif.File.open(b)?
+    let .Some(g) = f.gain_map()? else { assert false; return }
+    assert (g.image.width, g.image.height, g.image.depth) == (24u64, 16u64, 10u32)
+    assert sum(g.image.decode_planes()?) == 12418927303397165122
+    assert (g.primaries, g.transfer, g.matrix, g.metadata[4]) == (1u32, 13u32, 6u32, 0xc0u8)
+} }
+
+test "a gain map goes into a file and comes out again" { provide { std.tasks.PoolTasks } {
+    let (px, map): (Vec<u8>, Vec<u8>) = ([], [])
+    for i in 0..40u64 * 30 { px.push((i % 251).to_u8()); px.push((i * 3 % 256).to_u8()); px.push((i / 7 % 256).to_u8()); px.push(if i % 5 == 0 { 100 } else { 255 }) }
+    for i in 0..10u64 * 8 { for c in 0..3u64 { map.push((i * 3 + c * 5).to_u8()) }; map.push(255) }
+    for gray in [false, true] { for deep in [false, true] {
+        if gray { for i in 0..map.len() / 4 { map[i * 4 + 1] = map[i * 4]; map[i * 4 + 2] = map[i * 4] } }
+        let how = blood_avif.Options.new()
+        how.full_chroma = true
+        if deep { how.depth = 12 }
+        let (a, b) = (blood_avif.encode_rgba8(px, 40, 30, blood_avif.Options.new())?, blood_avif.encode_rgba8(map, 10, 8, how)?)
+        let light: Option<(u32, u32)> = if gray { .Some((900, 300)) } else { .None }
+        let file = blood_avif.add_gain_map(a, b, [1u8, 2, 3][..], blood_avif.Rendition { light, ..blood_avif.Rendition.hdr() })?
+        let f = blood_avif.File.open(file)?
+        // the picture with its alpha is still the same, and so is that of the gain map
+        assert f.alpha && f.decode_rgba8()? == blood_avif.File.open(a)?.decode_rgba8()?
+        let .Some(g) = f.gain_map()? else { assert false; return }
+        assert g.metadata == [1u8, 2, 3] && g.preferred && g.image.depth == how.depth
+        assert sum(g.image.decode_planes()?) == sum(blood_avif.File.open(b)?.decode_planes()?)
+        assert (g.primaries, g.transfer, g.matrix, g.depth) == (9u32, 16u32, 9u32, 10u32)
+        assert g.light.is_some() == gray
+        // once is enough
+        assert (try { blood_avif.add_gain_map(file, b, [0u8][..], blood_avif.Rendition.hdr())?; false } catch { _ => true })
+    } }
+} }
+
+test "files without a gain map have none" { provide { std.tasks.PoolTasks } {
+    let px: Vec<u8> = Vec.filled(16 * 16 * 4, 200u8)
+    let b = blood_avif.encode_rgba8(px, 16, 16, blood_avif.Options.new())?
+    let f = blood_avif.File.open(b)?
+    assert f.gain_map()?.is_none()
+} }
+
+test "damaged gain maps give an error or none" { provide { std.tasks.PoolTasks } {
+    let x: u64 = 7
+    let (found, failed) = (0u64, 0u64)
+    for name in [SDR_BASE, HDR_BASE] {
+        let whole = bytes_of(name)
+        for round in 0..600u64 {
+            let b = whole.clone()
+            for _ in 0..1 + round % 4 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                // mostly in the boxes in front of the data
+                let at = (x >> 33) % if round % 3 == 0 { b.len() } else { 470 }
+                b[at] = ((x >> 20) & 255).to_u8()
+            }
+            if round % 10 == 9 { b.truncate((x >> 33) % b.len()) }
+            try {
+                let f = blood_avif.File.open(b)?
+                if f.gain_map()? is .Some(g) { found += 1; if g.image.full_width * g.image.full_height < 100000 { g.image.decode_f16()? } }
+                let _ = blood_avif.add_gain_map(whole, b, [0u8][..], blood_avif.Rendition.hdr())?
+            } catch { _ => { failed += 1 } }
+        }
+    }
+    assert found > 100 && failed > 100
+} }
+
+namespace blood_avif.file_tests
+
+test "a grid keeps its parts with a gain map" { provide { std.tasks.PoolTasks } {
+    for (name, map) in [("grid", "a00"), ("a00", "grid")] {
+        let (a, b) = (bytes_of(name), bytes_of(map))
+        let file = blood_avif.add_gain_map(a, b, [1u8, 2][..], blood_avif.Rendition.hdr())?
+        let f = blood_avif.File.open(file)?
+        let .Some(g) = f.gain_map()? else { assert false; return }
+        assert sum(f.decode_planes()?) == sum(blood_avif.File.open(a)?.decode_planes()?)
+        assert sum(g.image.decode_planes()?) == sum(blood_avif.File.open(b)?.decode_planes()?)
+    }
+} }

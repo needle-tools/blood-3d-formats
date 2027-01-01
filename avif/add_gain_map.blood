@@ -1,0 +1,197 @@
+namespace blood_avif
+
+// Puts a gain map into an AVIF file. Nothing is encoded here: both images are complete files already, and their items and properties move to new places.
+
+/// What is said about the image with the gain map applied
+@derive(Copy)
+pub struct Rendition {
+    /// numbers of CICP, as in `Options`
+    primaries: u32, transfer: u32, matrix: u32
+    /// bits for each number that it needs
+    depth: u32
+    /// the brightest pixel and the brightest mean of a picture, in candela per square metre
+    light: Option<(u32, u32)>
+}
+/// An HDR rendition with PQ and the primaries of BT.2020
+pub fn Rendition.hdr() -> Rendition { Rendition { primaries: 9, transfer: 16, matrix: 9, depth: 10, light: .None } }
+
+/// Items of a file that go into the new one, and what is added to the numbers of its properties
+struct Share { f: view File, which: Vec<u64>, first: u32, props: u64 }
+/// The new number of an item, or 0 if it stays behind
+fn Share.id(s: Share, id: u32) -> u32 { for i in 0..s.which.len() { if s.f.boxes.items[s.which[i]].id == id { return s.first + i.to_u32() } }; 0 }
+
+/// Says that an item has a property, in 8 or 16 bits. The highest one is for those that a decoder has to know
+fn Crate.property(mut c: Crate, number: u32, essential: bool, wide: bool) { if wide { c.half(number | if essential { 0x8000 } else { 0 }) } else { c.b.push((number | if essential { 128 } else { 0 }).to_u8()) } }
+
+/// Adds a gain map to an AVIF file. `base` is the file that every program shows, `map` is an AVIF file with the gain map: its colors are R, G and B of the gain map, and its alpha is left out.
+/// It's best written without loss of color resolution and with 2 for the primaries and the curve, which don't mean anything here. `metadata` is ISO 21496-1 metadata,
+/// as `blood_gain_map.Metadata.to_iso()` returns it
+pub fn add_gain_map(base: [u8], map: [u8], metadata: [u8], other: Rendition) -> Vec<u8> fails { Error } {
+    let (f, g) = (File.open(base)?, File.open(map)?)
+    if f.main.id != f.boxes.primary || f.boxes.items.len() == 0 || g.boxes.items.len() == 0 { fail Error { why: "a gain map can't be added to an image sequence" } }
+    if f.boxes.choices.len() > 0 { fail Error { why: "the image already has alternatives" } }
+    if f.turn != g.turn || f.mirror != g.mirror { fail Error { why: "the gain map has another orientation than the image" } }
+    // everything of the first file, and the pictures of the second one
+    let parts = g.boxes.parts_of(g.main)
+    let (all, some): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..f.boxes.items.len() { if f.boxes.items[i].about.1 > 0 { all.push(i) } }
+    for i in 0..g.boxes.items.len() { let id = g.boxes.items[i].id; if id == g.main.id || parts.contains(id) { some.push(i) } }
+    let tone = (all.len() + some.len() + 1).to_u32()
+    let coded = if g.main.kind == name4("grid") && parts.len() > 0 { g.boxes.items[g.boxes.find(parts[0]) ?? 0].config } else { g.main.config }
+    let (profile, level) = (((coded ?? 0) >> 21) & 7, ((coded ?? 0) >> 16) & 31)
+    let behind = all.len().to_u32() + 1
+    let shares = [Share { f: f, which: all, first: 1, props: 0 }, Share { f: g, which: some, first: behind, props: f.boxes.props.len() }]
+    if tone > 65535 || shares[1].props + g.boxes.props.len() > 32000 { fail Error { why: "the images have too many parts" } }
+
+    let c = Crate { b: [], open: [] }
+    // the brands of the first file, and the one for gain maps. Two of them limit profile and level, also for the gain map
+    c.start("ftyp")
+    c.bytes(base[8..16])
+    let end = least(std.bytes.load_u32_be(base, 0).to_u64(), 264)
+    for at in 4..end / 4 {
+        let brand = std.bytes.load_u32_be(base, at * 4)
+        if brand == name4("MA1B") && (profile > 0 || level > 13) { if profile == 1 && level < 17 { c.bytes(std.bytes.of_str("MA1A")[..]) } }
+        else if brand != name4("MA1A") || (profile < 2 && level < 17) { c.word(brand) }
+    }
+    c.bytes(std.bytes.of_str("tmap")[..])
+    c.end()
+    c.start("meta")
+    c.word(0)
+    c.start("hdlr")
+    c.word(0)
+    c.word(0)
+    c.bytes(std.bytes.of_str("pict")[..])
+    for _ in 0..3 { c.word(0) }
+    c.text("")
+    c.end()
+    c.start("pitm")
+    c.word(0)
+    c.half(shares[0].id(f.main.id))
+    c.end()
+    let data: Vec<Vec<u8>> = []
+    for s in shares { for i in s.which { data.push(s.f.boxes.data(s.f.bytes, s.f.boxes.items[i])?) } }
+    let note: Vec<u8> = [0]
+    note.push_bytes(metadata)
+    data.push(note)
+    c.start("iloc")
+    c.word(0)
+    c.half(0x4400)
+    c.half(tone)
+    let places: Vec<u64> = []
+    for i in 0..data.len() {
+        c.half(i.to_u32() + 1)
+        c.half(0)
+        c.half(1)
+        places.push(c.b.len())
+        c.word(0)
+        c.word(data[i].len().to_u32())
+    }
+    c.end()
+    c.start("iinf")
+    c.word(0)
+    c.half(tone)
+    for k in 0..2u64 { let s = shares[k]; for i in 0..s.which.len() {
+        let (from, end) = s.f.boxes.items[s.which[i]].about
+        let x = s.f.bytes
+        c.start("infe")
+        // the pictures of the gain map aren't shown on their own
+        c.word(0x02000000 | if k == 1 || x[from + 3] & 1 == 1 { 1 } else { 0 })
+        c.half(s.first + i.to_u32())
+        c.bytes(x[from + if x[from] == 2u8 { 6 } else { 8 }..end])
+        c.end()
+    } }
+    c.start("infe")
+    c.word(0x02000000)
+    c.half(tone)
+    c.half(0)
+    c.bytes(std.bytes.of_str("tmap")[..])
+    c.text("")
+    c.end()
+    c.end()
+    c.start("iref")
+    c.word(0)
+    for s in shares { for l in s.f.boxes.links {
+        let (from, to): (u32, Vec<u32>) = (s.id(l.1), [])
+        for id in l.2 { if s.id(id) != 0 { to.push(s.id(id)) } }
+        if from == 0 || to.len() == 0 { continue }
+        c.open.push(c.b.len())
+        c.word(0)
+        c.word(l.0)
+        c.half(from)
+        c.half(to.len().to_u32())
+        for id in to { c.half(id) }
+        c.end()
+    } }
+    c.start("dimg")
+    c.half(tone)
+    c.half(2)
+    c.half(shares[0].id(f.main.id))
+    c.half(shares[1].id(g.main.id))
+    c.end()
+    c.end()
+    c.start("iprp")
+    c.start("ipco")
+    for s in shares { for p in s.f.boxes.props {
+        c.open.push(c.b.len())
+        c.word(0)
+        c.word(p.0)
+        c.bytes(s.f.bytes[if p.0 == name4("uuid") { p.1 - 16 } else { p.1 }..p.2])
+        c.end()
+    } }
+    c.start("ispe")
+    c.word(0)
+    c.word(f.width.to_u32())
+    c.word(f.height.to_u32())
+    c.end()
+    c.start("pixi")
+    c.word(0)
+    c.b.push(3)
+    for _ in 0..3 { c.b.push((other.depth & 255).to_u8()) }
+    c.end()
+    c.start("colr")
+    c.bytes(std.bytes.of_str("nclx")[..])
+    c.half(other.primaries)
+    c.half(other.transfer)
+    c.half(other.matrix)
+    c.b.push(128)
+    c.end()
+    if other.light is .Some(l) { c.start("clli"); c.half(l.0); c.half(l.1); c.end() }
+    c.end()
+    let own = (shares[1].props + g.boxes.props.len()).to_u32()
+    let wide = own + 4 > 127
+    c.start("ipma")
+    c.word(if wide { 1 } else { 0 })
+    c.word(tone)
+    for s in shares { for i in 0..s.which.len() {
+        c.half(s.first + i.to_u32())
+        let at = c.b.len()
+        c.b.push(0)
+        let id = s.f.boxes.items[s.which[i]].id
+        for u in s.f.boxes.uses { if u.0 == id && c.b[at] < 255u8 { c.b[at] += 1; c.property((s.props + u.1 + 1).to_u32(), u.2, wide) } }
+    } }
+    c.half(tone)
+    c.b.push(if other.light is .Some(_) { 4 } else { 3 })
+    for i in 1..if other.light is .Some(_) { 5u32 } else { 4u32 } { c.property(own + i, false, wide) }
+    c.end()
+    c.end()
+    c.start("grpl")
+    // programs that can use the gain map should prefer it to the plain image
+    c.start("altr")
+    c.word(0)
+    c.word(tone + 1)
+    c.word(2)
+    c.word(tone)
+    c.word(shares[0].id(f.main.id))
+    c.end()
+    c.end()
+    c.end()
+    c.start("mdat")
+    for i in 0..data.len() {
+        let at = c.b.len()
+        if at + data[i].len() > 0xffffffff { fail Error { why: "the images are too large" } }
+        for k in 0..4u64 { c.b[places[i] + k] = ((at >> (24 - k * 8).to_u32()) & 255).to_u8() }
+        c.bytes(data[i][..])
+    }
+    c.end()
+    c.b
+}

@@ -5,17 +5,17 @@ namespace blood_avif
 
 /// What the file says about an image
 struct Item {
-    id: u32, kind: u32, method: u32, parts: Vec<(u64, u64)>
+    id: u32, kind: u32, about: (u64, u64), method: u32, parts: Vec<(u64, u64)>
     width: u32, height: u32, config: Option<u32>, bits: u32
     nclx: Option<(u32, u32, u32, bool)>, icc: Option<(u64, u64)>
     turn: u32, mirror: Option<u32>, crop: Option<[u32; 8]>
     alpha: bool, light: Option<(u32, u32)>, display: Option<[u32; 10]>
     point: u32, layer: Option<u32>, strange: bool
 }
-fn Item.new(id: u32) -> Item { Item { id, kind: 0, method: 0, parts: [], width: 0, height: 0, config: .None, bits: 0, nclx: .None, icc: .None, turn: 0, mirror: .None, crop: .None, alpha: false, light: .None, display: .None, point: 0, layer: .None, strange: false } }
+fn Item.new(id: u32) -> Item { Item { id, kind: 0, about: (0, 0), method: 0, parts: [], width: 0, height: 0, config: .None, bits: 0, nclx: .None, icc: .None, turn: 0, mirror: .None, crop: .None, alpha: false, light: .None, display: .None, point: 0, layer: .None, strange: false } }
 
-/// The images of a file, and which one is meant to be shown
-struct Boxes { primary: u32, items: Vec<Item>, links: Vec<(u32, u32, Vec<u32>)>, inside: (u64, u64), film: Vec<Item> }
+/// The images of a file, and which one is meant to be shown. `choices` are lists of images that can take each other's place, the best one first. `uses` says which item has which of `props`, and if it's essential
+struct Boxes { primary: u32, items: Vec<Item>, links: Vec<(u32, u32, Vec<u32>)>, choices: Vec<Vec<u32>>, inside: (u64, u64), film: Vec<Item>, props: Vec<(u32, u64, u64)>, uses: Vec<(u32, u64, bool)> }
 
 fn name4(s: str) -> u32 { let b = std.bytes.of_str(s); b[0].to_u32() << 24 | b[1].to_u32() << 16 | b[2].to_u32() << 8 | b[3].to_u32() }
 
@@ -46,7 +46,7 @@ fn Part.box(mut p: Part) -> (u32, u64, u64) fails { Error } {
 }
 
 fn Boxes.open(x: [u8]) -> Boxes fails { Error } {
-    let b = Boxes { primary: 0, items: [], links: [], inside: (0, 0), film: [] }
+    let b = Boxes { primary: 0, items: [], links: [], choices: [], inside: (0, 0), film: [], props: [], uses: [] }
     let whole = Part.of(x, 0, x.len())
     if x.len() < 16 || std.bytes.load_u32_be(x, 4) != name4("ftyp") { fail Error { why: "this is not an AVIF file" } }
     let (_, from, end) = whole.box()?
@@ -78,8 +78,6 @@ fn Boxes.item(mut b: Boxes, id: u32) -> u64 fails { Error } {
 }
 fn Boxes.read_meta(mut b: Boxes, p: Part) -> () fails { Error } {
     if p.at > p.end { fail broken("a box that is cut short") }
-    let props: Vec<(u32, u64, u64)> = []
-    let uses: Vec<(u32, u64, bool)> = []
     let q = Part.of(p.x, p.at, p.end)
     while q.left() > 0 {
         let (kind, from, end) = q.box()?
@@ -99,6 +97,7 @@ fn Boxes.read_meta(mut b: Boxes, p: Part) -> () fails { Error } {
                 e.get(2)?
                 let i = b.item(id)?
                 b.items[i].kind = e.small(4)?
+                b.items[i].about = (from, end)
             }
         } else if kind == name4("iloc") { b.read_places(mut r)? }
         else if kind == name4("iref") {
@@ -113,11 +112,21 @@ fn Boxes.read_meta(mut b: Boxes, p: Part) -> () fails { Error } {
                 if b.links.len() >= 8192 { fail broken("too many links between images") }
                 b.links.push((k, a, to))
             }
+        } else if kind == name4("grpl") {
+            while r.left() > 0 {
+                let (k, from, end) = r.box()?
+                if k != name4("altr") || b.choices.len() >= 64 { continue }
+                let e = Part.of(p.x, from, end)
+                e.get(8)?
+                let of: Vec<u32> = []
+                for _ in 0..e.get(4)? { of.push(e.small(4)?) }
+                b.choices.push(of)
+            }
         } else if kind == name4("iprp") {
             while r.left() > 0 {
                 let (k, from, end) = r.box()?
                 let e = Part.of(p.x, from, end)
-                if k == name4("ipco") { while e.left() > 0 { props.push(e.box()?) } }
+                if k == name4("ipco") { while e.left() > 0 { b.props.push(e.box()?) } }
                 else if k == name4("ipma") {
                     let flags = e.get(4)?
                     for _ in 0..e.get(4)? {
@@ -126,17 +135,18 @@ fn Boxes.read_meta(mut b: Boxes, p: Part) -> () fails { Error } {
                             let wide = flags & 1 == 1
                             let v = e.get(if wide { 2 } else { 1 })?
                             let top = if wide { 0x8000u64 } else { 0x80u64 }
-                            if v & (top - 1) > 0 { uses.push((id, (v & (top - 1)) - 1, v & top != 0)) }
+                            if v & (top - 1) > 0 { b.uses.push((id, (v & (top - 1)) - 1, v & top != 0)) }
                         }
                     }
                 }
             }
         }
     }
-    for u in uses {
-        if u.1 >= props.len() { fail broken("a property that isn't there") }
+    for k in 0..b.uses.len() {
+        let u = b.uses[k]
+        if u.1 >= b.props.len() { fail broken("a property that isn't there") }
         let i = b.item(u.0)?
-        let (kind, from, end) = props[u.1]
+        let (kind, from, end) = b.props[u.1]
         let known = b.items[i].read_property(kind, Part.of(p.x, from, end))?
         if !known && u.2 { b.items[i].strange = true }
     }

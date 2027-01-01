@@ -62,6 +62,10 @@ pub fn File.open(x: [u8]) -> File from { x } fails { Error } {
     }
     let multiplied = false
     if cover is .Some(c) { for l in b.links { if l.0 == name4("prem") && l.1 == main.id { for to in l.2 { if to == c.id { multiplied = true } } } } }
+    File.of(x, move b, move main, move cover, multiplied)?
+}
+/// One image of a file, with its alpha
+fn File.of(x: [u8], move b: Boxes, move main: Item, move cover: Option<Item>, multiplied: bool) -> File from { x } fails { Error } {
     // size and depth come from the first coded picture
     let first = main.clone()
     if main.kind == name4("grid") { let parts = b.parts_of(main); if parts.len() == 0 { fail broken("a grid without pictures") }; first = b.items[b.find(parts[0]) ?? 0].clone() }
