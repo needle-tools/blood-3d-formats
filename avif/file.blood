@@ -282,7 +282,7 @@ fn from_there(way: (i64, i64, i64), x: u64, y: u64) -> u64 { (way.0 + way.2 * y.
 /// The picture as bytes, R G B A, the top row first. Colours stay as they are in the file: HDR has its curve and its primaries.
 pub fn File.decode_rgba8(f: File) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     let (r, a, _) = f.raw()?
-    let m = Mix.new(r, f.matrix, f.primaries)?
+    let m = Mix.new(r, f.matrix, f.primaries, f.transfer)?
     let line = r.w * 4
     let out = std.Vec.zeroed_u8(r.h * line)
     each_part(mut out[..], line * 16) { k, mut part =>
@@ -313,7 +313,7 @@ fn Row.bytes(o: Row, mut out: [u8], w: u64) {
 /// and colours that sRGB doesn't have are below 0.
 pub fn File.decode_f16(f: File) -> Vec<u16> needs { std.tasks.Tasks } fails { Error } {
     let (r, a, _) = f.raw()?
-    let m = Mix.new(r, f.matrix, f.primaries)?
+    let m = Mix.new(r, f.matrix, f.primaries, f.transfer)?
     let l = Light.new(f.transfer, f.primaries)
     let line = r.w * 4
     let out: Vec<u16> = Vec.filled(r.h * line, 0u16)

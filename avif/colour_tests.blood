@@ -1,0 +1,39 @@
+namespace blood_avif.colour_tests
+
+fn raw16() -> blood_avif.Raw { let p = blood_avif.Plane.new(1, 1); blood_avif.Raw { p: [p.clone(), p.clone(), p], w: 1, h: 1, sx: 0, sy: 0, mono: false, depth: 12, full: true } }
+fn mix(matrix: u32, transfer: u32) -> Option<blood_avif.Mix> { try { .Some(blood_avif.Mix.new(raw16(), matrix, 9, transfer)?) } catch { _ => .None } }
+fn near(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) <= by }
+
+test "blood_avif: transfer curves and their inverses" {
+    for t in [1u32, 4, 5, 7, 8, 13, 16, 17, 18] { for i in 0..=50u32 {
+        let x = i.to_f32() / 50.0
+        assert near(blood_avif.signal_of(t, blood_avif.light_of(t, x)), x, 0.001)
+    } }
+}
+test "blood_avif: constant luminance, BT.2020" {
+    // the constants that BT.2020 gives for 12 bits
+    let .Some(m) = mix(10, 15) else { assert false; return }
+    assert near(m.steps[0], 1.7182, 0.0005) && near(m.steps[1], 0.9938, 0.0005) && near(m.steps[2], 1.9404, 0.0005) && near(m.steps[3], 1.5820, 0.0005)
+    for t in [1u32, 13, 15, 16, 18] { for c in [(0.2f32, 0.5f32, 0.7f32), (0.9, 0.1, 0.3), (0.4, 0.4, 0.4), (1.0, 1.0, 1.0), (0.0, 0.8, 0.1)] {
+        let .Some(m) = mix(10, t) else { assert false; return }
+        let y = blood_avif.signal_of(t, 0.2627 * blood_avif.light_of(t, c.0) + 0.678 * blood_avif.light_of(t, c.1) + 0.0593 * blood_avif.light_of(t, c.2))
+        let (u, v) = (c.2 - y, c.0 - y)
+        let (up, vp) = (if u > 0.0 { m.steps[3] } else { m.steps[2] }, if v > 0.0 { m.steps[1] } else { m.steps[0] })
+        let (r, g, b) = m.pixel(y, u / up, v / vp)
+        assert near(r, c.0, 0.002) && near(g, c.1, 0.004) && near(b, c.2, 0.002)
+    } }
+}
+test "blood_avif: ICtCp" {
+    for t in [16u32, 18] {
+        let .Some(m) = mix(14, t) else { assert false; return }
+        // gray has no colour differences
+        let (r, g, b) = m.pixel(0.5, 0.0, 0.0)
+        assert near(r, 0.5, 0.001) && near(g, 0.5, 0.001) && near(b, 0.5, 0.001)
+    }
+    // full red of BT.2020 with PQ at 203 candela per square metre
+    let .Some(m) = mix(14, 16) else { assert false; return }
+    let x = 0.0203f32
+    let (l, n, s) = (blood_avif.signal_of(16, x * 1688.0 / 4096.0), blood_avif.signal_of(16, x * 683.0 / 4096.0), blood_avif.signal_of(16, x * 99.0 / 4096.0))
+    let (r, g, b) = m.pixel((l + n) / 2.0, (6610.0 * l - 13613.0 * n + 7003.0 * s) / 4096.0, (17933.0 * l - 17390.0 * n - 543.0 * s) / 4096.0)
+    assert near(r, blood_avif.signal_of(16, x), 0.002) && g < 0.06 && b < 0.06
+}

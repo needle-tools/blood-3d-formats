@@ -62,19 +62,57 @@ fn linear(transfer: u32, x: f32) -> f32 {
     else if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) }
 }
 
+/// Linear light as the signal is made from it: between 0 and 1, where 1 is the brightest that the curve can say. BT.709 and BT.2020 have their own curve here
+fn light_of(transfer: u32, x: f32) -> f32 {
+    if transfer == 16 { linear(16, x) / 49.261086 }
+    else if transfer == 1 || transfer == 6 || transfer == 14 || transfer == 15 { if x < 0.08124286 { x / 4.5 } else { std.f32.pow((x + 0.09929683) / 1.0992968, 1.0 / 0.45) } }
+    else { linear(transfer, x) }
+}
+/// The other way round
+fn signal_of(transfer: u32, x: f32) -> f32 {
+    if x <= 0.0 { return 0.0 }
+    if transfer == 16 {
+        let p = std.f32.pow(x, 0.15930176)
+        std.f32.pow((0.8359375 + 18.851563 * p) / (1.0 + 18.6875 * p), 78.84375)
+    } else if transfer == 18 { if x <= 1.0 / 12.0 { std.f32.sqrt(3.0 * x) } else { 0.17883277 * std.f32.ln(12.0 * x - 0.28466892) + 0.55991073 } }
+    else if transfer == 8 { x }
+    else if transfer == 4 { std.f32.pow(x, 1.0 / 2.2) } else if transfer == 5 { std.f32.pow(x, 1.0 / 2.8) }
+    else if transfer == 7 { if x < 0.0228 { x * 4.0 } else { 1.1115 * std.f32.pow(x, 0.45) - 0.1115 } }
+    else if transfer == 17 { std.f32.pow(x * 48.0 / 52.37, 1.0 / 2.6) }
+    else if transfer == 1 || transfer == 6 || transfer == 14 || transfer == 15 { if x < 0.01805397 { x * 4.5 } else { 1.0992968 * std.f32.pow(x, 0.45) - 0.09929683 } }
+    else if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 }
+}
+
 @inline(always) fn allf(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
 @inline(always) fn float8(p: [i16], at: u64) -> simd<f32, 8> { std.simd.i32x8.to_f32(wide(at8(p, at))) }
 
 /// How numbers of planes become red, green and blue between 0 and 1
 @derive(Copy)
-struct Mix { kind: u32, base: f32, by: f32, mid: f32, by_uv: f32, rv: f32, gu: f32, gv: f32, bu: f32 }
-fn Mix.new(r: Raw, matrix: u32, primaries: u32) -> Mix fails { Error } {
+struct Mix { kind: u32, base: f32, by: f32, mid: f32, by_uv: f32, rv: f32, gu: f32, gv: f32, bu: f32
+    /// For constant luminance: how far red and blue go below and above the brightness, and their weights. For ICtCp: the way back to L, M and S, and from there to red, green and blue
+    transfer: u32, steps: [f32; 4], weights: [f32; 2], to_lms: [f32; 9], to_rgb: [f32; 9] }
+fn Mix.new(r: Raw, matrix: u32, primaries: u32, transfer: u32) -> Mix fails { Error } {
     let one = (1u32 << (r.depth - 8)).to_f32()
     let top = (1u32 << r.depth).to_f32() - 1.0
-    let m = Mix { kind: 0, base: if r.full { 0.0 } else { 16.0 * one }, by: if r.full { 1.0 / top } else { 1.0 / (219.0 * one) }, mid: 128.0 * one, by_uv: if r.full { 1.0 / top } else { 1.0 / (224.0 * one) }, rv: 0.0, gu: 0.0, gv: 0.0, bu: 0.0 }
+    let m = Mix { kind: 0, base: if r.full { 0.0 } else { 16.0 * one }, by: if r.full { 1.0 / top } else { 1.0 / (219.0 * one) }, mid: 128.0 * one, by_uv: if r.full { 1.0 / top } else { 1.0 / (224.0 * one) }, rv: 0.0, gu: 0.0, gv: 0.0, bu: 0.0, transfer, steps: [0.0f32; 4], weights: [0.0f32; 2], to_lms: [0.0f32; 9], to_rgb: [0.0f32; 9] }
     if r.mono { return m }
     if matrix == 0 { m.kind = 1; return m }
     if matrix == 8 { m.kind = 2; return m }
+    if matrix == 10 || matrix == 13 {
+        // constant luminance of BT.2020, or of other primaries
+        let (kr, kb) = weights_of(if matrix == 10 { 9 } else { 12 }, primaries)?
+        m.kind = 4
+        m.weights = [kr, kb]
+        m.steps = [2.0 * signal_of(transfer, 1.0 - kr), 2.0 * (1.0 - signal_of(transfer, kr)), 2.0 * signal_of(transfer, 1.0 - kb), 2.0 * (1.0 - signal_of(transfer, kb))]
+        return m
+    }
+    if matrix == 14 {
+        // ICtCp of BT.2100, which is different for HLG
+        m.kind = 5
+        m.to_lms = invert(if transfer == 18 { [0.5f32, 0.5, 0.0, 0.88500977, -1.8225098, 0.9375, 2.3193359, -2.2490234, -0.0703125] } else { [0.5f32, 0.5, 0.0, 1.6137695, -3.3234863, 1.7097168, 4.3781738, -4.2456055, -0.13256836] })
+        m.to_rgb = invert([0.41210938f32, 0.52392578, 0.06396484, 0.16674805, 0.72045898, 0.11279297, 0.02416992, 0.07543945, 0.90039063])
+        return m
+    }
     let (kr, kb) = weights_of(matrix, primaries)?
     let kg = 1.0 - kr - kb
     m.kind = 3
@@ -84,6 +122,21 @@ fn Mix.new(r: Raw, matrix: u32, primaries: u32) -> Mix fails { Error } {
     m.gv = 0.0 - m.rv * kr / kg
     m
 }
+/// Red, green and blue from brightness and two differences that were made of linear light. Needs a curve for each pixel
+fn Mix.pixel(m: Mix, y: f32, u: f32, v: f32) -> (f32, f32, f32) {
+    if m.kind == 4 {
+        let red = within01(y + v * m.steps[if v > 0.0 { 1 } else { 0 }])
+        let blue = within01(y + u * m.steps[if u > 0.0 { 3 } else { 2 }])
+        let green = (light_of(m.transfer, within01(y)) - m.weights[0] * light_of(m.transfer, red) - m.weights[1] * light_of(m.transfer, blue)) / (1.0 - m.weights[0] - m.weights[1])
+        return (red, signal_of(m.transfer, green), blue)
+    }
+    let (a, b) = (m.to_lms, m.to_rgb)
+    let l = light_of(m.transfer, within01(a[0] * y + a[1] * u + a[2] * v))
+    let n = light_of(m.transfer, within01(a[3] * y + a[4] * u + a[5] * v))
+    let s = light_of(m.transfer, within01(a[6] * y + a[7] * u + a[8] * v))
+    (signal_of(m.transfer, b[0] * l + b[1] * n + b[2] * s), signal_of(m.transfer, b[3] * l + b[4] * n + b[5] * s), signal_of(m.transfer, b[6] * l + b[7] * n + b[8] * s))
+}
+fn within01(x: f32) -> f32 { std.f32.min(std.f32.max(x, 0.0), 1.0) }
 /// One row of colour in full width. `t` holds it blended between two rows and has a place more on each side
 @overflow(wrap)
 fn spread(p: Plane, r: Raw, y: u64, mut t: Vec<f32>, mut out: Vec<f32>) {
@@ -120,6 +173,16 @@ fn Row.fill(mut o: Row, r: Raw, alpha: Option<Raw>, divide: bool, m: Mix, y: u64
     let x: u64 = 0
     let (zero, one) = (allf(0.0), allf(1.0))
     if m.kind > 0 { spread(r.p[1], r, y, mut o.t, mut o.g); spread(r.p[2], r, y, mut o.t, mut o.b) }
+    if m.kind >= 4 {
+        while x < r.w {
+            let l = (r.p[0].px[from + x].to_f32() - m.base) * m.by
+            let (red, green, blue) = m.pixel(l, (o.g[x] - m.mid) * m.by_uv, (o.b[x] - m.mid) * m.by_uv)
+            o.r[x] = within01(red)
+            o.g[x] = within01(green)
+            o.b[x] = within01(blue)
+            x += 1
+        }
+    }
     while x < r.w {
         let l = (float8(r.p[0].px[..], from + x) - allf(m.base)) * allf(m.by)
         let (red, green, blue) = if m.kind == 0 { (l, l, l) } else {
