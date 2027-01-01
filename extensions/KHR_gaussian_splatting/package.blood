@@ -1,7 +1,7 @@
 /// `blood_splats`: packs the Gaussian splats of a glTF file for drawing, and sorts them where a GPU can't.
 Package {
     name: "blood_splats"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
 }

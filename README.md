@@ -9,7 +9,7 @@ Every format is a small package of its own. Use the packages in Blood, or most o
 ## Quick start
 
 ```sh
-blood pkg add github:needle-tools/blood-3d-formats@v0.1.0 --name=gltf --path=gltf
+blood pkg add github:needle-tools/blood-3d-formats@v0.2.0 --name=gltf --path=gltf
 ```
 
 Open a model, make all materials rough, and write a GLB:
@@ -69,10 +69,14 @@ Add a package with its `--name` and `--path`. Blood adds what it depends on. No 
 Some packages use several CPU cores, marked with ⚡ below. Allow it with `--caps=Scheduler`:
 
 ```sh
-blood pkg add github:needle-tools/blood-3d-formats@v0.1.0 --name=gltf_compress --path=gltf-compress --caps=Scheduler
+blood pkg add github:needle-tools/blood-3d-formats@v0.2.0 --name=gltf_compress --path=gltf-compress --caps=Scheduler
 ```
 
-`blood_ktx2` also needs a grant for the Zstandard package that it uses. `blood pkg add` prints the line for your `package.blood`.
+`blood_ktx2` also needs a grant for the Zstandard package that it uses. Put this line into your `package.blood` before you add it:
+
+```blood
+grants: [Grant { via: ["blood_ktx2", "blood_zstd"], caps: [.Scheduler] }]
+```
 
 ### glTF
 
@@ -100,6 +104,22 @@ blood pkg add github:needle-tools/blood-3d-formats@v0.1.0 --name=gltf_compress -
 | `blood_deflate` | [`deflate/`](deflate) | deflate and zlib. Decoder |
 | `blood_zstd` ⚡ | [`zstd/`](zstd) | Zstandard. Decoder and encoder |
 | `materialx` | [`materialx/`](materialx) | MaterialX materials as numbers and WGSL |
+
+### Several cores for one file
+
+These decode a single large file faster. Most functions have the same names as in the package above, and small files still take one core. They need `--caps=Scheduler`, the packages above don't.
+
+| Package | Folder | What runs on several cores |
+| --- | --- | --- |
+| `blood_draco.parallel` ⚡ | [`draco/parallel/`](draco/parallel) | Decoding and encoding the attributes of a mesh |
+| `blood_meshopt.parallel` ⚡ | [`meshopt/parallel/`](meshopt/parallel) | Encoding vertices, and the filters when decoding |
+| `blood_png.parallel` ⚡ | [`png/parallel/`](png/parallel) | Decompressing and unfiltering |
+| `blood_jpeg.parallel` ⚡ | [`jpeg/parallel/`](jpeg/parallel) | Entropy decoding of baseline files |
+| `blood_webp.parallel` ⚡ | [`webp/parallel/`](webp/parallel) | Prediction, filtering and color conversion of lossy files |
+| `blood_deflate.parallel` ⚡ | [`deflate/parallel/`](deflate/parallel) | Decompressing |
+| `gltf_validate.parallel` ⚡ | [`gltf-validate/parallel/`](gltf-validate/parallel) | Checking the values of accessors |
+
+`blood_png.parallel` needs a grant like `blood_ktx2`, with `via: ["blood_png.parallel", "blood_deflate.parallel"]`.
 
 ### glTF extensions
 
@@ -196,20 +216,20 @@ Blood's own `image` package reads and writes ordinary JPEG and PNG pixels. `bloo
 
 | File | Size | gzip |
 | --- | --: | --: |
-| `avif.wasm`, decoder | 445 KB | 174 KB |
-| `avif_write.wasm`, encoder | 440 KB | 166 KB |
-| `gltf-load.wasm` | 299 KB | 115 KB |
-| `ktx2.wasm` | 272 KB | 93 KB |
-| `draco.wasm` | 162 KB | 61 KB |
-| `webp.wasm` | 144 KB | 52 KB |
+| `avif_write.wasm`, encoder | 486 KB | 175 KB |
+| `avif.wasm`, decoder | 471 KB | 181 KB |
+| `gltf-load.wasm` | 287 KB | 112 KB |
+| `ktx2.wasm` | 275 KB | 95 KB |
+| `draco.wasm` | 147 KB | 58 KB |
+| `webp.wasm` | 143 KB | 52 KB |
 | `jpeg.wasm` | 49 KB | 19 KB |
 | `etc2.wasm` | 46 KB | 14 KB |
-| `meshopt.wasm` | 37 KB | 10 KB |
-| `png.wasm` | 28 KB | 12 KB |
-| `exr.wasm` | 21 KB | 9 KB |
+| `meshopt.wasm` | 37 KB | 11 KB |
+| `png.wasm` | 29 KB | 12 KB |
+| `exr.wasm` | 22 KB | 10 KB |
 | `EXT_lights_image_based.wasm` | 19 KB | 7 KB |
+| `deflate.wasm` | 18 KB | 8 KB |
 | `KHR_gaussian_splatting.wasm` | 18 KB | 7 KB |
-| `deflate.wasm` | 16 KB | 7 KB |
 | `hdr.wasm` | 6 KB | 3 KB |
 
 For a native library with a C interface:

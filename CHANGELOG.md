@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.2.0 – 2027-01-01 – Smaller Draco files, much faster glTF
+
+### Added
+
+- `blood_draco.parallel`, `blood_meshopt.parallel`, `blood_png.parallel`, `blood_jpeg.parallel`, `blood_webp.parallel`, `blood_deflate.parallel` and `gltf_validate.parallel` use several CPU cores for one file. The packages without `.parallel` still install without a grant.
+- `blood_ktx2.transcode_parallel()` and `convert_environment_parallel()`.
+- `gltf.parse_json()` reads JSON without building a tree. Look things up in it with `gltf.JsonValue`.
+
+### Changed
+
+- Validating and editing glTF files and reading accessors is many times faster. Opening and saving files and building GPU scenes is faster, too.
+- **Breaking:** the functions of a `gltf_load.Extension`, `json_f32()` and `json_f32_at()` take a `gltf.JsonValue` instead of a `std.json.Value`. Use `get()`, `at()` and `as_str()` in place of `get_view()`, `at_view()` and `as_str_view()`.
+- PNG files decode faster, most of all in WebAssembly and with a palette.
+- AVIF files decode and encode faster, and the encoder writes the same files.
+- Draco files are smaller: normals, texture coordinates and other attributes get seams instead of split vertices. The order and number of vertices can differ from before.
+- The meshopt encoder uses SIMD for vertices and filters, and writes the same files several times faster.
+- meshopt index sequences decode several times faster, and vertices and filters a little faster.
+- Large Draco meshes with seams decode faster.
+- `gltf_compress` uses several cores for a single large mesh, and when decompressing.
+- `blood_ktx2.write()` compresses all mipmap levels at the same time, and ETC1S textures transcode to BC7 faster on one core, too.
+- `blood_avif` decodes the images of a grid, and colors and alpha, at the same time.
+- `blood_draco` refuses files that end before their attributes. `blood_meshopt.encode_vertices()` returns an empty result for strides that meshopt doesn't allow.
+
+### Fixed
+
+- `blood_ktx2` keeps the pixels of RGBA16F and RGB9E5 environments that aren't converted to another format.
+- `blood_ktx2` can be added from GitHub and passes `blood check`. Packages that use it by path now set `caps: [.Scheduler]` on their `Dep`.
+
 ## 0.1.0 – 2026-12-31 – Edit, validate and compress whole glTF files
 
 ### Added

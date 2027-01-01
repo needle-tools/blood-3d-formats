@@ -1,7 +1,7 @@
 /// `blood_image_light`: turns the light that comes with a glTF file (EXT_lights_image_based) into an environment texture.
 Package {
     name: "blood_image_light"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
 }

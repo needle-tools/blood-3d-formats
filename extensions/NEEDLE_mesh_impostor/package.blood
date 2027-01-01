@@ -1,7 +1,7 @@
 /// `needle_mesh_impostor`: octahedral impostors, a card that stands for a detailed mesh, for the glTF extension of that name.
 Package {
     name: "needle_mesh_impostor"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
     deps: [Dep { name: "gltf" }, Dep { name: "mesh_effects" }, Dep { name: "materialx" }]
